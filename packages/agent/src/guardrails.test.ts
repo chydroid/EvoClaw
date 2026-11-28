@@ -434,3 +434,56 @@ describe("guardrails approve/block 两级语义（Hermes 对齐）", () => {
     expect(r.passed).toBe(false);
   });
 });
+
+// ═══════════════════════════════════════════════════════════
+// ★ v36：路径穿越规则只看**路径参数**——内容/代码里的 `../` 不是穿越意图
+//   事故：v35 Task 7（备份归档安全校验）必须写「检测 ../../ 路径穿越」的
+//   测试代码，而 file_write 的 content、shell_exec 的 heredoc、execute_code
+//   的 code、apply_patch 的 patch 里必然含该模式 → 四种工具全被
+//   `Tool: path traversal in arguments` 硬拦 ×30，测试文件始终落不了盘。
+//   对齐 hermes tools/path_security.py：穿越只在路径参数上用 Path(parts) 校验，
+//   从不对任意参数文本做正则。
+// ═══════════════════════════════════════════════════════════
+describe("v36 — 路径穿越规则只检查路径参数", () => {
+  const mgr = new GuardrailsManager();
+
+  const LEGIT_CONTENT: Array<[string, Record<string, unknown>]> = [
+    [
+      "file_write",
+      {
+        path: "v35-t7/test_backup_tool.py",
+        content: "evil = '../../../../etc/passwd'\nassert detect(evil)",
+      },
+    ],
+    ["execute_code", { language: "python", code: "evil = '../../../../etc/passwd'" }],
+    ["apply_patch", { patch: "*** Update File: x.py\n+assert detect('../../etc/shadow')" }],
+    [
+      "shell_exec",
+      { command: "python3 - <<'EOF'\nprint('../../../../etc/passwd')\nEOF" },
+    ],
+  ];
+  it.each(LEGIT_CONTENT)("放行：%s 的代码/内容含 ../", (tool, args) => {
+    const r = mgr.checkToolCall(tool as string, args);
+    expect(r.passed).toBe(true);
+  });
+
+  it("仍拦：真实路径参数穿越（file_read / file_write / dev_check）", () => {
+    expect(mgr.checkToolCall("file_read", { path: "../../../etc/shadow" }).passed).toBe(false);
+    expect(
+      mgr.checkToolCall("file_write", { path: "../../../../tmp/x", content: "ok" }).passed,
+    ).toBe(false);
+    expect(mgr.checkToolCall("dev_check", { action: "test", target: "../../../../etc" }).passed).toBe(
+      false,
+    );
+  });
+
+  it("仍拦：未加引号的 shell 穿越命令", () => {
+    expect(mgr.checkToolCall("shell_exec", { command: "cd ../../../../ && cat /etc/passwd" }).passed).toBe(
+      false,
+    );
+  });
+
+  it("放行：引号内的 cd ../ 只是数据", () => {
+    expect(mgr.checkToolCall("shell_exec", { command: "echo 'cd ../../../../'" }).passed).toBe(true);
+  });
+});

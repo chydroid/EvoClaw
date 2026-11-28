@@ -251,7 +251,7 @@ function unquotePathWords(command: string): string {
 }
 
 /** 供规则匹配的「shell 实际执行内容」：去路径引号 + 引号数据掩码 + 引号 heredoc 正文剥离。 */
-function shellVisibleText(command: string): string {
+export function shellVisibleText(command: string): string {
   const heredocStripped = stripQuotedHeredocBodies(command);
   if (SHELL_CARRIER_RE.test(heredocStripped)) return heredocStripped;
   return maskQuotedData(unquotePathWords(heredocStripped));

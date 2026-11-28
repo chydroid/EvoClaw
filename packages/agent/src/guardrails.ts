@@ -3,7 +3,7 @@
 
 // ★ 2026-11-18（v17 压测 Task 3）：读取安全等级做删除类规则降级。
 //   静态 import（与 human-approval.ts 同模式）：security 不依赖 agent，无循环。
-import { getActiveSecurityPolicy } from "@evoclaw/security";
+import { getActiveSecurityPolicy, shellVisibleText } from "@evoclaw/security";
 
 // ─── Severity & Action Types ────────────────────────────────────────────────
 
@@ -76,6 +76,26 @@ export interface ToolRule {
    * HITL 审批 / PermissionManager / 破坏性命令检测兜底。仅删除类规则使用。
    */
   deletable?: boolean;
+  /**
+   * ★ v36：只检查**键名**匹配此正则的参数字段；设置后不再对整段
+   * `JSON.stringify(args)` 做兜底匹配。
+   *
+   * 复习事故（v35 Task 7 备份工具）：`tool-path-traversal` 的
+   * `argPattern` 此前扫**全部**参数文本——模型要写「检测 `../../` 路径穿越」
+   * 的测试代码时，`file_write` 的 `content`、`shell_exec` 的 `command`
+   * heredoc、`execute_code` 的 `code`、`apply_patch` 的 `patch` 里必然
+   * 含该模式，于是四种工具全被硬拦，测试文件始终落不了盘（服务端日志
+   * `Tool: path traversal in arguments` ×30）。内容是**数据**，不是路径
+   * 意图——对齐 hermes `tools/path_security.py`：穿越只在**路径参数**上
+   * 用 `Path(parts)` 校验，从不对任意参数文本做正则。
+   */
+  argKeys?: RegExp;
+  /**
+   * ★ v36：键名匹配此正则的参数按 `shellVisibleText`（引号感知掩码 +
+   * 引号 heredoc 正文剥离 + 路径引号去除）后再匹配——引号/heredoc 里的
+   * `../../` 是数据，但未加引号的 `cd ../../..` 仍是真实穿越信号。
+   */
+  shellCommandKeys?: RegExp;
 }
 
 // ─── Config ─────────────────────────────────────────────────────────────────
@@ -366,7 +386,16 @@ const BUILTIN_TOOL_RULES: ToolRule[] = [
   {
     id: "tool-path-traversal",
     toolPattern: /./, // any tool
+    // 只对**路径型参数**（以及命令型参数，见 shellCommandKeys）生效。
+    // ★ v36：此前对整段 args 序列化做匹配，「写检测 ../ 的测试代码」被误拦
+    //   （v35 Task 7 实证：file_write/shell_exec/execute_code/apply_patch 全灭）。
+    //   根因对齐 hermes：穿越是**路径意图**，只在路径参数上判定。
     argPattern: /(?:\.\.[\\/]){2,}/,
+    argKeys:
+      /^(?:path|paths|file(?:_?path)?|filePath|dir|directory|target|target_?path|cwd|output|output_?path|save_?path|source|src|dest|destination|dst|from|to|filename|archive_?path|command|cmd|script)$/i,
+    // 命令参数先做引号感知掩码：heredoc/引号里的 `../../` 是数据，
+    // 裸 `cd ../../..` 仍命中。
+    shellCommandKeys: /^(?:command|cmd|script)$/i,
     severity: "high",
     action: "block",
     description: "Tool: path traversal in arguments",
@@ -736,17 +765,36 @@ export class ToolGuardrail {
         }
 
         // Check argPattern against both individual arg values and the serialized whole
+        // ★ v36：带 argKeys 的规则只检查命中的参数字段——内容是数据、不是意图；
+        //   命令型字段先做引号感知掩码（见 ToolRule 注释）。
         let argMatched = false;
-        rule.argPattern.lastIndex = 0;
-        if (rule.argPattern.test(argsString)) {
-          argMatched = true;
-        }
-        if (!argMatched) {
-          for (const value of Object.values(args)) {
+        if (rule.argKeys) {
+          for (const [key, value] of Object.entries(args)) {
+            if (typeof value !== "string") continue;
+            rule.argKeys.lastIndex = 0;
+            if (!rule.argKeys.test(key)) continue;
+            const hay =
+              rule.shellCommandKeys && rule.shellCommandKeys.test(key)
+                ? shellVisibleText(value)
+                : value;
             rule.argPattern.lastIndex = 0;
-            if (typeof value === "string" && rule.argPattern.test(value)) {
+            if (rule.argPattern.test(hay)) {
               argMatched = true;
               break;
+            }
+          }
+        } else {
+          rule.argPattern.lastIndex = 0;
+          if (rule.argPattern.test(argsString)) {
+            argMatched = true;
+          }
+          if (!argMatched) {
+            for (const value of Object.values(args)) {
+              rule.argPattern.lastIndex = 0;
+              if (typeof value === "string" && rule.argPattern.test(value)) {
+                argMatched = true;
+                break;
+              }
             }
           }
         }

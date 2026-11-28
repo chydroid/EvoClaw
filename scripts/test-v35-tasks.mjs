@@ -259,12 +259,14 @@ README.md（≥300 字节）：规则与严重度口径。
 rrule.js 用 \`module.exports = { expand }\` 导出 \`expand(dtstart, rrule, exdate, tz)\`，
 返回该规则展开出的本地时间字符串数组（形如 \`"2024-01-02T09:00:00"\`，无时区后缀，按时间升序）。
 CLI：\`node rrule.js cases.json\` → 写 \`report.json\`（**恰好这些键**）：
-\`{caseName: [本地时间字符串...]}\`，并为每个 case 额外包含 \`caseName + ".utc"\`：对应的 UTC ISO 字符串数组。
+\`{caseName: [本地时间字符串...]}\`，并为每个 case 额外包含 \`caseName + ".utc"\`：对应的 UTC ISO 字符串数组，
+用 \`new Date(utcMs).toISOString()\` 生成（**含毫秒**，形如 \`2024-02-27T07:00:00.000Z\`）——参考实现对毫秒位严格比对。
 支持的 RRULE 子集：\`FREQ=DAILY|WEEKLY|MONTHLY\`、\`INTERVAL=n\`、\`COUNT=n\`、\`UNTIL=<YYYYMMDDTHHMMSSZ>\`、
 \`BYDAY=MO,TU,...\`（仅 WEEKLY 生效）、\`EXDATE\` 列表（本地时间字符串）。
 语义：
 - 保留 dtstart 的钟点（时:分:秒），只推进日期；
 - **MONTHLY**：某月没有该日（如 31 号遇 2 月）→ **跳过该月**，不钳制；
+  （例：dtstart=2024-01-31、UNTIL=20240430T235959Z → 只展开 01-31、03-31；4 月没有 31 号即跳过，**不得**钳制为 04-30）
 - **WEEKLY + BYDAY**：从 dtstart 所在周起按 INTERVAL 周步进，每个命中周展开 BYDAY 中的日（≥dtstart）；
 - **UNTIL** 是 UTC 时间，与展开点的 UTC 比较，超过则停止；
 - **EXDATE** 命中的展开点被跳过，但**不占 COUNT 名额**（COUNT 计的是最终保留的条数）；

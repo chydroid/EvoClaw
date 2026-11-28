@@ -91,11 +91,43 @@ async function main() {
     try { verdict = await task.check({ reply, tokens, duration, receipts }); }
     catch (e) { verdict = { ok: false, detail: 'check 异常: ' + String((e && e.message) || e).slice(0, 300) }; }
     let verifyWaited = 0;
-    while (!verdict.ok && verifyWaited < VERIFY_WINDOW_MS && (timedOut || isCheckpointReply)) {
-      await sleep(VERIFY_POLL_MS);
-      verifyWaited += VERIFY_POLL_MS;
+    let sawActive = false;
+    // ★ v36：软窗口只管「没有 durable 记录」的情况；一旦确认后台任务
+    //   running/paused，就沿用它到硬上限（默认 40min）——T4 实证：durable
+    //   任务跑了约 28min 才写完全部文件，20min 软窗口必然把它判成回归。
+    const VERIFY_HARD_CAP_MS = Number(process.env.VERIFY_HARD_CAP_MS) || 2_400_000;
+    // 延迟核验以「后台 durable 任务真正结束」为准，而不是固定睡眠次数。
+    // 轮询 /api/durable-tasks?sessionId=：任务 running/paused 时**不核验**
+    // （避免把写到一半的产物当最终态）；看到该 session 的任务全部结束才核验，
+    // 且那一次核验即终态，不再空转。没有 durable 记录时退回旧的固定窗口。
+    const durableState = async () => {
+      try {
+        const r = await apiRequest(
+          'GET', `/api/durable-tasks?sessionId=${encodeURIComponent(sessionId)}`, null, 15000,
+        );
+        const list = r?.data?.tasks;
+        if (!Array.isArray(list) || list.length === 0) return null;
+        return list.some((t) => t.status === 'running' || t.status === 'paused') ? 'active' : 'done';
+      } catch { return null; }
+    };
+    const runCheck = async () => {
       try { verdict = await task.check({ reply, tokens, duration, receipts }); }
       catch (e) { verdict = { ok: false, detail: 'check 异常: ' + String((e && e.message) || e).slice(0, 300) }; }
+    };
+    while (!verdict.ok && (timedOut || isCheckpointReply)) {
+      const state = await durableState();
+      if (state === 'active') {
+        sawActive = true;
+        if (verifyWaited >= VERIFY_HARD_CAP_MS) { await runCheck(); break; }
+        await sleep(VERIFY_POLL_MS);
+        verifyWaited += VERIFY_POLL_MS;
+        continue;
+      }
+      if (!sawActive && verifyWaited >= VERIFY_WINDOW_MS) break; // 无 durable 记录：软窗口
+      await runCheck();
+      if (verdict.ok || state === 'done') break; // 后台结束或核验通过 → 终态
+      await sleep(VERIFY_POLL_MS);
+      verifyWaited += VERIFY_POLL_MS;
     }
     const delayNote = verifyWaited > 0 ? ` [延迟核验 ${Math.round(verifyWaited / 1000)}s]` : '';
     const status = verdict.ok ? 'success' : timedOut ? 'error' : 'regression';

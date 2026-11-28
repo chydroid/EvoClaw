@@ -258,6 +258,7 @@ export {
   requiresApprovalForShellCommand,
   describeShellRisk,
   shellBlockGuidance,
+  shellVisibleText,
 } from "./shell-command-risk";
 export type { ShellRiskLevel, ShellRiskAssessment } from "./shell-command-risk";
 export {
