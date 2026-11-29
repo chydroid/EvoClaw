@@ -61,8 +61,70 @@ export function apiRequest(method, endpoint, body, timeoutMs = 900000) {
   });
 }
 
-/** 原始 HTTP 请求（用于 Round 2 服务集成测试）。 */
-export function rawRequest({ port, method, path: reqPath, body, headers = {}, timeoutMs = 15000 }) {
+/**
+ * ★ v36：查某 session 的后台 durable 任务状态。
+ * 返回 'active'（running/paused）、'done'（已全部结束）、null（无记录/不可用）。
+ */
+export async function durableTaskState(sessionId) {
+  try {
+    const r = await apiRequest(
+      'GET', `/api/durable-tasks?sessionId=${encodeURIComponent(sessionId)}`, null, 15000,
+    );
+    const list = r?.data?.tasks;
+    if (!Array.isArray(list) || list.length === 0) return null;
+    return list.some((t) => t.status === 'running' || t.status === 'paused') ? 'active' : 'done';
+  } catch { return null; }
+}
+
+/**
+ * ★ v36：延迟核验的公共实现（抽自各轮 runner 的复制循环，避免同类缺陷再漂移）。
+ *
+ * 事故：v35 Task 4 的后台 durable 任务在 20min 软窗口耗尽后才写完全部文件，
+ * 固定窗口拿着旧版产物判了 REGRESSION。语义：后台任务 running/paused 时
+ * **不核验**（避免把写到一半的产物当最终态）；确认结束后再核验一次即终态；
+ * 确认存在后台任务时允许超软窗口，直至硬上限（默认 40min）；无 durable
+ * 记录时退回旧的软窗口轮询。
+ *
+ * @param {object} o
+ * @param {object} o.initialVerdict 首次核验结果
+ * @param {() => Promise<object>} o.check 核验闭包（须自行吞异常，返回 {ok, detail})
+ * @param {string} o.sessionId 本轮 sessionId
+ * @param {boolean} [o.timedOut] 客户端是否超时
+ * @param {boolean} [o.isCheckpointReply] 回复是否为后台交接提示
+ * @returns {Promise<{verdict: object, waited: number}>}
+ */
+export async function verifyUntilDone({
+  initialVerdict,
+  check,
+  sessionId,
+  timedOut = false,
+  isCheckpointReply = false,
+  softWindowMs = Number(process.env.VERIFY_WINDOW_MS) || 1200000,
+  pollMs = Number(process.env.VERIFY_POLL_MS) || 45000,
+  hardCapMs = Number(process.env.VERIFY_HARD_CAP_MS) || 2400000,
+}) {
+  let verdict = initialVerdict;
+  let waited = 0;
+  let sawActive = false;
+  while (!verdict.ok && (timedOut || isCheckpointReply)) {
+    const state = await durableTaskState(sessionId);
+    if (state === 'active') {
+      sawActive = true;
+      if (waited >= hardCapMs) { verdict = await check(); break; }
+      await sleep(pollMs);
+      waited += pollMs;
+      continue;
+    }
+    if (!sawActive && waited >= softWindowMs) break; // 无 durable 记录：旧软窗口
+    verdict = await check();
+    if (verdict.ok || state === 'done') break; // 结束或通过 → 终态
+    await sleep(pollMs);
+    waited += pollMs;
+  }
+  return { verdict, waited };
+}
+
+/** 原始 HTTP 请求（用于 Round 2 服务集成测试）。 */export function rawRequest({ port, method, path: reqPath, body, headers = {}, timeoutMs = 15000 }) {
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body));
     const req = http.request({

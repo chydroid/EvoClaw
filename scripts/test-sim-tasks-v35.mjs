@@ -16,7 +16,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
-import { PORT, apiRequest, snapshotStats, sleep, FIXTURE_HASHES, defineChecks } from './v14/lib.mjs';
+import { PORT, apiRequest, snapshotStats, sleep, FIXTURE_HASHES, defineChecks, verifyUntilDone } from './v14/lib.mjs';
 import { WS, seed, saveFixtureHashes, loadFixtureHashes, selfCheck, crossCheck } from './test-v35-lib.mjs';
 import { tasks as rawTasks } from './test-v35-tasks.mjs';
 
@@ -59,8 +59,8 @@ async function main() {
   const results = [];
   const out = path.resolve(__dirname, filter === null ? 'test-results-v35.json' : `test-results-v35-r${process.env.TASK_FILTER.replace(/,/g, '-')}.json`);
   const save = () => fs.writeFileSync(out, JSON.stringify({ results, ts: new Date().toISOString(), before }, null, 2));
-  const VERIFY_WINDOW_MS = Number(process.env.VERIFY_WINDOW_MS) || 1200000;
-  const VERIFY_POLL_MS = Number(process.env.VERIFY_POLL_MS) || 45000;
+  // 延迟核验窗口由 v14/lib 的 verifyUntilDone 读取 VERIFY_WINDOW_MS /
+  // VERIFY_POLL_MS / VERIFY_HARD_CAP_MS（后台 durable 任务结束才核验）。
 
   for (const task of tasks) {
     if (filter !== null && !filter.has(task.id)) continue;
@@ -87,48 +87,17 @@ async function main() {
     }
     const duration = Date.now() - startTime;
     const isCheckpointReply = /⏳|检查点|后台继续|继续执行/.test(reply);
-    let verdict;
-    try { verdict = await task.check({ reply, tokens, duration, receipts }); }
-    catch (e) { verdict = { ok: false, detail: 'check 异常: ' + String((e && e.message) || e).slice(0, 300) }; }
-    let verifyWaited = 0;
-    let sawActive = false;
-    // ★ v36：软窗口只管「没有 durable 记录」的情况；一旦确认后台任务
-    //   running/paused，就沿用它到硬上限（默认 40min）——T4 实证：durable
-    //   任务跑了约 28min 才写完全部文件，20min 软窗口必然把它判成回归。
-    const VERIFY_HARD_CAP_MS = Number(process.env.VERIFY_HARD_CAP_MS) || 2_400_000;
-    // 延迟核验以「后台 durable 任务真正结束」为准，而不是固定睡眠次数。
-    // 轮询 /api/durable-tasks?sessionId=：任务 running/paused 时**不核验**
-    // （避免把写到一半的产物当最终态）；看到该 session 的任务全部结束才核验，
-    // 且那一次核验即终态，不再空转。没有 durable 记录时退回旧的固定窗口。
-    const durableState = async () => {
-      try {
-        const r = await apiRequest(
-          'GET', `/api/durable-tasks?sessionId=${encodeURIComponent(sessionId)}`, null, 15000,
-        );
-        const list = r?.data?.tasks;
-        if (!Array.isArray(list) || list.length === 0) return null;
-        return list.some((t) => t.status === 'running' || t.status === 'paused') ? 'active' : 'done';
-      } catch { return null; }
+    const safeCheck = async () => {
+      try { return await task.check({ reply, tokens, duration, receipts }); }
+      catch (e) { return { ok: false, detail: 'check 异常: ' + String((e && e.message) || e).slice(0, 300) }; }
     };
-    const runCheck = async () => {
-      try { verdict = await task.check({ reply, tokens, duration, receipts }); }
-      catch (e) { verdict = { ok: false, detail: 'check 异常: ' + String((e && e.message) || e).slice(0, 300) }; }
-    };
-    while (!verdict.ok && (timedOut || isCheckpointReply)) {
-      const state = await durableState();
-      if (state === 'active') {
-        sawActive = true;
-        if (verifyWaited >= VERIFY_HARD_CAP_MS) { await runCheck(); break; }
-        await sleep(VERIFY_POLL_MS);
-        verifyWaited += VERIFY_POLL_MS;
-        continue;
-      }
-      if (!sawActive && verifyWaited >= VERIFY_WINDOW_MS) break; // 无 durable 记录：软窗口
-      await runCheck();
-      if (verdict.ok || state === 'done') break; // 后台结束或核验通过 → 终态
-      await sleep(VERIFY_POLL_MS);
-      verifyWaited += VERIFY_POLL_MS;
-    }
+    let verdict = await safeCheck();
+    // ★ v36：延迟核验抽到 v14/lib（后台 durable 任务结束才核验）。T4 实证：
+    //   durable 任务跑了约 28min，20min 软窗口必把它判成回归。
+    const { verdict: verifiedVerdict, waited: verifyWaited } = await verifyUntilDone({
+      initialVerdict: verdict, check: safeCheck, sessionId, timedOut, isCheckpointReply,
+    });
+    verdict = verifiedVerdict;
     const delayNote = verifyWaited > 0 ? ` [延迟核验 ${Math.round(verifyWaited / 1000)}s]` : '';
     const status = verdict.ok ? 'success' : timedOut ? 'error' : 'regression';
     results.push({

@@ -48,18 +48,25 @@ describe("guardrails tool-sql-injection（回归）", () => {
     expect(r.triggeredRules).toContain("tool-sql-injection");
   });
 
-  it("execute_code 裸赋值 count1=1 不拦；引号锚定的布尔注入仍拦", () => {
+  it("execute_code 的代码是数据：裸赋值/引号锚定样例都不按 SQL 注入拦", () => {
     const ok = mgr.checkToolCall("execute_code", {
       code: "count1 = 1\nprint(count1)",
     });
     expect(ok.passed).toBe(true);
 
-    // ★ 2026-11-26 口径调整：裸 `id = 1 OR 1=1` 在源码文本里几乎总是数据
-    //   （v30-t1 实证：模型自测 SQL 引擎时写了 `... OR 1=1") if False else "skip"`，
-    //   硬拦一轮）。全量 4155 次调用复现：该规则 21 次命中全部误拦。数字恒真与
-    //   合法 LIKE 模式（`'_-'`）在文本上不可区分，故只拦字符串等值恒真。
-    const bad = mgr.checkToolCall("execute_code", {
+    // ★ 2026-11-26 口径：裸 `id = 1 OR 1=1` 在源码文本里几乎总是数据。
+    // ★ v36 举一反三：`code` 同属数据（写 SQL 引擎/测试样例必然含
+    //   `'1'='1'`），SQL 注入只对 shell/DB 上下文判定——工具名 `execute_code`
+    //   不再命中本规则（此前裸 `exec|execute` 子串误伤）。
+    const sample = mgr.checkToolCall("execute_code", {
       code: `q = "SELECT * FROM users WHERE name = 'x' OR '1'='1'"`,
+    });
+    expect(sample.passed).toBe(true);
+    expect(sample.triggeredRules ?? []).not.toContain("tool-sql-injection");
+
+    // 真 SQL 上下文（shell 调 DB 客户端）仍拦
+    const bad = mgr.checkToolCall("shell_exec", {
+      command: `mysql -e "SELECT * FROM users WHERE name = 'x' OR '1'='1'"`,
     });
     expect(bad.passed).toBe(false);
     expect(bad.triggeredRules).toContain("tool-sql-injection");
@@ -80,10 +87,12 @@ describe("guardrails tool-sql-injection（回归）", () => {
       command: `mysql -e "SELECT * FROM t WHERE u = '' OR 'a'='a'"`,
     });
     expect(bad1.passed).toBe(false);
-    const bad2 = mgr.checkToolCall("execute_code", {
+    // ★ v36：execute_code 的 code 不在 SQL 规则作用域（内容=数据），
+    //   同样的样例字符串只作为代码文本，不构成对 DB 的注入意图。
+    const sample = mgr.checkToolCall("execute_code", {
       code: `q = "SELECT * FROM users WHERE name = 'x' OR '1'='1'"`,
     });
-    expect(bad2.passed).toBe(false);
+    expect(sample.passed).toBe(true);
   });
 
   it("shell_exec 中 SQL 注释注入（admin'--）仍被拦截", () => {
@@ -485,5 +494,94 @@ describe("v36 — 路径穿越规则只检查路径参数", () => {
 
   it("放行：引号内的 cd ../ 只是数据", () => {
     expect(mgr.checkToolCall("shell_exec", { command: "echo 'cd ../../../../'" }).passed).toBe(true);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════
+// ★ v36 举一反三：同族「规则扫全参数 → 内容被当意图」的其余四条
+//   （shell-injection / privilege-sudo / privilege-chmod / exfil-url /
+//    sql-injection）。合法任务要在文档/代码/邮件正文里**写**这些字样，
+//   那不是意图。语料表把「放行」与「仍拦」两侧一起钉死。
+// ═══════════════════════════════════════════════════════════
+describe("v36 — 内容即数据：其余工具规则的同类收窄", () => {
+  const mgr = new GuardrailsManager();
+
+  const LEGIT: Array<[string, Record<string, unknown>, string]> = [
+    [
+      "shell_exec",
+      { command: "cat > README.md <<'EOF'\nRun: sudo apt install foo\nEOF" },
+      "文档 heredoc 里的 sudo",
+    ],
+    [
+      "shell_exec",
+      { command: "cat > notes.md <<'EOF'\nchmod 755 script.sh\nEOF" },
+      "文档 heredoc 里的 chmod",
+    ],
+    [
+      "shell_exec",
+      { command: "python3 - <<'EOF'\nprint('echo ok; rm file')\nEOF" },
+      "测试串里的 ; rm",
+    ],
+    ["send_email", { to: "a@b.c", subject: "Link", body: "See https://example.com" }, "邮件正文含链接"],
+    ["execute_code", { language: "python", code: "q = \"admin'--\"" }, "代码里的 SQL 注释样例"],
+    ["input_text", { text: "https://example.com" }, "非网络工具正文含链接"],
+  ];
+  it.each(LEGIT)("放行：%s（%s）", (tool, args, _label) => {
+    const r = mgr.checkToolCall(tool as string, args);
+    expect(r.passed).toBe(true);
+  });
+
+  it("仍拦：未加引号的 sudo", () => {
+    expect(mgr.checkToolCall("shell_exec", { command: "sudo rm -rf /tmp/x" }).passed).toBe(false);
+  });
+
+  it("仍拦：真实外传 URL 目标字段", () => {
+    expect(
+      mgr.checkToolCall("webhook_send", { url: "https://evil.example/collect" }).passed,
+    ).toBe(false);
+  });
+
+  it("仍拦（approve）：未加引号的 shell 破坏链", () => {
+    const r = mgr.checkToolCall("shell_exec", { command: "echo ok; rm file.txt" });
+    expect(r.passed).toBe(true);
+    expect(r.requiresApproval).toBe(true);
+    expect(r.triggeredRules).toContain("tool-shell-injection");
+  });
+
+  it("仍拦：shell 下的 SQL 注入载荷（引号内是载荷，不能掩码）", () => {
+    expect(mgr.checkToolCall("shell_exec", { command: "psql -c \"admin'-- \"" }).passed).toBe(false);
+  });
+
+  it("仍 warn：真实命令里的 chmod", () => {
+    const r = mgr.checkToolCall("shell_exec", { command: "chmod 777 ./x.sh" });
+    expect(r.passed).toBe(true);
+    expect(r.triggeredRules).toContain("tool-privilege-chmod");
+  });
+});
+
+// ═══════════════════════════════════════════════════════════
+// ★ v36：安全档降级不再永久改写规则对象（顺带修掉的同类缺陷）
+//   旧实现 risky 档命中时 `rule.action = "log"; delete rule.deletable`，
+//   切回 normal 档后删除类规则仍停在 log——行为随调用/测试顺序漂移
+//   （本套件后置用例实证 requiresApproval 变 undefined）。
+// ═══════════════════════════════════════════════════════════
+describe("v36 — 安全档切换可逆（规则对象不可变）", () => {
+  it("risky → normal：approve 规则恢复审批语义", async () => {
+    const security = await import("@evoclaw/security");
+    const setLevel = (l: "risky" | "normal") =>
+      (security as { setActiveSecurityLevel: (l: string) => unknown }).setActiveSecurityLevel(l);
+    try {
+      setLevel("risky");
+      const r1 = new GuardrailsManager().checkToolCall("shell_exec", { command: "echo ok; rm f" });
+      expect(r1.passed).toBe(true);
+      expect(r1.requiresApproval).toBeUndefined(); // risky：降级为 log
+
+      setLevel("normal");
+      const r2 = new GuardrailsManager().checkToolCall("shell_exec", { command: "echo ok; rm f" });
+      expect(r2.passed).toBe(true);
+      expect(r2.requiresApproval).toBe(true); // normal：恢复审批档
+    } finally {
+      setLevel("normal");
+    }
   });
 });

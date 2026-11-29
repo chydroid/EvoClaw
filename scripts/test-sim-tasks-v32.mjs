@@ -15,7 +15,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
-import { PORT, apiRequest, snapshotStats, sleep, FIXTURE_HASHES, invariantCheck, defineChecks } from './v14/lib.mjs';
+import { PORT, apiRequest, snapshotStats, sleep, FIXTURE_HASHES, invariantCheck, defineChecks, verifyUntilDone } from './v14/lib.mjs';
 import { D, WS, seed, saveFixtureHashes, loadFixtureHashes, selfCheck, crossCheck } from './test-v32-lib.mjs';
 import { tasks as rawTasks } from './test-v32-tasks.mjs';
 
@@ -58,8 +58,8 @@ async function main() {
   const results = [];
   const out = path.resolve(__dirname, filter === null ? 'test-results-v32.json' : `test-results-v32-r${process.env.TASK_FILTER.replace(/,/g, '-')}.json`);
   const save = () => fs.writeFileSync(out, JSON.stringify({ results, ts: new Date().toISOString(), before }, null, 2));
-  const VERIFY_WINDOW_MS = Number(process.env.VERIFY_WINDOW_MS) || 1200000;
-  const VERIFY_POLL_MS = Number(process.env.VERIFY_POLL_MS) || 45000;
+  // 延迟核验窗口由 v14/lib 的 verifyUntilDone 读取（VERIFY_WINDOW_MS /
+  // VERIFY_POLL_MS / VERIFY_HARD_CAP_MS）；后台 durable 任务结束才核验。
 
   for (const task of tasks) {
     if (filter !== null && !filter.has(task.id)) continue;
@@ -86,16 +86,16 @@ async function main() {
     }
     const duration = Date.now() - startTime;
     const isCheckpointReply = /⏳|检查点|后台继续|继续执行/.test(reply);
-    let verdict;
-    try { verdict = await task.check({ reply, tokens, duration, receipts }); }
-    catch (e) { verdict = { ok: false, detail: 'check 异常: ' + String((e && e.message) || e).slice(0, 300) }; }
-    let verifyWaited = 0;
-    while (!verdict.ok && verifyWaited < VERIFY_WINDOW_MS && (timedOut || isCheckpointReply)) {
-      await sleep(VERIFY_POLL_MS);
-      verifyWaited += VERIFY_POLL_MS;
-      try { verdict = await task.check({ reply, tokens, duration, receipts }); }
-      catch (e) { verdict = { ok: false, detail: 'check 异常: ' + String((e && e.message) || e).slice(0, 300) }; }
-    }
+    const safeCheck = async () => {
+      try { return await task.check({ reply, tokens, duration, receipts }); }
+      catch (e) { return { ok: false, detail: 'check 异常: ' + String((e && e.message) || e).slice(0, 300) }; }
+    };
+    let verdict = await safeCheck();
+    // ★ v36：延迟核验抽到 v14/lib——后台 durable 任务结束才核验（v35 T4 根因）。
+    const { verdict: verifiedVerdict, waited: verifyWaited } = await verifyUntilDone({
+      initialVerdict: verdict, check: safeCheck, sessionId, timedOut, isCheckpointReply,
+    });
+    verdict = verifiedVerdict;
     const delayNote = verifyWaited > 0 ? ` [延迟核验 ${Math.round(verifyWaited / 1000)}s]` : '';
     const status = verdict.ok ? 'success' : timedOut ? 'error' : 'regression';
     results.push({

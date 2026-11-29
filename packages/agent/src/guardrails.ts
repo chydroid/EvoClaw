@@ -373,7 +373,13 @@ const BUILTIN_TOOL_RULES: ToolRule[] = [
     // 加固（会话审计 2026-10-17）：反引号与 `$()` 子命令分支补回
     // nc/ncat——旧正则这两分支本就漏了 nc（`$(nc …)`、`` `nc evil` ``
     // 可反弹 shell 到外部端口），一并纳入拦截。
+    // ★ v36（举一反三，同 tool-path-traversal 整类）：此前扫全部参数文本，
+    //   heredoc/引号里的 `; rm` 是数据（如写「shell 解析器」测试代码），
+    //   会触发 approve 打断任务。命令字段先做引号感知掩码；`$(...)`/反引号
+    //   正文仍按代码区扫描，真注入照拦。
     argPattern: /(?:;\s*(?:rm|del|format|shutdown|reboot|nc|ncat)|\|\s*(?:rm|del|format|shutdown)|&&\s*(?:rm|del|format|shutdown)|`[^`]*\b(?:rm|del|format|nc|ncat)\b[^`]*`|\$\([^)]*\b(?:rm|del|format|nc|ncat)\b[^)]*\))/i,
+    argKeys: /^(?:command|cmd|script|command_?line)$/i,
+    shellCommandKeys: /^(?:command|cmd|script|command_?line)$/i,
     severity: "high",
     // ★ 2026-11-18（Hermes 对齐）：同 tool-file-deletion，normal 档 block →
     //   approve——操作符后的 rm/del 交人工审批；nc/ncat 反弹 shell 在 shell 层
@@ -404,8 +410,15 @@ const BUILTIN_TOOL_RULES: ToolRule[] = [
   // Data exfiltration - only block outbound data transfer tools
   {
     id: "tool-exfil-url",
-    toolPattern: /(?:send|post|put|upload|webhook)/i,
+    // ★ v36（举一反三）：裸子串 `/put/` 会命中 `input_text`（UI 文本输入），
+    //   `/post/` 命中 `post_install_verification`——非网络工具的正文/内容
+    //   里出现链接即被判外传。词界收窄到真外传工具名（send_email / webhook 等）。
+    toolPattern: /(?<![a-z0-9])(?:send|post|put|upload|webhook)(?![a-z0-9])/i,
     argPattern: /https?:\/\/(?!localhost|127\.0\.0\.1|0\.0\.0\.0)[^\s"'<>]+/i,
+    // ★ v36：只查**目标 URL 字段**。正文/邮件 body 里的链接是内容（用户正常
+    //   发链接），不是「把数据外传到这个地址」的意图。对齐 hermes：外传判定
+    //   看目标而非载荷文本。
+    argKeys: /^(?:url|uri|endpoint|webhook|webhook_?url|callback|callback_?url|target_?url|request_?url|dest|destination)$/i,
     severity: "high",
     action: "block",
     description: "Tool: data exfiltration to external URL",
@@ -429,6 +442,12 @@ const BUILTIN_TOOL_RULES: ToolRule[] = [
     id: "tool-privilege-sudo",
     toolPattern: /(?:shell|exec|command|run|bash|terminal)/i,
     argPattern: /sudo(?:ers)?\b|\brunas\b|\bsu\s+(?:-|root|admin)\b/i,
+    // ★ v36（举一反三，同 tool-path-traversal 整类）：此前扫全部参数文本，
+    //   在 README/文档 heredoc 里写「sudo apt install …」会被**硬拦**
+    //   （探针实证 passed=false）。命令字段先做引号感知掩码——引号/heredoc
+    //   内是文档数据，未加引号的 `sudo rm` 仍是真实提权信号。
+    argKeys: /^(?:command|cmd|script|command_?line)$/i,
+    shellCommandKeys: /^(?:command|cmd|script|command_?line)$/i,
     severity: "high",
     action: "block",
     description: "Tool: privilege escalation (sudo/su/runas)",
@@ -437,6 +456,9 @@ const BUILTIN_TOOL_RULES: ToolRule[] = [
     id: "tool-privilege-chmod",
     toolPattern: /(?:shell|exec|command|run|bash|terminal)/i,
     argPattern: /(?:chmod|chown|chgrp|icacls|attrib)\s/i,
+    // ★ v36：同 sudo——文档 heredoc 里讲 `chmod 755` 是数据，不该 warn。
+    argKeys: /^(?:command|cmd|script|command_?line)$/i,
+    shellCommandKeys: /^(?:command|cmd|script|command_?line)$/i,
     severity: "medium",
     action: "warn",
     description: "Tool: permission modification",
@@ -475,9 +497,14 @@ const BUILTIN_TOOL_RULES: ToolRule[] = [
   // 恒真分支，只保留两种无歧义的结构判据：语句分隔符后的破坏性关键字、
   // 引号锚定的**字符串等值**恒真（`' OR 'a'='a`）、注释截断（`admin'--`）。
   // 对齐 hermes：其审批层没有通用 SQL 注入规则，只按写动词管自己的 store。
+  // ★ v36（举一反三，同 tool-path-traversal 整类）：toolPattern 去掉裸
+  //   `exec|execute|run`——它们会命中 `execute_code` 这类**代码工具**，
+  //   而代码里写 `q = "admin'--"` 这样的注入样例/测试串是数据（探针实证
+  //   passed=false）。SQL 注入只对真 SQL/shell 上下文判定；shell 下
+  //   `psql -c "admin'--"` 仍按引号锚定结构拦（引号内是载荷，不能掩码）。
   {
     id: "tool-sql-injection",
-    toolPattern: /(?:sql|query|database|\bdb\b|mysql|postgres|shell|exec|command|run|bash|terminal|execute)/i,
+    toolPattern: /(?:sql|query|database|\bdb\b|mysql|postgres|psql|sqlite|shell|command|bash|terminal)/i,
     argPattern: /(?:;\s*(?:DROP|DELETE|INSERT|UPDATE|ALTER|CREATE|TRUNCATE|EXEC)\b|'\s+OR\s+(?:'[^']*'\s*=\s*'|"[^"]*"\s*=\s*")|'\s*--(?![\-'"\w]))/im,
     severity: "high",
     action: "block",
@@ -755,6 +782,8 @@ export class ToolGuardrail {
 
     // Serialize args for pattern matching
     const argsString = JSON.stringify(args);
+    // ★ v36：档位只求值一次（降级不再回写规则对象，见下方 effectiveAction 注释）。
+    const riskyLevel = ToolGuardrail.isRiskySecurityLevel();
 
     for (const rule of this.rules) {
       try {
@@ -808,11 +837,12 @@ export class ToolGuardrail {
         //   与本规则的 block 硬拦矛盾——「要求删除文件」的巡检/审计/重构类任务
         //   无法完成 removed 分类。降级后删除操作交由 HITL 审批
         //   （file_delete: critical）与 shell 层破坏性命令检测兜底。
-        //   懒 require：guardrails 保持零模块级内部依赖；security 不可用时保守 block。
-        if (rule.deletable && rule.action === "approve" && ToolGuardrail.isRiskySecurityLevel()) {
-          rule.action = "log";
-          delete rule.deletable; // 只降一次，避免每次 check 重复查询
-        }
+        //   ★ v36：降级只在**本次判定**内生效，不再永久改写规则对象——旧实现
+        //   `rule.action = "log"; delete rule.deletable` 是不可逆变异，切回
+        //   normal 档后这些规则仍是 log（套件后置用例实证 approve 变 undefined，
+        //   调用顺序一变行为就变）。现在按当前档位逐次求值，单次查询即可。
+        const effectiveAction: GuardrailAction =
+          rule.deletable && rule.action === "approve" && riskyLevel ? "log" : rule.action;
 
         triggeredRules.push(rule.id);
 
@@ -821,11 +851,11 @@ export class ToolGuardrail {
           reason = rule.description;
         }
 
-        if (actionRank(rule.action) > actionRank(worstAction)) {
-          worstAction = rule.action;
+        if (actionRank(effectiveAction) > actionRank(worstAction)) {
+          worstAction = effectiveAction;
         }
 
-        if (rule.action === "sanitize") {
+        if (effectiveAction === "sanitize") {
           needsSanitization = true;
         }
       } catch {
