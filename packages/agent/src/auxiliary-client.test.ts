@@ -280,5 +280,75 @@ describe("auxiliary-client", () => {
       ).rejects.toThrow("boom");
       expect(chatFn).toHaveBeenCalledTimes(1);
     });
+
+    // ★ 2026-11-30（v38 实证）：主 provider 返回 403（上游安全系统拒绝）时，
+    //   此前只回退 402/429 → 链上健康 provider 一次都不试，侧任务直接失败。
+    it("v38: falls back on HTTP 403 provider-scoped failure", async () => {
+      const seen: string[] = [];
+      const chatFn = vi.fn(async (runtime: AuxRuntime): Promise<AuxCallResult> => {
+        seen.push(runtime.baseUrl ?? "");
+        if (runtime.baseUrl === "http://a/v1") {
+          throw Object.assign(new Error("safety rejected"), { status: 403 });
+        }
+        return { content: "from-b", model: "m2", provider: runtime.provider, runtime };
+      });
+      const config = {
+        configuredProviders: [
+          { id: "a", name: "A", provider: "custom", model: "m1", apiKey: "k1", baseURL: "http://a/v1" },
+          { id: "b", name: "B", provider: "custom", model: "m2", apiKey: "k2", baseURL: "http://b/v1" },
+        ],
+      };
+      const result = await callAuxLLM(
+        { task: "generic", messages: [{ role: "user", content: "hi" }] },
+        { provider: "A", model: "m1", apiKey: "k1", baseUrl: "http://a/v1" },
+        chatFn,
+        config,
+      );
+      expect(result.content).toBe("from-b");
+      expect(seen).toEqual(["http://a/v1", "http://b/v1"]);
+    });
+
+    // ★ 2026-11-30（v38）：同一 provider kind 的不同端点此前按 kind 去重，
+    //   第二个永远不会被尝试。改为按身份（kind+key+baseURL）去重。
+    it("v38: tries same-kind providers with different endpoints", async () => {
+      const seen: string[] = [];
+      const chatFn = vi.fn(async (runtime: AuxRuntime): Promise<AuxCallResult> => {
+        seen.push(runtime.baseUrl ?? "");
+        if (seen.length === 1) {
+          throw Object.assign(new Error("insufficient credits"), { status: 402 });
+        }
+        return { content: "second-ok", model: "m", provider: runtime.provider, runtime };
+      });
+      const config = {
+        configuredProviders: [
+          { id: "a", name: "A", provider: "custom", model: "m1", apiKey: "k1", baseURL: "http://a/v1" },
+          { id: "b", name: "B", provider: "custom", model: "m2", apiKey: "k2", baseURL: "http://b/v1" },
+        ],
+      };
+      const result = await callAuxLLM(
+        { task: "generic", messages: [{ role: "user", content: "hi" }] },
+        { provider: "custom-a", model: "m1", apiKey: "k1", baseUrl: "http://a/v1" },
+        chatFn,
+        config,
+      );
+      expect(result.content).toBe("second-ok");
+      expect(seen).toEqual(["http://a/v1", "http://b/v1"]);
+    });
+
+    // 请求形态类错误（format）换人无意义 → 保持 fail-fast
+    it("v38: does not fail over on request-shape (format) errors", async () => {
+      const chatFn = vi.fn(async (): Promise<AuxCallResult> => {
+        throw Object.assign(new Error("bad request shape"), { code: "format_error" });
+      });
+      await expect(
+        callAuxLLM(
+          { task: "generic", messages: [{ role: "user", content: "hi" }] },
+          { provider: "openai", model: "gpt-4o", apiKey: "sk-main" },
+          chatFn,
+          { configuredProviders: [{ id: "b", name: "B", provider: "custom", model: "m2", apiKey: "k2", baseURL: "http://b/v1" }] },
+        ),
+      ).rejects.toThrow("bad request shape");
+      expect(chatFn).toHaveBeenCalledTimes(1);
+    });
   });
 });

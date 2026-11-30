@@ -138,3 +138,38 @@ describe("executor slash 命令产品化接线（/btw /plan /review）", () => {
     expect(r.reply).toContain("`/learn");
   });
 });
+
+// ═══════════════════════════════════════════════════════════
+// ★ 2026-11-30（v38 实证，F3 分类不完备同族）：
+//   callLLMOnce 在 HTTP 失败时不抛错，而是返回 {content:null, classifiedError}。
+//   此前 buildAuxChatFn 只看 content → 失败被吞成「空串成功」，callAuxLLM 的
+//   回退链一次也不会触发。现在必须把 classifiedError 转成错误抛出，
+//   让回退链按 isAuxFailoverError 判定换人。
+// ═══════════════════════════════════════════════════════════
+describe("★ v38：aux 失败必须可回退（classifiedError 不被吞成空串）", () => {
+  it("/btw：主 provider 返回 content_policy → 回退到下一个已配置 provider 并成功", async () => {
+    const seen: string[] = [];
+    mockCallLLMOnce.mockImplementation(async (provider: any) => {
+      seen.push(provider.name);
+      if (provider.name === "aux:anthropic") {
+        return {
+          message: { role: "assistant", content: null },
+          tokensUsed: 0, promptTokens: 0,
+          classifiedError: { type: "content_policy", reason: "content_policy_blocked", retryable: false, message: "blocked" },
+        };
+      }
+      return { message: { role: "assistant", content: "FALLBACK-OK" }, tokensUsed: 7, promptTokens: 5 };
+    });
+    const executor = new AgentModelExecutor(new ServiceRegistry(), new EventBus());
+    executor.configureProviders([
+      { id: "p1", name: "main", provider: "anthropic", model: "claude-opus-4", apiKey: "sk-a",
+        maxTokens: 4096, temperature: 0, timeout: 30_000, enabled: true, order: 0 },
+      { id: "p2", name: "second", provider: "openai", model: "gpt-4o", apiKey: "sk-b", baseURL: "http://second/v1",
+        maxTokens: 4096, temperature: 0, timeout: 30_000, enabled: true, order: 1 },
+    ]);
+    (executor as any).conversationHistory.set("s1", [{ role: "user", content: "hi" }]);
+    const r = await (executor as any).handleSlashCommand("/btw 问题", "s1", Date.now());
+    expect(r.reply).toContain("FALLBACK-OK");
+    expect(seen.length).toBeGreaterThanOrEqual(2);
+  });
+});

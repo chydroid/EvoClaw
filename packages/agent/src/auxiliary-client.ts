@@ -44,10 +44,13 @@ export interface AuxRuntime {
   model: string | null;
   apiKey: string | null;
   baseUrl: string | null;
-  /** 来源：main / openrouter / nous / custom / anthropic / direct / override */
+  /** 来源：main / configured / openrouter / nous / custom / anthropic / direct / override */
   source: string;
   /** 是否支持 vision */
   visionCapable: boolean;
+  /** ★ 2026-11-30（v38）：人可读的 provider 名（用于日志/错误归因）。
+   *  自定义端点此前一律显示 `aux:unknown`，两条失败记录无法区分是哪个供应商。 */
+  label?: string;
 }
 
 /** side-task LLM 调用请求 */
@@ -127,6 +130,22 @@ export interface AuxiliaryConfig {
     apiKey?: string;
     model?: string;
   };
+  /**
+   * ★ 2026-11-30（v38 实证）：主配置里**已启用的全部 provider**（按 order 升序）。
+   *
+   * 事故：side-task 回退链此前只拿到「第一个 enabled provider」作为 main，
+   * 其余 4 个健康 provider 完全不在链里；主 provider 一旦 403/402/429，
+   * 侧任务直接失败（实测 T1/T2 的 aux 调用 403 后零回退）。
+   * 传入后，它们作为 main 之后的候选 runtime 依次尝试。
+   */
+  configuredProviders?: Array<{
+    id?: string;
+    name?: string;
+    provider: string;
+    model: string;
+    apiKey?: string | null;
+    baseURL?: string | null;
+  }>;
 }
 
 // ── 解析链 ─────────────────────────────────────────────────
@@ -184,6 +203,7 @@ export function resolveAuxRuntime(
         baseUrl: main.baseUrl ?? null,
         source: "main",
         visionCapable: mainVision,
+        label: main.provider,
       };
     }
   }
@@ -308,10 +328,64 @@ export function isRateLimitError(err: unknown): boolean {
 // ── 核心调用：带回退的 side-task LLM ───────────────────────
 
 /**
+ * 判断辅助调用失败是否应换下一个供应商。
+ *
+ * ★ 2026-11-30（v38 实证）：此前只回退 402/429。实测主 provider 返回
+ * `403 content_policy`（上游安全系统拒绝）时直接抛错，链上其余健康 provider
+ * 一次都没被尝试。供应商**作用域内**的失败（认证/计费/策略/限流/超时/网络/5xx）
+ * 都应换人；请求形态类（400/404/422）换人也一样失败，保持 fail-fast。
+ */
+export function isAuxFailoverError(err: unknown): boolean {
+  if (isCreditExhaustedError(err) || isRateLimitError(err)) return true;
+  if (!err || typeof err !== "object") return false;
+  const e = err as { status?: number; statusCode?: number; code?: string; name?: string; message?: string; retryable?: boolean };
+  const status = e.status ?? e.statusCode;
+  if (typeof status === "number") {
+    if (status === 401 || status === 403 || status === 408) return true;
+    if (status >= 500) return true;
+  }
+  const code = String(e.code ?? "").toLowerCase();
+  // buildAuxChatFn 把 callLLMOnce 的 classifiedError.type 透传成 code；
+  // 请求形态类（format/format_error）换人无意义，其余供应商作用域错误都换人。
+  if (code === "format" || code === "format_error") return false;
+  if (code === "content_policy" || code === "auth" || code === "billing" ||
+      code === "model_not_found" || code === "provider_policy" ||
+      code === "upstream_blocked" || code === "ssl_cert" ||
+      code === "timeout" || code === "network" || code === "rate_limit" ||
+      code === "provider_error" || code === "overloaded" ||
+      code === "context_overflow" || code === "output_cap" ||
+      code === "payload_too_large") {
+    return true;
+  }
+  const text = `${e.code ?? ""} ${e.name ?? ""} ${e.message ?? ""}`.toLowerCase();
+  return (
+    text.includes("timeout") ||
+    text.includes("timed out") ||
+    text.includes("abort") ||
+    text.includes("econnreset") ||
+    text.includes("econnrefused") ||
+    text.includes("enotfound") ||
+    text.includes("socket hang up") ||
+    text.includes("overloaded") ||
+    text.includes("policy") ||
+    text.includes("safety") ||
+    text.includes("guardrail") ||
+    text.includes("authentication") ||
+    text.includes("unauthorized")
+  );
+}
+
+/** runtime 身份（去重键）：同一 provider 种类的不同端点/密钥是不同候选。 */
+function runtimeIdentity(r: AuxRuntime): string {
+  return `${r.provider}|${r.apiKey ?? ""}|${r.baseUrl ?? ""}`;
+}
+
+/**
  * 调用 side-task LLM，带供应商回退。
  *
- * 解析链：主供应商 → OpenRouter → 自定义 → Anthropic → 直连 → None
- * 402/积分耗尽 → 自动重试下一供应商
+ * 解析链：主供应商 → 其余已配置供应商（order 序）→ OpenRouter →
+ *         自定义 → Anthropic → 直连 → None
+ * 供应商作用域失败 → 自动重试下一供应商（见 isAuxFailoverError）
  *
  * @param req 调用请求
  * @param main 主供应商上下文
@@ -325,7 +399,9 @@ export async function callAuxLLM(
   config: AuxiliaryConfig = {},
 ): Promise<AuxCallResult> {
   const requireVision = req.requireVision ?? false;
-  const tried: Set<ProviderKind> = new Set();
+  // ★ 2026-11-30（v38）：按**身份**去重，不再按 provider kind——此前两个不同
+  //   端点的 `unknown` 类供应商只能试到第一个，第二个永远不会被尝试。
+  const tried: Set<string> = new Set();
 
   // 构建回退链
   const chain: AuxRuntime[] = [];
@@ -335,26 +411,24 @@ export async function callAuxLLM(
   // 收集所有可能的 runtime 作为回退
   const allRuntimes = collectAllRuntimes(main, config, requireVision);
   for (const r of allRuntimes) {
-    if (!chain.some((c) => c.provider === r.provider && c.apiKey === r.apiKey)) {
+    if (!chain.some((c) => runtimeIdentity(c) === runtimeIdentity(r))) {
       chain.push(r);
     }
   }
 
   let lastErr: unknown = null;
   for (const runtime of chain) {
-    if (tried.has(runtime.provider)) continue;
-    tried.add(runtime.provider);
+    const id = runtimeIdentity(runtime);
+    if (tried.has(id)) continue;
+    tried.add(id);
 
     try {
       const result = await chatFn(runtime, req);
       return result;
     } catch (err) {
       lastErr = err;
-      // 402/积分耗尽 → 回退到下一供应商
-      if (isCreditExhaustedError(err) || isRateLimitError(err)) {
-        continue;
-      }
-      // 其他错误 → 直接抛出（非瞬时错误，回退无意义）
+      if (isAuxFailoverError(err)) continue;
+      // 请求形态类错误 → 换人无意义，直接抛出
       throw err;
     }
   }
@@ -381,8 +455,24 @@ export function collectAllRuntimes(
         baseUrl: main.baseUrl ?? null,
         source: "main",
         visionCapable: mainVision,
+        label: main.provider,
       });
     }
+  }
+
+  // ★ 2026-11-30（v38）：主配置里其余已启用 provider（order 序）。
+  //   此前侧任务只挂在第一个 enabled provider 上，其余健康 provider 不在链里。
+  for (const p of config.configuredProviders ?? []) {
+    if (!p.model) continue;
+    runtimes.push({
+      provider: classifyProvider(p.name ?? p.provider),
+      model: p.model,
+      apiKey: p.apiKey ?? null,
+      baseUrl: p.baseURL ?? null,
+      source: "configured",
+      visionCapable: requireVision,
+      label: p.name ?? p.id ?? p.provider,
+    });
   }
 
   // 环境变量供应商

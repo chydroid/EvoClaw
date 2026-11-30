@@ -4020,6 +4020,7 @@ export class AgentModelExecutor {
             baseUrl: main.baseURL ?? undefined,
           },
           this.buildAuxChatFn(sessionId),
+          this.buildAuxConfig(),
         );
         return { answer: aux.content, tokensUsed: aux.usage?.totalTokens ?? 0 };
       },
@@ -4140,6 +4141,23 @@ export class AgentModelExecutor {
    * → openai（OpenAI 兼容 POST + runtime baseURL）。runtime.model 为空（env 回退供应商）
    * 时借用主模型；两者皆缺则抛错（callAuxLLM 对非 402 错误直接 rethrow，fail-fast）。
    */
+  /**
+   * ★ 2026-11-30（v38）：为 aux 回退链提供**全部已启用 provider**。
+   * 此前链上只有第一个 enabled provider；主 provider 403/402/429 时侧任务直接失败。
+   */
+  private buildAuxConfig(): { configuredProviders: Array<{ id: string; name: string; provider: string; model: string; apiKey?: string | null; baseURL?: string | null }> } {
+    return {
+      configuredProviders: this.providers.map((p) => ({
+        id: p.id,
+        name: p.name,
+        provider: p.provider,
+        model: p.model,
+        apiKey: p.apiKey ?? null,
+        baseURL: p.baseURL ?? null,
+      })),
+    };
+  }
+
   private buildAuxChatFn(sessionId: string, channel?: string): AuxChatFn {
     const main = this.providers.find((p) => p.enabled) ?? this.providers[0];
     return async (runtime, req) => {
@@ -4147,7 +4165,8 @@ export class AgentModelExecutor {
       if (!model) throw new Error("side-task 通道无可用模型（runtime.model 与主模型均缺失）");
       const providerConfig: ProviderConfig = {
         id: `aux-${runtime.provider}`,
-        name: `aux:${runtime.provider}`,
+        // ★ v38：用 runtime.label 归因（此前一律 aux:unknown，两条失败无法区分）。
+        name: `aux:${runtime.label ?? runtime.provider}`,
         provider: runtime.provider === "anthropic" ? "anthropic" : "openai",
         model,
         apiKey: runtime.apiKey ?? undefined,
@@ -4189,6 +4208,18 @@ export class AgentModelExecutor {
         result?.responseMs ?? 0,
         channel,
       );
+      // ★ 2026-11-30（v38 实证，F3 分类不完备同族）：callLLMOnce 在 HTTP 失败时
+      //   **不抛错**，而是返回 {message:{content:null}, classifiedError}。此前这里
+      //   只看 content → 失败被吞成「空串成功」，callAuxLLM 的回退链一次也不会
+      //   触发（实测 403 侧任务返回空内容，上层当成正常结果）。转成带 status 的
+      //   错误抛出，让回退链按 isAuxFailoverError 判定是否换人。
+      if (result?.classifiedError) {
+        const ce = result.classifiedError;
+        throw Object.assign(new Error(`aux LLM failed: ${ce.reason ?? ce.message} (${ce.type})`), {
+          code: ce.type,
+          retryable: ce.retryable,
+        });
+      }
       return {
         content: result?.message?.content ?? "",
         model,
@@ -4237,6 +4268,7 @@ export class AgentModelExecutor {
         baseUrl: main.baseURL ?? undefined,
       },
       this.buildAuxChatFn(sessionId, input.channel),
+      this.buildAuxConfig(),
     );
     const timeoutMs = input.timeoutMs ?? 90_000;
     return withTimeout(run.then((r) => r.content), timeoutMs, "辅助 LLM 调用超时");
