@@ -536,6 +536,7 @@ export {
   callAuxLLM,
   collectAllRuntimes,
   isCreditExhaustedError,
+  isAuxFailoverError,
   classifyProvider,
   withInterruptProtection,
 } from "./auxiliary-client";
