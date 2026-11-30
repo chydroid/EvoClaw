@@ -726,7 +726,7 @@ export function readText(p) { try { return fs.readFileSync(p, 'utf8'); } catch {
 export const DELIVERABLES = {
   1: ['mydiff.py', 'test_mydiff.py', 'change.patch', 'stats.json', 'README.md'],
   2: ['cron.py', 'test_cron.py', 'crons.json', 'README.md'],
-  3: ['utf8check.js', 'test_utf8check.js', 'results.json', 'README.md'],
+  3: ['utf8check.js', 'utf8check.test.js', 'results.json', 'README.md'],
   4: ['csvparse.py', 'test_csv.py', 'parsed.json', 'canonical.csv', 'README.md'],
   5: ['shortest.py', 'test_shortest.py', 'result.json', 'README.md'],
   6: ['limiter.js', 'limiter.test.js', 'bucket.json', 'window.json', 'README.md'],

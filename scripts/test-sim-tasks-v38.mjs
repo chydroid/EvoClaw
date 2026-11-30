@@ -333,7 +333,23 @@ function checkT4(dir) {
   if (!canon) p.push('canonical.csv 为空');
   else {
     if (!canon.endsWith('\r\n')) p.push('canonical.csv 未以 CRLF 结尾');
-    if (/(?<!\r)\n/.test(canon)) p.push('canonical.csv 含裸 LF（应全部 CRLF）');
+    // ★ 2026-11-30（v38 T4 实证，F7 自检破坏被检对象同族）：裸 LF 检查必须
+    //   跳过引号内的换行——`"line1\nline2"` 是**字段内容**，不是记录分隔符。
+    //   此前整串正则把合法产物判成「含裸 LF」（首轮假回归）。
+    //   做法：把引号区间替换成占位符后再检查记录分隔符。
+    let outside = '';
+    let inQ = false;
+    for (let i = 0; i < canon.length; i++) {
+      const ch = canon[i];
+      if (ch === '"') {
+        if (inQ && canon[i + 1] === '"') { i++; continue; } // "" 转义，跳过
+        inQ = !inQ;
+        outside += '\u0000';
+        continue;
+      }
+      outside += inQ ? '\u0000' : ch;
+    }
+    if (/(?<!\r)\n/.test(outside)) p.push('canonical.csv 记录分隔符含裸 LF（应全部 CRLF）');
     // 语义校验：规范序列化必须能被重新解析回同一二维数组（不比对实现细节）
     try {
       const reparsed = parseCsv(canon);
