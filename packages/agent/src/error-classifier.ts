@@ -2,10 +2,12 @@ import { applyJitter } from "./retry-utils";
 import {
   resolveFailoverReason,
   isTransientReason,
+  isNonTransientReason,
   isAccountWallText,
   isUpstreamBlockedText,
   CONTENT_POLICY_BLOCKED_PATTERNS,
   MODEL_NOT_FOUND_PATTERNS as MODEL_NOT_FOUND_PATTERNS_TEXT,
+  PROVIDER_POLICY_BLOCKED_PATTERNS,
   type FailoverReason,
 } from "./failover-policy";
 
@@ -69,6 +71,47 @@ export interface ClassifiedError {
   /** ★ hermes 对齐 R10：output_cap 错误时从错误文本解析出的 provider 输出上限（token 数） */
   parsedOutputCap?: number;
 }
+
+/**
+ * 确定性 reason → LLMErrorType 映射（F3 归族治本，2026-11-29）。
+ *
+ * 当单一真相 `resolveFailoverReason` 判为 non-transient、而本文件的语言模式
+ * 表未命中时，用此表给出正确 type（否则会与 reason 语义相反地落 UNKNOWN）。
+ * 未列出的确定性 reason 回落到 PROVIDER_ERROR（不可重试 + 跳过 provider），
+ * 语义仍安全；新增 reason 时顺手补此表可获得更精确的 type。
+ */
+const NON_TRANSIENT_REASON_TYPES: Partial<Record<FailoverReason, LLMErrorType>> = {
+  auth: LLMErrorType.AUTH,
+  auth_permanent: LLMErrorType.AUTH,
+  session_expired: LLMErrorType.AUTH,
+  billing: LLMErrorType.BILLING,
+  model_not_found: LLMErrorType.MODEL_NOT_FOUND,
+  format: LLMErrorType.PROVIDER_ERROR,
+  format_error: LLMErrorType.PROVIDER_ERROR,
+  content_policy_blocked: LLMErrorType.CONTENT_POLICY,
+  provider_policy_blocked: LLMErrorType.PROVIDER_POLICY,
+  upstream_blocked: LLMErrorType.UPSTREAM_BLOCKED,
+};
+
+/**
+ * 瞬时 reason → LLMErrorType 映射（F3 归族治本，2026-11-29）。
+ *
+ * 当单一真相 `resolveFailoverReason` 判为 transient、而本文件的语言模式表未命中
+ * 该措辞时，用此表给出正确 type（否则 reason=rate_limit 却 type=unknown，显示与
+ * 决策都误导）。实测："resource exhausted"（reason=rate_limit）、"deadline
+ * exceeded"（reason=timeout）此前落 UNKNOWN。行为仍沿用 UNKNOWN 分支的
+ * 退避重试语义（transient），只是 type 如实反映原因。
+ */
+const TRANSIENT_REASON_TYPES: Partial<Record<FailoverReason, LLMErrorType>> = {
+  rate_limit: LLMErrorType.RATE_LIMIT,
+  timeout: LLMErrorType.TIMEOUT,
+  network: LLMErrorType.NETWORK,
+  overloaded: LLMErrorType.PROVIDER_ERROR,
+  server_error: LLMErrorType.PROVIDER_ERROR,
+  payload_too_large: LLMErrorType.PAYLOAD_TOO_LARGE,
+  output_cap: LLMErrorType.OUTPUT_CAP,
+  empty_response: LLMErrorType.UNKNOWN,
+};
 
 const CONTEXT_OVERFLOW_PATTERNS = [
   /context.length.exceeded/i,
@@ -224,16 +267,17 @@ const UPSTREAM_RATE_LIMIT_PATTERNS = [
   /OpenRouter.*upstream/i,
 ];
 
-/** 聚合器账户策略阻止模式（non-transient，应跳过该 provider） */
-const PROVIDER_POLICY_PATTERNS = [
-  /no.endpoints.available.matching/i,
-  /no.endpoints.found.matching/i,
-  /data.policy.*not.allow/i,
-  /guardrail.*not.allow/i,
-  /provider.policy/i,
-  /account.*data.policy/i,
-  /privacy.policy.*restrict/i,
-];
+/** 聚合器账户策略阻止模式（non-transient，应跳过该 provider）。
+ *
+ * ★ 2026-11-29（v33–v36 归族复盘 F1 治本）：字面表**唯一真相**在
+ *   `failover-policy.ts:PROVIDER_POLICY_BLOCKED_PATTERNS`。此前本文件另维护
+ *   一份正则表，与 resolveFailoverReason 的内联子串并行 → 第三张「双份表」。
+ *   实测 `"data policy not allowed"` 在 classifier 判 provider_policy、
+ *   在 policy 判 unclassified（可重试）——两条路径相反。现由同一张字面表派生。
+ */
+const PROVIDER_POLICY_PATTERNS: RegExp[] = PROVIDER_POLICY_BLOCKED_PATTERNS.map(
+  (p) => new RegExp(p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "[\\s._-]*"), "i"),
+);
 
 /** Server disconnect + 大 session 启发式模式（应触发 context 压缩） */
 const SERVER_DISCONNECT_PATTERNS = [
@@ -759,6 +803,25 @@ export function classifyLLMError(
         isTransient: true,
       };
     }
+    // ★ 2026-11-29（F1/F3 归族治本）：resolveFailoverReason 已判定为可恢复的
+    //   context_overflow（Anthropic 真实措辞 "prompt is too long"、vLLM
+    //   "max_model_len"），但本文件的 CONTEXT_OVERFLOW_PATTERNS 漏了这些措辞
+    //   → 若此处写死 format_error 跳过 provider，就丢掉了唯一可行的压缩恢复
+    //   路径（单 provider 场景必败）。信任单一真相 reason，走压缩分支。
+    //   实测：400 + "prompt is too long" 此前 type=provider_error/shouldCompact=false。
+    if (reason === "context_overflow") {
+      return {
+        type: LLMErrorType.CONTEXT_OVERFLOW,
+        retryable: true,
+        shouldCompact: true,
+        shouldRotateAuth: false,
+        shouldSkipProvider: false,
+        backoffMs: applyBackoffJitter(1000),
+        message: `Context overflow (HTTP ${statusCode}, ${reason}). Compacting before retry.`,
+        reason,
+        isTransient: true,
+      };
+    }
     // 注意：用上面已解析的 `reason`，不要写死 "format_error"。provider 专属
     // 规则（thinking_signature / multimodal_tool_content_unsupported /
     // image_too_large / provider_policy_blocked …）在 resolveFailoverReason
@@ -864,6 +927,43 @@ export function classifyLLMError(
     }
   }
 
+  // ── ★ 2026-11-29（F3 归族治本）：单一真相 resolveFailoverReason 判为**确定性**
+  //   失败（auth/billing/model_not_found/…），但本文件的语言模式表未命中该措辞
+  //   → 此前落到 UNKNOWN/retryable=true，与 reason 自相矛盾：reason 说「注定
+  //   失败」，行为却「退避重试同 provider」，对必然再被拒的请求无限重试。
+  //   实测："token expired"（reason=auth）、"out of funds"/"balance depleted"
+  //   （reason=billing）此前 type=unknown/retryable=true。
+  //   信任单一真相：确定性 reason 一律跳过 provider（upstream_blocked 例外——
+  //   换人不熔断）。这样模式表即便漏措辞，也不会与 reason 语义相反。
+  if (isNonTransientReason(reason)) {
+    if (reason === "upstream_blocked") {
+      return {
+        type: LLMErrorType.UPSTREAM_BLOCKED,
+        retryable: false,
+        shouldCompact: false,
+        shouldRotateAuth: false,
+        shouldSkipProvider: false,
+        shouldFallbackWithoutBench: true,
+        backoffMs: 0,
+        message: "Blocked by a WAF/CDN in front of the provider. Key is likely fine; falling back.",
+        reason,
+        isTransient: false,
+      };
+    }
+    const type = NON_TRANSIENT_REASON_TYPES[reason] ?? LLMErrorType.PROVIDER_ERROR;
+    return {
+      type,
+      retryable: false,
+      shouldCompact: false,
+      shouldRotateAuth: reason === "auth" || reason === "auth_permanent" || reason === "session_expired" || reason === "billing",
+      shouldSkipProvider: true,
+      backoffMs: 0,
+      message: `Deterministic failure (${reason}). Skipping provider.`,
+      reason,
+      isTransient: false,
+    };
+  }
+
   // ── ★ 2026-11-27（v35，对标 hermes `_V_UNKNOWN`）──
   // hermes: `_V_UNKNOWN = _v(_R.unknown)` —— retryable 默认 True
   // （"Unclassifiable — retry with backoff"），should_fallback 不设。
@@ -872,8 +972,14 @@ export function classifyLLMError(
   // consecutiveErrors=0）→ 空回复空转，永不 failover（v35 线上 400 的
   // 放大器）。语义上「无法归类」恰恰意味着「不能断定重发无意义」，
   // 正确处置是退避后重试同 provider，耗尽再交给 fallback 链。
+  //
+  // ★ 2026-11-29（F3 归族）：若单一真相已判为某个**具体**瞬时 reason
+  //   （rate_limit / timeout / network …）而本文件的模式表漏了该措辞，type
+  //   如实反映 reason，不再显示成 UNKNOWN（实测 "resource exhausted"→rate_limit
+  //   却 type=unknown，"deadline exceeded"→timeout 却 type=unknown）。行为
+  //   （退避重试）不变。
   return {
-    type: LLMErrorType.UNKNOWN,
+    type: TRANSIENT_REASON_TYPES[reason] ?? LLMErrorType.UNKNOWN,
     retryable: true,
     shouldCompact: false,
     shouldRotateAuth: false,

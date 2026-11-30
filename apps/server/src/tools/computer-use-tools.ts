@@ -14,6 +14,7 @@
 //   5. checkFn 服务门控：后端不可用时不注册/不暴露工具
 
 import type { AgentModelExecutor } from "@evoclaw/agent";
+import { getCurrentToolCallContext } from "@evoclaw/agent";
 import type { ServiceRegistry } from "@evoclaw/core";
 import type {
   ComputerBackend,
@@ -218,6 +219,16 @@ function resolveBackend(
   return null;
 }
 
+/**
+ * ★ v37 归族（同 vision-batch-tools checkpoint）：sessionId 优先取工具调用
+ * 上下文（运行时已知），模型显式传入时才覆盖；两者都缺才回落 "default"。
+ * 此前一律 "default" 会让同一 session 的限流/状态跨会话串味。
+ */
+function resolveToolSessionId(params: Record<string, unknown>): string {
+  const explicit = typeof params.sessionId === "string" ? params.sessionId : "";
+  return explicit || getCurrentToolCallContext()?.sessionId || "default";
+}
+
 // ── 工具注册主函数 ──
 
 export function registerComputerUseTools(deps: ComputerUseToolDeps): () => void {
@@ -243,7 +254,7 @@ export function registerComputerUseTools(deps: ComputerUseToolDeps): () => void 
   // 原 computer_screenshot — 截取屏幕
   async function handleComputerScreenshot(params: Record<string, unknown>): Promise<unknown> {
     if (!backend || !backend.isAvailable()) return { success: false, error: "ComputerBackend 不可用" };
-    const sessionId = String(params.sessionId || "default");
+    const sessionId = resolveToolSessionId(params);
     const rate = checkRateLimit(sessionId);
     if (!rate.ok) return { success: false, error: rate.error };
     try {
@@ -264,7 +275,7 @@ export function registerComputerUseTools(deps: ComputerUseToolDeps): () => void 
   // 原 computer_mouse_click — 鼠标点击
   async function handleComputerMouseClick(params: Record<string, unknown>): Promise<unknown> {
     if (!backend || !backend.isAvailable()) return { success: false, error: "ComputerBackend 不可用" };
-    const sessionId = String(params.sessionId || "default");
+    const sessionId = resolveToolSessionId(params);
     const rate = checkRateLimit(sessionId);
     if (!rate.ok) return { success: false, error: rate.error };
     const x = Number(params.x);
@@ -286,7 +297,7 @@ export function registerComputerUseTools(deps: ComputerUseToolDeps): () => void 
   // 原 computer_mouse_move — 移动鼠标
   async function handleComputerMouseMove(params: Record<string, unknown>): Promise<unknown> {
     if (!backend || !backend.isAvailable()) return { success: false, error: "ComputerBackend 不可用" };
-    const sessionId = String(params.sessionId || "default");
+    const sessionId = resolveToolSessionId(params);
     const rate = checkRateLimit(sessionId);
     if (!rate.ok) return { success: false, error: rate.error };
     const x = Number(params.x);
@@ -305,7 +316,7 @@ export function registerComputerUseTools(deps: ComputerUseToolDeps): () => void 
   // 原 computer_mouse_drag — 拖拽
   async function handleComputerMouseDrag(params: Record<string, unknown>): Promise<unknown> {
     if (!backend || !backend.isAvailable()) return { success: false, error: "ComputerBackend 不可用" };
-    const sessionId = String(params.sessionId || "default");
+    const sessionId = resolveToolSessionId(params);
     const rate = checkRateLimit(sessionId);
     if (!rate.ok) return { success: false, error: rate.error };
     const fromX = Number(params.fromX);
@@ -328,7 +339,7 @@ export function registerComputerUseTools(deps: ComputerUseToolDeps): () => void 
   // 原 computer_mouse_scroll — 滚动
   async function handleComputerMouseScroll(params: Record<string, unknown>): Promise<unknown> {
     if (!backend || !backend.isAvailable()) return { success: false, error: "ComputerBackend 不可用" };
-    const sessionId = String(params.sessionId || "default");
+    const sessionId = resolveToolSessionId(params);
     const rate = checkRateLimit(sessionId);
     if (!rate.ok) return { success: false, error: rate.error };
     const x = Number(params.x);
@@ -353,7 +364,7 @@ export function registerComputerUseTools(deps: ComputerUseToolDeps): () => void 
   // 原 computer_key_type — 输入文本
   async function handleComputerKeyType(params: Record<string, unknown>): Promise<unknown> {
     if (!backend || !backend.isAvailable()) return { success: false, error: "ComputerBackend 不可用" };
-    const sessionId = String(params.sessionId || "default");
+    const sessionId = resolveToolSessionId(params);
     const rate = checkRateLimit(sessionId);
     if (!rate.ok) return { success: false, error: rate.error };
     const text = String(params.text || "");
@@ -374,7 +385,7 @@ export function registerComputerUseTools(deps: ComputerUseToolDeps): () => void 
   // 原 computer_key_press — 按组合键
   async function handleComputerKeyPress(params: Record<string, unknown>): Promise<unknown> {
     if (!backend || !backend.isAvailable()) return { success: false, error: "ComputerBackend 不可用" };
-    const sessionId = String(params.sessionId || "default");
+    const sessionId = resolveToolSessionId(params);
     const rate = checkRateLimit(sessionId);
     if (!rate.ok) return { success: false, error: rate.error };
     const keysStr = String(params.keys || "");
@@ -394,7 +405,7 @@ export function registerComputerUseTools(deps: ComputerUseToolDeps): () => void 
   // 原 computer_window_list — 列出窗口
   async function handleComputerWindowList(params: Record<string, unknown>): Promise<unknown> {
     if (!backend || !backend.isAvailable()) return { success: false, error: "ComputerBackend 不可用" };
-    const sessionId = String(params.sessionId || "default");
+    const sessionId = resolveToolSessionId(params);
     const rate = checkRateLimit(sessionId);
     if (!rate.ok) return { success: false, error: rate.error };
     try {
@@ -411,7 +422,7 @@ export function registerComputerUseTools(deps: ComputerUseToolDeps): () => void 
   // 原 computer_window_focus — 聚焦窗口
   async function handleComputerWindowFocus(params: Record<string, unknown>): Promise<unknown> {
     if (!backend || !backend.isAvailable()) return { success: false, error: "ComputerBackend 不可用" };
-    const sessionId = String(params.sessionId || "default");
+    const sessionId = resolveToolSessionId(params);
     const rate = checkRateLimit(sessionId);
     if (!rate.ok) return { success: false, error: rate.error };
     const windowId = String(params.windowId || "");

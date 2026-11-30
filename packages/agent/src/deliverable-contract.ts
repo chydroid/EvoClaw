@@ -38,7 +38,9 @@ const EXT_ALT = DELIVERABLE_EXTENSIONS.map((e) => e.replace(/[.*+?^${}()|[\]\\]/
 const FILE_TOKEN_RE = new RegExp(
   // 前置分隔符含全角右括号 `）`：中文任务常用「1）foo.js」列举交付物，
   // 若不接受 `）`，这类 token 整体匹配不到，契约会漏掉真实产物。
-  `(?:^|[\\s\`"'（(、,，:：；;|）])([A-Za-z0-9_./\\\\-]+\\.(?:${EXT_ALT}))(?=$|[\\s\`"'（()）、,，:：；;。.!?|])`,
+  // ★ v37：再补 `】`——「【交付物】template.py」是常见列举形态，旧边界集
+  //   不含 `】` → 首个交付物漏识别（T5 任务书实证）。
+  `(?:^|[\\s\`"'（(、,，:：；;|）】])([A-Za-z0-9_./\\\\-]+\\.(?:${EXT_ALT}))(?=$|[\\s\`"'（()）、,，:：；;。.!?|】])`,
   "gi",
 );
 
@@ -48,6 +50,21 @@ const DELIVERY_SIGNAL_RE =
 
 /** 第一个绝对目录（POSIX 或 Windows 盘符） */
 const ABS_DIR_RE = /(?:^|[\s`"'（(])((?:\/|[A-Za-z]:[\\/])[\w.\\/-]*[\\/])/g;
+
+/**
+ * 绝对路径 token（**完整路径，无尾斜杠也匹配**），后随边界才成立。
+ *
+ * ★ 2026-11-29（v37 T5 实证，F1/F7 归族）：任务书写「请在目录
+ *   /home/chy/EvoClaw/data/workspace/v37-t5 下交付」——没有尾斜杠。
+ *   旧 ABS_DIR_RE 的 `[...]*[\\/]` 会匹配到**父目录前缀**
+ *   `/home/chy/EvoClaw/data/workspace/`（路径内部的斜杠）→ targetDir 回退
+ *   工作区根 → `template.py` 等裸名交付物解析到 workspace/ → 验收误报
+ *   「任务未完成」（模型实际全写对在 v37-t5）。
+ *   本 regex 贪婪匹配完整 token（绝对根 + 若干目录段 + 可选末段/尾斜杠）；
+ *   basename 无扩展名视为目录，有扩展名视为文件（取 dirname，与 v34 的
+ *   legacy/ 上移逻辑衔接）。
+ */
+const ABS_PATH_TOKEN_RE = /(?:^|[\s`"'（(])((?:\/|[A-Za-z]:[\\/])(?:[\w.-]+[\\/])*[\w.-]+[\\/]?)(?=$|[\s`"'（()）、,，:：；;。.!?|])/g;
 
 /**
  * 相对任务目录（`data/workspace/<段>/`）。压测任务原文常写「在 data/workspace/v29-t3/ 实现……」——
@@ -320,6 +337,47 @@ function nearestAncestorOfFirstAbsDir(text: string, firstDir: string): string | 
 }
 
 /**
+ * 从任务文本解析**任务目标目录**（extractRequiredDeliverables 与
+ * extractFrozenInputs 的唯一实现，杜绝两份口径漂移）。
+ *
+ * 优先级：
+ *   1. 相对任务目录 `data/workspace/<段>/`（任务原文权威目标）；
+ *   2. **完整**绝对路径 token（贪婪，兼容无尾斜杠）；
+ *   3. 旧绝对目录匹配器兜底；
+ *   4. 工作区根。
+ * 2/3 命中后应用 v34 的 legacy/ 上移（输入子目录 → 交付根）。
+ */
+function resolveTaskDirFromText(text: string, workspaceRoot: string): string {
+  let targetDir = path.resolve(workspaceRoot || process.cwd());
+  const relTaskDir = DATA_WORKSPACE_TASK_DIR_RE.exec(text);
+  if (relTaskDir) return path.resolve(targetDir, relTaskDir[1]);
+
+  let resolvedDir: string | undefined;
+  ABS_PATH_TOKEN_RE.lastIndex = 0;
+  const tok = ABS_PATH_TOKEN_RE.exec(text);
+  if (tok) {
+    const raw = tok[1].replace(/[\\/]+$/, "");
+    if (!raw.includes("://") && !/^\/\//.test(raw)) {
+      const base = path.basename(raw);
+      const abs = path.resolve(raw);
+      resolvedDir = /\.[A-Za-z0-9]+$/.test(base) ? path.dirname(abs) : abs;
+    }
+  }
+  if (!resolvedDir) {
+    ABS_DIR_RE.lastIndex = 0;
+    const dirMatch = ABS_DIR_RE.exec(text);
+    if (dirMatch) {
+      const candidate = dirMatch[1];
+      if (candidate.replace(/[\\/]/g, "").length >= 2) resolvedDir = path.resolve(candidate);
+    }
+  }
+  if (resolvedDir && resolvedDir.replace(/[\\/]/g, "").length >= 2) {
+    targetDir = nearestAncestorOfFirstAbsDir(text, resolvedDir) ?? resolvedDir;
+  }
+  return targetDir;
+}
+
+/**
  * 从用户任务文本抽取必需交付物。
  *
  * @param userMessage 用户原始消息（不要传搜索/上下文增强后的消息）
@@ -332,40 +390,17 @@ export function extractRequiredDeliverables(
   const text = userMessage || "";
   if (!text || !DELIVERY_SIGNAL_RE.test(text)) return [];
 
-  // 目标目录：任务文本里第一个绝对目录；否则工作区根。
+  // 目标目录（唯一实现见 resolveTaskDirFromText）。
   // ★ 2026-11-23 v29 实证（T3）：任务写「在 data/workspace/v29-t3/ 实现…」——
   //   仓库相对写法与工具侧 stripWorkspacePrefix 同源的契约是「剥前缀、按工作区根
   //   解析」，但目录级识别一直没跟上：ABS_DIR_RE 只认绝对目录，相对任务目录漏
   //   识别 → targetDir 回退工作区根 → 任务后段出现的绝对目录回显（工具日志里的
   //   /home/.../data/workspace/fixtures/、模型自述路径等）被误当「任务目标目录」，
   //   scanner.js、leak.txt 等必交产物解析到工作区根 → 验收误报「任务未完成」+
-  //   3 次无谓续跑（产物实际全落在 v29-t3/，盘上核验全通过）。治本：相对任务
-  //   目录先于绝对目录回显识别（它是任务原文里的**权威**目标，位于任务开头；
-  //   后段的路径回显是运行时产物，优先级更低）。与 extractFrozenInputs 同口径：
-  //   命中相对任务目录时，绝对目录回显不再兜底覆盖。
-  let targetDir = path.resolve(workspacePath || process.cwd());
-  let hasRelTaskDir = false;
-  {
-    const m = DATA_WORKSPACE_TASK_DIR_RE.exec(text);
-    if (m) {
-      targetDir = path.resolve(targetDir, m[1]);
-      hasRelTaskDir = true;
-    }
-  }
-  if (!hasRelTaskDir) {
-    ABS_DIR_RE.lastIndex = 0;
-    const dirMatch = ABS_DIR_RE.exec(text);
-    if (dirMatch) {
-      const candidate = dirMatch[1];
-      // 避免把 "/" 或过短根路径当成任务目录
-      if (candidate.replace(/[\\/]/g, "").length >= 2) {
-        const resolved = path.resolve(candidate);
-        // ★ v34 T1：第一个绝对目录可能是**输入**子目录（legacy/），
-        //   交付根在它外面。见 nearestAncestorOfFirstAbsDir。
-        targetDir = nearestAncestorOfFirstAbsDir(text, resolved) ?? resolved;
-      }
-    }
-  }
+  //   3 次无谓续跑（产物实际全落在 v29-t3/，盘上核验全通过）。
+  // ★ 2026-11-29（v37 T5）：绝对路径无尾斜杠 + 前缀截断 → 交付根回退 workspace。
+  //   两处口径统一收敛到 resolveTaskDirFromText。
+  const targetDir = resolveTaskDirFromText(text, workspacePath);
 
   // 先收集夹具 basename，供后续排除（如 `fixtures/new.txt` → `new.txt`）
   const fixtureBasenames = new Set<string>();
@@ -606,27 +641,9 @@ export function extractFrozenInputs(
   if (!text || !FREEZE_SIGNAL_RE.test(text)) return [];
 
   const workspaceRoot = path.resolve(workspacePath || process.cwd());
-  let targetDir = workspaceRoot;
-  // ★ 2026-11-23 v29 同源修复：与 extractRequiredDeliverables 一致——
-  //   仓库相对任务目录 `data/workspace/<段>/` 先识别（权威目标），
-  //   绝对目录回显只在无相对任务目录时兜底。
-  {
-    const relTaskDir = DATA_WORKSPACE_TASK_DIR_RE.exec(text);
-    if (relTaskDir) targetDir = path.resolve(workspaceRoot, relTaskDir[1]);
-  }
-  if (!DATA_WORKSPACE_TASK_DIR_RE.test(text)) {
-    ABS_DIR_RE.lastIndex = 0;
-    const dirMatch = ABS_DIR_RE.exec(text);
-    if (dirMatch) {
-      const candidate = dirMatch[1];
-      if (candidate.replace(/[\\/]/g, "").length >= 2) {
-        const resolved = path.resolve(candidate);
-        // 与 extractRequiredDeliverables 同口径：第一个绝对目录可能是输入
-        // 子目录，冻结输入按真正的交付根解析（v34 T1 同源）。
-        targetDir = nearestAncestorOfFirstAbsDir(text, resolved) ?? resolved;
-      }
-    }
-  }
+  // ★ 2026-11-23 v29 / 2026-11-29 v37：与 extractRequiredDeliverables 共用
+  //   唯一实现（相对任务目录优先、完整绝对路径 token、legacy 上移）。
+  const targetDir = resolveTaskDirFromText(text, workspacePath);
   const withinScope = (p: string) => isWithin(workspaceRoot, p) || isWithin(targetDir, p);
 
   const specs: FrozenInputSpec[] = [];

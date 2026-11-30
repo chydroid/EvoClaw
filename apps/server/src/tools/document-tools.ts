@@ -91,7 +91,7 @@ export function registerDocumentTools(
   const handleCreateDocx = async (params: Record<string, unknown>) => {
     const filePath = String(params.path || "");
     if (!filePath) return { success: false, error: "Missing required parameter: path" };
-    const resolvedPath = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath).resolved;
+    const resolvedPath = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true }).resolved;
     // ★ 接入「总体安全等级」。此前 docx_create 无视档位、始终硬拦沙箱外，
     //   而同一时刻 file_* 系列已按 risky 档放行 —— 同一个保存动作，
     //   换个工具就报错，模型只能绕道写 Python 脚本，纯属多余成本。
@@ -288,7 +288,7 @@ export function registerDocumentTools(
   const handleCreateXlsx = async (params: Record<string, unknown>) => {
     const filePath = String(params.path || "");
     if (!filePath) return { success: false, error: "Missing required parameter: path" };
-    const resolvedPath = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath).resolved;
+    const resolvedPath = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true }).resolved;
     const pathError = validatePathWithinBase(resolvedPath, fsBase);
     if (pathError) return { success: false, error: pathError };
 
@@ -353,7 +353,7 @@ export function registerDocumentTools(
   const handleCreatePptx = async (params: Record<string, unknown>) => {
     const filePath = String(params.path || "");
     if (!filePath) return { success: false, error: "Missing required parameter: path" };
-    const resolvedPath = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath).resolved;
+    const resolvedPath = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true }).resolved;
     const pathError = validatePathWithinBase(resolvedPath, fsBase);
     if (pathError) return { success: false, error: pathError };
 

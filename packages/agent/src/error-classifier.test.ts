@@ -816,3 +816,105 @@ describe("formatClassifiedErrorForUser — 403 三分解文案", () => {
     expect(msg.actionableHint).toContain("API key");
   });
 });
+
+// ═══════════════════════════════════════════════════════════
+// ★ 2026-11-29（v33–v36 归族复盘 F1/F3 治本）：
+//   「reason 判定」与「行为标志（type/retryable/shouldCompact/shouldSkipProvider）」
+//   必须一致。此前模式表漏措辞导致 reason 与行为相反：
+//   - 400 "prompt is too long"（Anthropic 真实措辞）reason=context_overflow
+//     却 shouldCompact=false/skip=true → 丢掉压缩恢复路径，单 provider 必败；
+//   - "token expired" reason=auth 却 type=unknown/retryable=true（无限重试）；
+//   - "resource exhausted" reason=rate_limit 却 type=unknown。
+// ═══════════════════════════════════════════════════════════
+describe("★ F1/F3 归族：reason 与行为标志必须一致", () => {
+  it("400 + 'prompt is too long' → 压缩恢复（不跳过 provider）", () => {
+    const r = classifyLLMError(400, "prompt is too long");
+    expect(r.reason).toBe("context_overflow");
+    expect(r.shouldCompact).toBe(true);
+    expect(r.retryable).toBe(true);
+    expect(r.shouldSkipProvider).toBe(false);
+  });
+
+  it("400 + 'max_model_len' → 压缩恢复", () => {
+    const r = classifyLLMError(400, "This model's max_model_len exceeded");
+    expect(r.reason).toBe("context_overflow");
+    expect(r.shouldCompact).toBe(true);
+  });
+
+  it("确定性 reason（auth/billing）未命中模式表时仍跳过 provider 且不可重试", () => {
+    for (const [text, reason] of [
+      ["token expired", "auth"],
+      ["token revoked", "auth"],
+      ["out of funds", "billing"],
+      ["balance depleted", "billing"],
+    ] as const) {
+      const r = classifyLLMError(undefined, text);
+      expect(r.reason, text).toBe(reason);
+      expect(r.retryable, text).toBe(false);
+      expect(r.shouldSkipProvider, text).toBe(true);
+    }
+  });
+
+  it("瞬时 reason 未命中模式表时 type 如实反映（不再 UNKNOWN）", () => {
+    const rate = classifyLLMError(undefined, "resource exhausted");
+    expect(rate.reason).toBe("rate_limit");
+    expect(rate.type).toBe(LLMErrorType.RATE_LIMIT);
+    expect(rate.retryable).toBe(true);
+
+    const timeout = classifyLLMError(undefined, "deadline exceeded");
+    expect(timeout.reason).toBe("timeout");
+    expect(timeout.type).toBe(LLMErrorType.TIMEOUT);
+  });
+
+  it("provider_policy 措辞两路径同判（第三张表已并入单一真相）", () => {
+    for (const text of [
+      "data policy not allowed",
+      "guardrail not allowed for this account",
+      "no endpoints available matching your data policy",
+    ]) {
+      expect(resolveFailoverReason(undefined, text), text).toBe("provider_policy_blocked");
+      const r = classifyLLMError(undefined, text);
+      expect(r.reason, text).toBe("provider_policy_blocked");
+      expect(r.type, text).toBe(LLMErrorType.PROVIDER_POLICY);
+      expect(r.shouldSkipProvider, text).toBe(true);
+    }
+  });
+
+  // 永久防线：每一类典型措辞，reason 判定的「是否确定性」必须与行为标志一致。
+  // 这比逐条精选 CASES 更能拦住「新增措辞只补一侧」的漂移。
+  it("422 带可精化措辞：reason 不被粗粒度 format 覆盖（与行为一致）", () => {
+    const rate = classifyLLMError(422, "rate limit exceeded");
+    expect(rate.reason).toBe("rate_limit");
+    expect(rate.retryable).toBe(true);
+
+    const ctx = classifyLLMError(422, "context length exceeded");
+    expect(ctx.reason).toBe("context_overflow");
+
+    // 无精化措辞时仍归 format（不可重试）
+    const plain = classifyLLMError(422, "unprocessable entity");
+    expect(plain.reason).toBe("format");
+    expect(plain.retryable).toBe(false);
+  });
+
+  it("典型措辞：非瞬时 reason 必 skip+不可重试，瞬时 reason 必 retry+不 skip", () => {
+    const definitive = [
+      "invalid api key", "authentication failed", "token expired",
+      "insufficient_quota", "billing issue", "out of funds",
+      "model not found", "data policy not allowed",
+    ];
+    for (const text of definitive) {
+      const r = classifyLLMError(undefined, text);
+      expect(r.retryable, `${text} 应不可重试`).toBe(false);
+      expect(r.shouldSkipProvider, `${text} 应跳过 provider`).toBe(true);
+    }
+    const transient = [
+      "rate limit exceeded", "resource exhausted", "deadline exceeded",
+      "connection reset by peer", "overloaded", "empty response",
+    ];
+    for (const text of transient) {
+      const r = classifyLLMError(undefined, text);
+      expect(r.retryable, `${text} 应可重试`).toBe(true);
+      expect(r.shouldSkipProvider, `${text} 不应跳过 provider`).toBe(false);
+    }
+  });
+});

@@ -425,8 +425,13 @@ const BUILTIN_TOOL_RULES: ToolRule[] = [
   },
   {
     id: "tool-exfil-base64",
-    toolPattern: /./,
-    argPattern: /(?:[A-Za-z0-9+/]{100,}={0,2})/,
+    // ★ 2026-11-29（F2 归族，同 tool-exfil-url）：外传是「把数据发出去」的意图，
+    //   只在**出站传输类**工具上判定。此前 `toolPattern: /./` + 扫全部参数，
+    //   把 file_write 的图片/附件 base64 内容（甚至 `data:image/png;base64,`
+    //   数据 URI）判成「可能外传」——内容是数据，不是意图。收窄到真外传工具。
+    toolPattern: /(?<![a-z0-9])(?:send|post|put|upload|webhook)(?![a-z0-9])/i,
+    // 排除 `data:` 数据 URI（内联资源/附件，非外传）。
+    argPattern: /(?<!data:[a-z/+.-]*;base64,)(?:[A-Za-z0-9+/]{100,}={0,2})/i,
     severity: "medium",
     action: "warn",
     description: "Tool: large base64 payload (possible exfiltration)",

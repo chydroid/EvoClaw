@@ -75,6 +75,19 @@ describe("extractRequiredDeliverables", () => {
     ]);
   });
 
+  it("★ v37：绝对任务目录无尾斜杠也识别（不再回退 workspace 根）", () => {
+    const msg = [
+      "你是资深 Python 工程师。请在目录 /home/chy/EvoClaw/data/workspace/v37-t5 下交付一个「模板引擎」。",
+      "【交付物】template.py、test_template.py、README.md（全部在任务目录下）。",
+    ].join("\n");
+    const specs = extractRequiredDeliverables(msg, "/home/chy/EvoClaw/data/workspace");
+    const paths = specs.map((s) => s.path);
+    expect(paths).toContain("/home/chy/EvoClaw/data/workspace/v37-t5/template.py");
+    expect(paths).toContain("/home/chy/EvoClaw/data/workspace/v37-t5/test_template.py");
+    expect(paths).toContain("/home/chy/EvoClaw/data/workspace/v37-t5/README.md");
+    expect(paths.some((p) => p === "/home/chy/EvoClaw/data/workspace/template.py")).toBe(false);
+  });
+
   it("绝对路径交付物原样保留", () => {
     const msg = "交付 /tmp/abc/out/results.json 与 /tmp/abc/out/summary.md。";
     const specs = extractRequiredDeliverables(msg, "/tmp/ws");

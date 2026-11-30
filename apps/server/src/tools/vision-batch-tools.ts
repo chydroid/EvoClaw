@@ -27,6 +27,7 @@ import {
   WorkflowEngine as WorkflowEngineClass,
   SessionCheckpointManager as SCPMClass,
   FileCheckpointStore as FCSClass,
+  getCurrentToolCallContext,
 } from "@evoclaw/agent";
 
 export interface VisionBatchToolDeps {
@@ -269,7 +270,11 @@ export function registerVisionBatchTools(deps: VisionBatchToolDeps): void {
   /** 原 checkpoint_save */
   const handleCheckpointSave = async (params: Record<string, unknown>) => {
     try {
-      const sessionId = String(params.sessionId || "");
+      // ★ v37 归族（同 v34「假必填」族）：sessionId 是运行时已知事实，应由
+      //   tool-call 上下文自动注入，不应要求模型自报。此前模型按 schema
+      //   （required:false）省略 sessionId → "sessionId is required" 白丢一次
+      //   工具调用（v37 T1 实测）。与 file/todo/code-intelligence 工具同口径。
+      const sessionId = String(params.sessionId || getCurrentToolCallContext()?.sessionId || "");
       if (!sessionId) return { success: false, error: "sessionId is required" };
       const messages = Array.isArray(params.messages) ? params.messages as Array<{role: string; content: string;}> : [];
       const toolCallHistory = Array.isArray(params.toolCallHistory) ? params.toolCallHistory as Array<{toolName: string; params: unknown; result: unknown; success: boolean; timestamp: number;}> : [];

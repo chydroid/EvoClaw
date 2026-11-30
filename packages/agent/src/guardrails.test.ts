@@ -557,6 +557,21 @@ describe("v36 — 内容即数据：其余工具规则的同类收窄", () => {
     expect(r.passed).toBe(true);
     expect(r.triggeredRules).toContain("tool-privilege-chmod");
   });
+
+  // ★ 2026-11-29（F2 归族续）：base64 规则此前 `toolPattern: /./` + 扫全部参数，
+  //   把 file_write 的图片/附件 base64 内容（含 data: URI）判成「可能外传」。
+  //   外传是出站意图，只在出站传输类工具上判定；data: 内联资源放行。
+  it("放行：file_write 的 base64 图片/附件内容是数据", () => {
+    const b64 = "iVBORw0KGgoAAAANSUhEUg".repeat(20);
+    expect(mgr.checkToolCall("file_write", { path: "logo.txt", content: b64 }).passed).toBe(true);
+    expect(mgr.checkToolCall("file_write", { path: "a.png", content: `data:image/png;base64,${b64}` }).passed).toBe(true);
+  });
+
+  it("仍 warn：出站传输工具里的裸 base64 载荷", () => {
+    const b64 = "A".repeat(120);
+    const r = mgr.checkToolCall("webhook_send", { url: "https://x.example", payload: b64 });
+    expect(r.triggeredRules).toContain("tool-exfil-base64");
+  });
 });
 
 // ═══════════════════════════════════════════════════════════

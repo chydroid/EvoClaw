@@ -435,3 +435,35 @@ describe("file_list × 目录不存在（v33 实证：探测不是失败）", ()
     expect(r.exists).not.toBe(false);
   });
 });
+
+// ═══════════════════════════════════════════════════════════
+// ★ 2026-11-30（v37 T2 实证）：写入语义下，工作区内绝对路径不得被
+//   stripWorkspacePrefix 的「剥段目标存在」启发式重定向到仓库同名文件。
+//   事故：模型新建 data/workspace/README.md 时，因仓库根 README.md 存在，
+//   写入被改到仓库根（被未读文件守卫拦下；若已读则直接覆盖仓库源码）。
+// ═══════════════════════════════════════════════════════════
+describe("resolveToolPath × 写入不重定向（v37 回归）", () => {
+  let tmp: string;
+  let fsBase: string;
+  let workspace: string;
+
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "evoclaw-fttools-w-"));
+    fsBase = tmp;
+    workspace = path.join(tmp, "data", "workspace");
+    fs.mkdirSync(workspace, { recursive: true });
+  });
+
+  afterEach(() => {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* 忽略 */ }
+  });
+
+  it("工作区内绝对写入：声明路径不存在且仓库根同名文件存在 → 仍以声明路径为准", () => {
+    fs.writeFileSync(path.join(tmp, "README.md"), "repo readme\n", "utf-8");
+    const declared = path.join(workspace, "README.md");
+    // 读语义保留旧启发式（读仓库源码的 2026-11-03 场景）
+    expect(resolveToolPath(fsBase, workspace, declared).resolved).toBe(path.join(tmp, "README.md"));
+    // 写语义以声明为准（新文件落在工作区，不碰仓库同名文件）
+    expect(resolveToolPath(fsBase, workspace, declared, { write: true }).resolved).toBe(declared);
+  });
+});

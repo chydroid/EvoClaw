@@ -249,6 +249,36 @@ export function isContentPolicyText(text: string | undefined | null): boolean {
 }
 
 /**
+ * 聚合器（如 OpenRouter）账户数据/隐私策略阻止的措辞表（单一真相）。
+ *
+ * ★ 2026-11-29（v33–v36 归族复盘 F1 治本）：此前 `resolveFailoverReason`
+ *   内联三条子串、`error-classifier.ts:PROVIDER_POLICY_PATTERNS` 又维护一份
+ *   正则——第三张「双份表」。实测 `"data policy not allowed"` 在 classifier
+ *   命中（provider_policy）、在 policy 却落 unclassified（可重试）→ 两条路径
+ *   判不一致。现在由本表统一派生。
+ *
+ * 纪律：只收「聚合器策略阻断」的逐字措辞；裸 `"policy"` 会与 content/billing
+ * 撞车（同 CONTENT_POLICY 的教训）。
+ */
+export const PROVIDER_POLICY_BLOCKED_PATTERNS: readonly string[] = [
+  "no endpoints available matching your guardrail",
+  "no endpoints available matching your data policy",
+  "no endpoints found matching your data policy",
+  "data policy not allowed",
+  "guardrail not allowed",
+  "provider policy",
+  "account data policy",
+  "privacy policy restrict",
+];
+
+/** 文本是否命中聚合器账户/隐私策略阻断措辞（大小写不敏感）。 */
+export function isProviderPolicyText(text: string | undefined | null): boolean {
+  if (!text) return false;
+  const lower = text.toLowerCase();
+  return PROVIDER_POLICY_BLOCKED_PATTERNS.some((p) => lower.includes(p));
+}
+
+/**
  * 403 来自 provider **前方**的 WAF/CDN/代理的措辞表（单一真相）。
  *
  * 对标 hermes-agent `agent/error_classifier.py:_UPSTREAM_BLOCKED_PATTERNS` 与
@@ -443,16 +473,11 @@ export function resolveFailoverReason(
     return "content_policy_blocked";
   }
 
-  // OpenRouter provider-policy block（404 + "no endpoints available matching your"）
-  if (errorText) {
-    const lower = errorText.toLowerCase();
-    if (
-      lower.includes("no endpoints available matching your guardrail") ||
-      lower.includes("no endpoints available matching your data policy") ||
-      lower.includes("no endpoints found matching your data policy")
-    ) {
-      return "provider_policy_blocked";
-    }
+  // 聚合器 provider-policy block（单一真相：PROVIDER_POLICY_BLOCKED_PATTERNS）。
+  // ★ 2026-11-29：此前内联三条子串，与 error-classifier 的正则表并行维护 →
+  //   第三张「双份表」漂移（"data policy not allowed" 两边判不一致）。
+  if (errorText && isProviderPolicyText(errorText)) {
+    return "provider_policy_blocked";
   }
 
   // Multimodal tool content unsupported（400 + 特定消息）
@@ -509,7 +534,14 @@ export function resolveFailoverReason(
   }
   if (statusCode === 408) return "timeout";
   if (statusCode === 413) return "payload_too_large";
-  if (statusCode === 422) return "format";
+  // ★ 2026-11-29（F1/F3 归族）：422 默认 format（请求形态问题），但若错误文本
+  //   明确是 rate_limit / context_overflow / billing / model_not_found 等可精化
+  //   reason，应优先采用——否则 `422 + "rate limit"` 得到 reason=format（不可
+  //   重试）却因 classifier 命中措辞而 retryable=true，reason 与行为自相矛盾。
+  //   与下方 4xx 兜底的 CLIENT_ERROR_REFINEMENT_REASONS 同口径。
+  if (statusCode === 422) {
+    return firstMessageRule(errorText, CLIENT_ERROR_REFINEMENT_REASONS) ?? "format";
+  }
   if (statusCode === 500 || statusCode === 502) return "server_error";
   if (statusCode === 503 || statusCode === 529) return "overloaded";
   if (statusCode === 504) return "timeout";
@@ -563,18 +595,23 @@ type MessageRule = readonly [RegExp | ((lower: string) => boolean), FailoverReas
  * `payload_too_large` 必须在 `rate_limit` 之前（hermes `_MESSAGE_HEAD_RULES` 同序）。
  */
 const MESSAGE_RULES: readonly MessageRule[] = [
-  // 上下文溢出
-  [/context.length.exceeded|request_too_large|input.is.too.long|too.many.tokens|token.limit|context.window|prompt.is.too.long|prompt.exceeds.max.length|max_model_len/, "context_overflow"],
+  // 上下文溢出（★ 2026-11-29 F1 归族：补齐 classifier 的
+  //   CONTEXT_OVERFLOW_PATTERNS 措辞，使其成为超集——否则 classifier 判
+  //   type=context_overflow、policy 却判 unclassified，reason 欠具体）
+  [/context.length.exceeded|request_too_large|input.exceeds.the.maximum.number.of.tokens|input.token.count.exceeds|input.is.too.long|maximum.context.length|too.many.tokens|token.limit|context.window|reduce.the.length|prompt.is.too.long|prompt.exceeds.max.length|max_model_len/, "context_overflow"],
   // 图片过大（hermes `_IMAGE_TOO_LARGE_PATTERNS`）
   [/image.exceeds|image.too.large|image_too_large|image.size.exceeds|image.dimensions.exceed/, "image_too_large"],
   // 请求体过大
   [/request.entity.too.large|payload.too.large|error.code:.?413/, "payload_too_large"],
-  // 限流
-  [/rate.limit|too.many.requests|throttl|requests.too.frequent|resource.exhausted|try.again.in|please.retry.after/, "rate_limit"],
-  // 认证
-  [/invalid.api.key|unauthorized|auth.failed|incorrect.api.key|not.authorized|access.denied|permission.denied|token.expired|token.revoked/, "auth"],
-  // 计费
-  [/billing|insufficient.quota|insufficient_quota|account.*balance|payment|credit|usage.limit|subscription|insufficient.credits|credits.exhausted|out.of.funds|balance.depleted/, "billing"],
+  // 限流（★ 2026-11-29 F1 归族：补 quota.exceeded / please.wait / retry.after
+  //   的宽松形态——classifier 早已把这些措辞判 rate_limit，本表缺席会让
+  //   reason=unclassified 与 type=rate_limit 相反）
+  [/rate.limit|too.many.requests|throttl|requests.too.frequent|resource.exhausted|try.again.in|please.retry.after|please.wait|retry.after|quota.exceeded/, "rate_limit"],
+  // 认证（★ 补 authentication——classifier 的 AUTH_PATTERNS 有 /authentication/i，
+  //   本表缺席会让 "authentication failed" 判 unclassified）
+  [/invalid.api.key|unauthorized|auth.failed|authentication|incorrect.api.key|not.authorized|access.denied|permission.denied|token.expired|token.revoked/, "auth"],
+  // 计费（★ 补 free.trial / plan.limit——classifier 的 BILLING_PATTERNS 有对应项）
+  [/billing|insufficient.quota|insufficient_quota|account.*balance|payment|credit|usage.limit|subscription|insufficient.credits|credits.exhausted|out.of.funds|balance.depleted|free.trial|plan.limit/, "billing"],
   // 超时
   [/timeout|timed.out|etimedout|socket.hang.up|deadline.exceeded/, "timeout"],
   // 网络

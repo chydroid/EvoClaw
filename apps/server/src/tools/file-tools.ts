@@ -142,7 +142,14 @@ export function resolveToolPath(
   fsBase: string,
   workspaceBase: string | undefined,
   filePath: string,
+  opts: { write?: boolean } = {},
 ): { resolved: string; forFs: string; display: string } {
+  // 相对路径基准判定（值与 resolveWorkspaceBase 一致）。
+  const isInsideWorkspace = (p: string): boolean => {
+    if (!workspaceBase) return false;
+    const rel = path.relative(path.resolve(workspaceBase), path.resolve(p));
+    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  };
   // 真实事故（2026-10-07 15:2x）：模型按 shell_exec 的 cwd 推断，
   // 传 `data/workspace/readme.md`（它以为相对项目根）。而相对路径已改为按
   // workspace 解析，于是拼成 `<ws>/data/workspace/readme.md` —— 目录多套一层，
@@ -163,10 +170,20 @@ export function resolveToolPath(
   //   "timed out after 30s"。只对**不存在**的绝对路径保留剥离行为
   //   （模型把仓库路径误加 data/workspace 前缀的场景，2026-11-03 修复目标）。
   const rawAbsolute = path.isAbsolute(filePath) && !filePath.endsWith(path.sep);
+  // ★ 2026-11-30（v37 T2 实证，F1 同族）：**写入**工作区内的绝对路径以声明为准，
+  //   不做 stripWorkspacePrefix 的剥段重定向。事故：模型新建
+  //   /home/chy/EvoClaw/data/workspace/README.md（不存在）时，因**仓库根**
+  //   README.md 同名存在，旧启发式把写入重定向到仓库根文件 → 被「未读文件」
+  //   守卫拦下（白丢一次调用）；若该仓库文件恰被读过，写入会直接覆盖仓库源码。
+  //   剥段启发式的原始场景（2026-11-03）是**读**仓库源码时模型误加前缀——
+  //   读操作保留剥段；写入只对工作区之外/非声明路径保留旧行为。
+  //   工作区内的写入若模型其实想改仓库文件，应使用真实仓库路径（或工作区切换）。
   const effective =
     rawAbsolute && fs.existsSync(filePath)
       ? filePath
-      : stripWorkspacePrefix(filePath);
+      : opts.write && rawAbsolute && isInsideWorkspace(filePath)
+        ? filePath
+        : stripWorkspacePrefix(filePath);
   const resolved = path.isAbsolute(effective)
     ? path.resolve(fsBase, effective)
     : path.resolve(workspaceBase || fsBase, effective);
@@ -390,7 +407,7 @@ export function registerFileTools(
     const filePath = String(params.path || "");
     const content = String(params.content ?? "");
     const overwrite = params.overwrite === true;
-    const { resolved: resolvedPath, forFs: fsPath, display } = resolveToolPath(fsBase, resolveWorkspaceBase(),filePath);
+    const { resolved: resolvedPath, forFs: fsPath, display } = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true });
     const pf = preflight(resolvedPath, fsBase, true);
     if (!pf.ok) return { success: false, error: pf.error };
     const sessionId = currentSessionId();
@@ -506,7 +523,7 @@ export function registerFileTools(
     if (guard) return guard;
     const filePath = String(params.path || "");
     const content = String(params.content ?? "");
-    const { resolved: resolvedPath, forFs: fsPath, display } = resolveToolPath(fsBase, resolveWorkspaceBase(),filePath);
+    const { resolved: resolvedPath, forFs: fsPath, display } = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true });
     const pf = preflight(resolvedPath, fsBase, true);
     if (!pf.ok) return { success: false, error: pf.error };
     if (pf.needsConfirm) {
@@ -576,7 +593,7 @@ export function registerFileTools(
     if (newString === undefined) {
       return { success: false, error: "action=edit 需要 new_string（替换文本；删除内容请传空字符串）" };
     }
-    const { resolved: resolvedPath, forFs: fsPath, display } = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath);
+    const { resolved: resolvedPath, forFs: fsPath, display } = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true });
     const pf = preflight(resolvedPath, fsBase, true);
     if (!pf.ok) return { success: false, error: pf.error };
     const sessionId = currentSessionId();
@@ -783,7 +800,7 @@ export function registerFileTools(
     },
     async (params: Record<string, unknown>) => {
       const filePath = String(params.path || "");
-      const { resolved: resolvedPath, forFs: fsPath, display } = resolveToolPath(fsBase, resolveWorkspaceBase(),filePath);
+      const { resolved: resolvedPath, forFs: fsPath, display } = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true });
       const pf = preflight(resolvedPath, fsBase, true);
       if (!pf.ok) return { success: false, error: pf.error };
       if (pf.needsConfirm) {
