@@ -335,6 +335,33 @@ describe("auxiliary-client", () => {
       expect(seen).toEqual(["http://a/v1", "http://b/v1"]);
     });
 
+    // ★ 2026-11-30（v38 端到端探针实证）：ECONNREFUSED 被分类器归 unknown，
+    //   此前 unknown 不在换人集合 → 连接失败直接抛错，链上健康 provider 不试。
+    it("v38: fails over on unknown transport failure (ECONNREFUSED)", async () => {
+      const seen: string[] = [];
+      const chatFn = vi.fn(async (runtime: AuxRuntime): Promise<AuxCallResult> => {
+        seen.push(runtime.baseUrl ?? "");
+        if (runtime.baseUrl === "http://a/v1") {
+          throw Object.assign(new Error("aux LLM failed: unclassified (unknown)"), { code: "unknown", retryable: true });
+        }
+        return { content: "recovered", model: "m", provider: runtime.provider, runtime };
+      });
+      const config = {
+        configuredProviders: [
+          { id: "a", name: "A", provider: "custom", model: "m1", apiKey: "k1", baseURL: "http://a/v1" },
+          { id: "b", name: "B", provider: "custom", model: "m2", apiKey: "k2", baseURL: "http://b/v1" },
+        ],
+      };
+      const result = await callAuxLLM(
+        { task: "generic", messages: [{ role: "user", content: "hi" }] },
+        { provider: "A", model: "m1", apiKey: "k1", baseUrl: "http://a/v1" },
+        chatFn,
+        config,
+      );
+      expect(result.content).toBe("recovered");
+      expect(seen).toEqual(["http://a/v1", "http://b/v1"]);
+    });
+
     // 请求形态类错误（format）换人无意义 → 保持 fail-fast
     it("v38: does not fail over on request-shape (format) errors", async () => {
       const chatFn = vi.fn(async (): Promise<AuxCallResult> => {

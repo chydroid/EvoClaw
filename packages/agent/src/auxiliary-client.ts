@@ -347,6 +347,9 @@ export function isAuxFailoverError(err: unknown): boolean {
   const code = String(e.code ?? "").toLowerCase();
   // buildAuxChatFn 把 callLLMOnce 的 classifiedError.type 透传成 code；
   // 请求形态类（format/format_error）换人无意义，其余供应商作用域错误都换人。
+  // ★ 2026-11-30（v38 端到端探针实证）：`unknown` 也必须换人——ECONNREFUSED 等
+  //   传输故障被分类器归 unknown（未命中 network 措辞），此前不换人导致 aux
+  //   直接失败。语义：未知 = 无法断定 provider 本身有问题，按瞬时处理，换下一个。
   if (code === "format" || code === "format_error") return false;
   if (code === "content_policy" || code === "auth" || code === "billing" ||
       code === "model_not_found" || code === "provider_policy" ||
@@ -354,7 +357,7 @@ export function isAuxFailoverError(err: unknown): boolean {
       code === "timeout" || code === "network" || code === "rate_limit" ||
       code === "provider_error" || code === "overloaded" ||
       code === "context_overflow" || code === "output_cap" ||
-      code === "payload_too_large") {
+      code === "payload_too_large" || code === "unknown" || code === "empty_response") {
     return true;
   }
   const text = `${e.code ?? ""} ${e.name ?? ""} ${e.message ?? ""}`.toLowerCase();
