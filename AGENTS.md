@@ -22,7 +22,7 @@ CompactionManager tracks `HISTORICAL_SUMMARY_PREFIXES`. When the summary prefix 
 
 ## Project overview
 
-EvoClaw is a self-evolving AI assistant platform. TypeScript pnpm monorepo, 14 internal packages + 2 apps.
+EvoClaw is a self-evolving AI assistant platform. TypeScript pnpm monorepo, 15 internal packages + 3 apps.
 
 ## Quick commands
 

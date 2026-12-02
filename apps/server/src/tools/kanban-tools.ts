@@ -128,6 +128,126 @@ export function registerKanbanTools(deps: KanbanToolDeps): void {
     }
   };
 
+  // ── 状态机 / 协作（对齐 Hermes kanban_* 工具面）──────────────
+  const requireTaskId = (params: Record<string, unknown>): string | null => {
+    const taskId = String(params.taskId || "");
+    return taskId ? taskId : null;
+  };
+
+  const handleRequestReview = async (params: Record<string, unknown>) => {
+    try {
+      const taskId = requireTaskId(params);
+      if (!taskId) return { success: false, error: "taskId is required" };
+      return { success: true, task: await kanbanBoard.requestReview(taskId) };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const handleRequestChanges = async (params: Record<string, unknown>) => {
+    try {
+      const taskId = requireTaskId(params);
+      if (!taskId) return { success: false, error: "taskId is required" };
+      const assignTo = typeof params.assignTo === "string" && params.assignTo ? params.assignTo : undefined;
+      const reason = typeof params.reason === "string" ? params.reason : undefined;
+      return { success: true, task: await kanbanBoard.requestChanges(taskId, assignTo, reason) };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const handleBlockTask = async (params: Record<string, unknown>) => {
+    try {
+      const taskId = requireTaskId(params);
+      if (!taskId) return { success: false, error: "taskId is required" };
+      const reason = String(params.reason || "blocked");
+      return { success: true, task: await kanbanBoard.blockTask(taskId, reason) };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const handleUnblockTask = async (params: Record<string, unknown>) => {
+    try {
+      const taskId = requireTaskId(params);
+      if (!taskId) return { success: false, error: "taskId is required" };
+      return { success: true, task: await kanbanBoard.unblockTask(taskId) };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const handleReopenTask = async (params: Record<string, unknown>) => {
+    try {
+      const taskId = requireTaskId(params);
+      if (!taskId) return { success: false, error: "taskId is required" };
+      return { success: true, task: await kanbanBoard.transitionTask(taskId, "pending") };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const handleHeartbeat = async (params: Record<string, unknown>) => {
+    try {
+      const taskId = requireTaskId(params);
+      const agentId = String(params.agentId || "");
+      if (!taskId) return { success: false, error: "taskId is required" };
+      if (!agentId) return { success: false, error: "agentId is required" };
+      await kanbanBoard.heartbeat(agentId, taskId);
+      return { success: true, taskId, agentId };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const handleComment = async (params: Record<string, unknown>) => {
+    try {
+      const taskId = requireTaskId(params);
+      if (!taskId) return { success: false, error: "taskId is required" };
+      const body = String(params.body || "");
+      if (!body) return { success: false, error: "body is required" };
+      const author = typeof params.author === "string" && params.author ? params.author : "agent";
+      return { success: true, comment: await kanbanBoard.addComment(taskId, author, body) };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const handleListComments = async (params: Record<string, unknown>) => {
+    try {
+      const taskId = requireTaskId(params);
+      if (!taskId) return { success: false, error: "taskId is required" };
+      const comments = kanbanBoard.listComments(taskId);
+      return { success: true, comments, count: comments.length };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const handleAttach = async (params: Record<string, unknown>) => {
+    try {
+      const taskId = requireTaskId(params);
+      if (!taskId) return { success: false, error: "taskId is required" };
+      const url = String(params.url || "");
+      if (!url) return { success: false, error: "url is required" };
+      const name = typeof params.name === "string" && params.name ? params.name : url;
+      return { success: true, attachment: await kanbanBoard.addAttachment(taskId, name, url) };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const handleListAttachments = async (params: Record<string, unknown>) => {
+    try {
+      const taskId = requireTaskId(params);
+      if (!taskId) return { success: false, error: "taskId is required" };
+      const attachments = kanbanBoard.listAttachments(taskId);
+      return { success: true, attachments, count: attachments.length };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
   executor.registerTool(
     "kanban",
     {
@@ -137,7 +257,14 @@ export function registerKanbanTools(deps: KanbanToolDeps): void {
         "action=create_board: create a board (hard isolation boundary, optional tenant); " +
         "action=add_task: add a task with dependencies and priority; " +
         "action=claim_task: claim a ready task for an agent (optimistic locking); " +
-        "action=complete_task: mark a claimed/in-progress task done and store its result; " +
+        "action=complete_task: mark a claimed/in-progress/review task done and store its result; " +
+        "action=request_review: submit claimed/in_progress work for review; " +
+        "action=request_changes: send a review back to in_progress (optional assignTo/reason); " +
+        "action=block_task: block a task with a reason; action=unblock_task: clear a block; " +
+        "action=reopen_task: move done/failed back to pending (dependencies re-checked); " +
+        "action=heartbeat: refresh the claim lease so the dispatcher does not reclaim it; " +
+        "action=comment: append a comment; action=list_comments: list comments; " +
+        "action=attach: attach a URL reference; action=list_attachments: list attachments; " +
         "action=list_tasks: list tasks filtered by status/tenant, ordered by priority; " +
         "action=get_stats: aggregated board statistics.",
       parameters: {
@@ -145,7 +272,11 @@ export function registerKanbanTools(deps: KanbanToolDeps): void {
           type: "string",
           description: "kanban 操作类型",
           required: false, default: "create_board",
-          enum: ["create_board", "add_task", "claim_task", "complete_task", "list_tasks", "get_stats"],
+          enum: [
+            "create_board", "add_task", "claim_task", "complete_task", "list_tasks", "get_stats",
+            "request_review", "request_changes", "block_task", "unblock_task", "reopen_task",
+            "heartbeat", "comment", "list_comments", "attach", "list_attachments",
+          ],
         },
         boardId: { type: "string", description: "Board identifier（create_board/add_task/list_tasks/get_stats 使用）", required: false },
         tenant: { type: "string", description: "Optional tenant namespace（create_board/add_task/list_tasks 使用）", required: false },
@@ -172,6 +303,12 @@ export function registerKanbanTools(deps: KanbanToolDeps): void {
           required: false,
           enum: ["pending", "ready", "claimed", "in_progress", "review", "done", "blocked", "failed"],
         },
+        reason: { type: "string", description: "Reason for block_task / request_changes", required: false },
+        assignTo: { type: "string", description: "Agent to assign on request_changes / reopen（request_changes 使用）", required: false },
+        body: { type: "string", description: "Comment text（comment 使用）", required: false },
+        author: { type: "string", description: "Comment author（comment 使用，default: agent）", required: false },
+        name: { type: "string", description: "Attachment display name（attach 使用）", required: false },
+        url: { type: "string", description: "Attachment URL（attach 使用）", required: false },
       },
     },
     async (params: Record<string, unknown>) => {
@@ -182,7 +319,23 @@ export function registerKanbanTools(deps: KanbanToolDeps): void {
       if (action === "complete_task") return await handleCompleteTask(params);
       if (action === "list_tasks") return await handleListTasks(params);
       if (action === "get_stats") return await handleGetStats(params);
-      return { success: false, error: `未知 kanban action: ${action}（仅支持 create_board / add_task / claim_task / complete_task / list_tasks / get_stats）` };
+      if (action === "request_review") return await handleRequestReview(params);
+      if (action === "request_changes") return await handleRequestChanges(params);
+      if (action === "block_task") return await handleBlockTask(params);
+      if (action === "unblock_task") return await handleUnblockTask(params);
+      if (action === "reopen_task") return await handleReopenTask(params);
+      if (action === "heartbeat") return await handleHeartbeat(params);
+      if (action === "comment") return await handleComment(params);
+      if (action === "list_comments") return await handleListComments(params);
+      if (action === "attach") return await handleAttach(params);
+      if (action === "list_attachments") return await handleListAttachments(params);
+      return {
+        success: false,
+        error:
+          `未知 kanban action: ${action}（支持 create_board / add_task / claim_task / complete_task / ` +
+          `request_review / request_changes / block_task / unblock_task / reopen_task / heartbeat / ` +
+          `comment / list_comments / attach / list_attachments / list_tasks / get_stats）`,
+      };
     },
   );
 }

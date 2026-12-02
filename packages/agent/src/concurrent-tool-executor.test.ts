@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { ConcurrentToolExecutor, type ToolCall } from "./concurrent-tool-executor";
+import { ConcurrentToolExecutor, classifyToolParallelism, type ToolCall } from "./concurrent-tool-executor";
 
 /**
  * 回归：maxConcurrency=1 且工具"实际耗时 > toolTimeoutMs"时，
@@ -104,5 +104,12 @@ describe("ConcurrentToolExecutor — 超时后槽位保持占用（回归）", (
     expect(maxInFlight).toBe(2);
     // 全部结束后无活跃执行、槽位不泄漏
     expect(exec.getActiveCount()).toBe(0);
+  });
+});
+
+describe("classifyToolParallelism — 后台进程控制必须串行", () => {
+  it("process_manage 是 never-parallel（kill/wait 改变进程状态）", () => {
+    expect(classifyToolParallelism("process_manage")).toBe("never-parallel");
+    expect(classifyToolParallelism("shell_exec")).toBe("never-parallel");
   });
 });

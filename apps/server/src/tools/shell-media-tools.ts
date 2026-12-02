@@ -5,7 +5,7 @@ import { spawn, spawnSync } from "child_process";
 import { getCurrentToolCallContext, type AgentModelExecutor } from "@evoclaw/agent";
 import { getWorkspaceDir } from "@evoclaw/core";
 import type { ServiceRegistry } from "@evoclaw/core";
-import { LocalSandboxBackend, generateVideoDownloadScript, generateMusicDownloadScript, killChildProcessTree } from "@evoclaw/infrastructure";
+import { LocalSandboxBackend, generateVideoDownloadScript, generateMusicDownloadScript, killChildProcessTree, processRegistry } from "@evoclaw/infrastructure";
 import type { KernelCellResult, KernelExecuteOptions } from "@evoclaw/infrastructure";
 import { assessShellCommand, getActiveSecurityPolicy, decideShellCommand, shellBlockGuidance } from "@evoclaw/security";
 import type { SandboxPolicy } from "@evoclaw/core";
@@ -524,11 +524,22 @@ export function registerShellMediaTools(
         timeout: { type: "string", description: "Optional timeout in seconds (default: 120, max: 1200). Use higher values for crawler tasks.", required: false },
         sandbox: { type: "boolean", description: "Optional. When true, execute via LocalSandboxBackend with a restrictive SandboxPolicy (enforces timeout, memory, path allowlist). Default: false (direct spawn).", required: false },
         backend: { type: "string", description: "Optional sandbox backend: process (default), docker, ssh, singularity, modal, daytona, vercel_sandbox. Cloud backends route through SandboxManager for remote isolated execution.", required: false },
+        background: { type: "boolean", description: "Optional. When true, start the command as a tracked background process and return immediately with session_id; use process_manage (poll/wait/log/write/submit/close/kill) to observe or control it. Not supported with sandbox=true.", required: false },
+        notify: { type: "boolean", description: "With background=true: when true, queue one completion notification for the owning session (delivered at the next message boundary). Default false.", required: false },
       },
     },
     async (params: Record<string, unknown>) => {
       const command = String(params.command || "");
       if (!command) return { success: false, error: "Command is required" };
+      // background 与 sandbox 是两套执行语义（前者不进 SandboxManager 会话），
+      // 必须在进入沙箱分支前拒绝，避免被沙箱路径先执行后报无关错误。
+      if (params.background === true && params.sandbox === true) {
+        return {
+          success: false,
+          error: "background=true is not supported with sandbox=true; run the sandboxed command in the foreground or use scheduler for durable work.",
+          command,
+        };
+      }
 
       const workspaceDir = getWorkspaceDir();
       // Ensure cwd exists - spawn fails with ENOENT if cwd directory doesn't exist。
@@ -881,6 +892,64 @@ export function registerShellMediaTools(
               `exit $__evo_rc`
             );
           })()];
+
+      // ── 后台模式（对标 Hermes terminal(background=true)）──
+      // spawn 后立即返回 session_id；输出进 ProcessRegistry 滚动缓冲，
+      // 退出时 markCompleted（notify=true 时排一条完成通知）。
+      // 不套 PIPESTATUS eval：后台进程的退出码就是命令自身退出码。
+      if (params.background === true) {
+        const bgArgs = process.platform === "win32" ? ["/c", cmdForRun] : ["-c", effectiveCommand];
+        let child: import("child_process").ChildProcess;
+        try {
+          child = spawn(shell, bgArgs, {
+            cwd,
+            env: { ...process.env, PYTHONIOENCODING: "utf-8", Path: extendedPath, PATH: extendedPath },
+            // stdin 接管道：process_manage 的 write/submit/close 需要它
+            stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
+            detached: process.platform !== "win32",
+          });
+        } catch (err) {
+          return {
+            success: false,
+            error: `Failed to spawn background command: ${err instanceof Error ? err.message : String(err)}`,
+            command,
+            cwd,
+          };
+        }
+
+        const callContext = getCurrentToolCallContext();
+        const bgSession = processRegistry.register({
+          command: effectiveCommand,
+          sessionKey: callContext?.sessionId ?? "",
+          pid: child.pid ?? null,
+          process: child,
+          cwd,
+          notifyOnComplete: params.notify === true,
+        });
+        child.stdout?.on("data", (data: Buffer) => processRegistry.appendOutput(bgSession.id, data.toString()));
+        child.stderr?.on("data", (data: Buffer) => processRegistry.appendOutput(bgSession.id, data.toString()));
+        child.on("close", (code) => processRegistry.markCompleted(bgSession.id, code));
+        child.on("error", (err) => {
+          processRegistry.appendOutput(bgSession.id, `\n[spawn error] ${err.message}\n`);
+          processRegistry.markCompleted(bgSession.id, null, "failed_start");
+        });
+
+        return {
+          success: true,
+          status: "running",
+          background: true,
+          sessionId: bgSession.id,
+          pid: child.pid ?? null,
+          command,
+          cwd,
+          notifyOnComplete: params.notify === true,
+          note:
+            `Background process started (session_id=${bgSession.id}). ` +
+            `Use process_manage action=poll/wait/log/write/submit/close/kill with this session_id. ` +
+            `Do NOT re-run the command.`,
+        };
+      }
 
       // ── 使用 spawn 实现异步执行 + 进度反馈 ──
       return new Promise((resolve) => {
@@ -1281,6 +1350,8 @@ export function registerShellMediaTools(
 
   const PROGRAMMATIC_FORBIDDEN_RULES: ReadonlyArray<ProgrammaticForbiddenRule> = [
     { tool: "shell_exec" },
+    // process_manage 可控制/终止后台进程，等同 shell 能力，程序化脚本不得调用。
+    { tool: "process_manage" },
     { tool: "execute_code" },
     // git：合并前是 git_push / git_commit 两个工具，合并后是 git 复合工具的两个 action。
     // 两条规则并存，避免合并落地前后出现封禁空窗。

@@ -18,12 +18,11 @@
  */
 
 import { ChildProcess } from "node:child_process";
-import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
 import { randomUUID } from "node:crypto";
-import { killProcessTree } from "./process-tree-killer";
+import { killProcessTree, pidExists } from "./process-tree-killer";
 import type { KillOptions } from "./process-tree-killer";
+import { ProcessCheckpointStore, readHostStartTime, redactCommand } from "./process-checkpoint";
 import { WaitPolicyTracker } from "./process-wait-policy";
 
 // ── 常量 ────────────────────────────────────────────────────
@@ -163,6 +162,10 @@ export class ProcessRegistry {
 
   private static instance: ProcessRegistry | null = null;
   private pruneTimer: NodeJS.Timeout | null = null;
+  /** checkpoint 持久化（未 attach 时崩溃恢复/自动写均为 no-op，不影响前台路径） */
+  private checkpointStore: ProcessCheckpointStore | null = null;
+  /** 存活探针（默认 pidExists；测试可注入控制恢复命运判定） */
+  private pidAliveProbe: (pid: number) => Promise<boolean> = pidExists;
 
   /** 定时清理过期会话（每 5 分钟）。unref 避免阻止进程退出。 */
   constructor() {
@@ -204,17 +207,22 @@ export class ProcessRegistry {
     pidScope?: PidScope;
   }): ProcessSession {
     const id = `proc_${randomUUID()}`;
+    const pid = opts.pid ?? opts.process?.pid ?? null;
+    // PID 复用保护基准：显式传入优先；否则 spawn 时即时读取（/proc/<pid>/stat f22）。
+    // 非 Linux 读不到 → null（降级为纯存活探测，见 readHostStartTime 注释）。
+    const hostStartTime =
+      opts.hostStartTime !== undefined ? opts.hostStartTime : pid != null ? readHostStartTime(pid) : null;
     const session: ProcessSession = {
       id,
       command: opts.command,
       taskId: opts.taskId ?? "",
       sessionKey: opts.sessionKey ?? "",
-      pid: opts.pid ?? null,
+      pid,
       process: opts.process ?? null,
       cwd: opts.cwd ?? null,
       startedAt: Date.now(),
       finishedAt: null,
-      hostStartTime: opts.hostStartTime ?? null,
+      hostStartTime,
       exited: false,
       exitCode: null,
       completionReason: "exited",
@@ -252,6 +260,10 @@ export class ProcessRegistry {
         disabled: false,
       });
     }
+
+    // checkpoint：spawn 后立即落盘（Hermes _write_checkpoint 时机①）。
+    // 未 attach 时 saveCheckpoint 为 no-op；fire-and-forget 不阻塞命令路径。
+    if (this.checkpointStore) void this.saveCheckpoint().catch(() => {});
 
     return session;
   }
@@ -316,6 +328,10 @@ export class ProcessRegistry {
     this.running.delete(sessionId);
     this.finished.set(sessionId, session);
 
+    // checkpoint：完成态落盘（Hermes _write_checkpoint 时机：退出时写，恢复方
+    // 据此区分「死会话」与「运行中待探测」）。未 attach 为 no-op。
+    if (this.checkpointStore) void this.saveCheckpoint().catch(() => {});
+
     // 排队完成通知
     if (session.notifyOnComplete && !this.completionConsumed.has(sessionId)) {
       this.completionQueue.push({
@@ -345,6 +361,14 @@ export class ProcessRegistry {
   }
 
   /**
+   * 只读获取会话（不推进 wait policy）。
+   * `poll()` 带观察副作用；process_manage 的 log/list 需要无副作用的查找。
+   */
+  get(sessionId: string): ProcessSession | null {
+    return this.running.get(sessionId) ?? this.finished.get(sessionId) ?? null;
+  }
+
+  /**
    * 读取会话日志。
    */
   readLog(sessionId: string, tailBytes?: number): string {
@@ -358,6 +382,38 @@ export class ProcessRegistry {
   }
 
   /**
+   * 写入 stdin（原样，不补换行）。
+   * 返回 false 表示会话不存在 / 已退出 / 启动时未接 stdin 管道。
+   */
+  writeStdin(sessionId: string, data: string): boolean {
+    const session = this.running.get(sessionId) ?? this.finished.get(sessionId);
+    if (!session || session.exited || !session.process?.stdin || session.process.stdin.destroyed) return false;
+    try {
+      session.process.stdin.write(data);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 写入 stdin 并补一个换行（回答交互式提示）。 */
+  submitStdin(sessionId: string, data: string): boolean {
+    return this.writeStdin(sessionId, `${data}\n`);
+  }
+
+  /** 关闭 stdin（发送 EOF）。 */
+  closeStdin(sessionId: string): boolean {
+    const session = this.running.get(sessionId) ?? this.finished.get(sessionId);
+    if (!session || session.exited || !session.process?.stdin || session.process.stdin.destroyed) return false;
+    try {
+      session.process.stdin.end();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * 杀死进程。
    * 对已退出的进程 kill() 会抛 ESRCH；捕获后仍标记完成，避免僵尸会话驻留。
    *
@@ -366,7 +422,16 @@ export class ProcessRegistry {
    */
   async kill(sessionId: string, killOpts?: KillOptions): Promise<boolean> {
     const session = this.running.get(sessionId);
-    if (!session || !session.process) return false;
+    if (!session) {
+      // 不在 running 表（未知 / 已完成 / adopt 时判 lost）→ 旧契约：false。
+      // process_manage 对 finished 会话据此如实报「Process already exited.」，
+      // 不假装刚杀掉了它。
+      return false;
+    }
+    if (!session.process) {
+      // 无句柄（崩溃恢复认领的 detached 会话）→ PID + host_start_time 双校验路径
+      return this.killDetached(session, killOpts);
+    }
     let alreadyExited = false;
     try {
       session.process.kill("SIGTERM");
@@ -406,6 +471,57 @@ export class ProcessRegistry {
       alreadyExited ? "already_exited" : "killed",
       "process.kill",
     );
+    return true;
+  }
+
+  /**
+   * 杀死无句柄的 detached 会话（崩溃恢复认领的进程）。
+   *
+   * PID 复用保护（Hermes _terminate_host_pid 语义）：发信号前做
+   * 存活 + host_start_time 双校验——
+   *   - PID 不存活 → 直接标记完成（already_exited），不发任何信号；
+   *   - tick 正性不符（PID 已被复用给陌生进程）→ **不发信号**，
+   *     记 lost 完成（不发明退出码）；陌生 PID 归别人管；
+   *   - tick 不可读（非 Linux / 旧 checkpoint）→ 存活即属我们（fail-open
+   *     仅限存活探测；误杀风险由「无句柄 + detached」场景的低频性兜底）。
+   * 校验通过才走 killProcessTree（递归=false：无句柄无法枚举子进程，
+   * 只信号记录里的 PID，不扩张后代集——避免误伤复用 PID 的子孙树）。
+   */
+  private async killDetached(session: ProcessSession, killOpts?: KillOptions): Promise<boolean> {
+    const pid = session.pid;
+    if (pid == null) {
+      // 连 PID 都没有（spawn 即失败 / 记录不全）→ 无法探测也无法信号，
+      // 保持旧契约：返回 false、不改会话状态（会话留在 running，LRU/剪枝兜底）
+      return false;
+    }
+    const alive = await this.pidAliveProbe(pid);
+    if (!alive) {
+      this.markCompleted(session.id, null, "already_exited", "process.kill");
+      return true;
+    }
+    if (session.hostStartTime !== null) {
+      const current = readHostStartTime(pid);
+      if (current !== null && current !== session.hostStartTime) {
+        // PID 已复用 → 记 lost，**绝不信号**（对齐 Hermes _close_reused_detached）
+        this.markCompleted(session.id, null, "lost", "process.kill");
+        return true;
+      }
+    }
+    const tree = await killProcessTree(pid, {
+      gracePeriodMs: killOpts?.gracePeriodMs ?? 2000,
+      killSettleMs: killOpts?.killSettleMs,
+      isAlive: killOpts?.isAlive,
+      recursive: false,
+    });
+    if ((tree.survivors?.length ?? 0) > 0) {
+      console.warn("[process-registry] detached kill 幸存者验证失败，会话保留在 running", {
+        sessionId: session.id,
+        pid,
+        survivors: tree.survivors,
+      });
+      return false;
+    }
+    this.markCompleted(session.id, null, "killed", "process.kill");
     return true;
   }
 
@@ -511,9 +627,28 @@ export class ProcessRegistry {
 
   /**
    * 标记通知已被消费（agent 通过 wait/log 已获取）。
+   * 同时清掉尚未取走的同会话完成通知，避免重复回投。
    */
   markConsumed(sessionId: string): void {
     this.completionConsumed.add(sessionId);
+    this.completionQueue = this.completionQueue.filter((e) => e.sessionId !== sessionId);
+  }
+
+  /**
+   * 按网关会话 key 取走完成通知（其余会话的通知保留）。
+   * 背景进程登记时写入 sessionKey；服务器在消息边界按会话回投。
+   */
+  takeNotificationsForSession(sessionKey: string): WatchEvent[] {
+    if (!sessionKey) return [];
+    const taken: WatchEvent[] = [];
+    const kept: WatchEvent[] = [];
+    for (const event of this.completionQueue) {
+      const session = this.running.get(event.sessionId) ?? this.finished.get(event.sessionId);
+      if (session?.sessionKey === sessionKey) taken.push(event);
+      else kept.push(event);
+    }
+    this.completionQueue = kept;
+    return taken;
   }
 
   // ── watch pattern 限速 ───────────────────────────────────
@@ -706,11 +841,12 @@ export class ProcessRegistry {
    *
    * 注意：调用方需使用 atomicWriteFile 写入（项目硬约束）。
    * 本方法返回 JSON 字符串，由调用方负责原子写入。
+   * command 落盘前脱敏（recovery 只展示、绝不重跑，脱敏无损，对齐 Hermes #77484）。
    */
   serializeCheckpoint(): string {
     const sessions = [...this.running.values(), ...this.finished.values()].map((s) => ({
       id: s.id,
-      command: s.command,
+      command: redactCommand(s.command),
       taskId: s.taskId,
       sessionKey: s.sessionKey,
       pid: s.pid,
@@ -787,6 +923,80 @@ export class ProcessRegistry {
     } catch {
       return 0;
     }
+  }
+
+  /**
+   * 接入 checkpoint 存储（服务启动时由 server 调用；不 attach 则自动写 / 恢复全为 no-op，
+   * 测试与嵌入场景零副作用）。传 null 解绑。
+   */
+  setCheckpointStore(store: ProcessCheckpointStore | null): void {
+    this.checkpointStore = store;
+  }
+
+  /** 注入存活探针（默认 pidExists；测试用桩控制恢复命运判定）。 */
+  setPidAliveProbe(probe: (pid: number) => Promise<boolean>): void {
+    this.pidAliveProbe = probe;
+  }
+
+  /** 删除 checkpoint 文件（正常关停、全部进程已清理后调用；未 attach 为 no-op）。 */
+  clearCheckpoint(): void {
+    this.checkpointStore?.clear();
+  }
+
+  /**
+   * 把当前 checkpoint 落盘（原子写 + 跨进程锁，best-effort 不上抛）。
+   * spawn / markCompleted / kill / killAll 后调用——恢复方据此重建运行中/已完成记录。
+   */
+  async saveCheckpoint(): Promise<void> {
+    if (!this.checkpointStore) return;
+    await this.checkpointStore.save(() => this.serializeCheckpoint());
+  }
+
+  /**
+   * 启动时从 checkpoint 认领（adopt）前代进程留下的会话（对齐 Hermes
+   * recover_from_checkpoint + _detached_host_fate 的三态命运判定）：
+   *
+   *   - running：PID 存活且 host_start_time 一致（或任一不可读 → 无法证伪，按仍属我们
+   *     处理——误判「死」会让活进程失控，误判「活」最多是轮询一次空会话）
+   *   - reused：PID 存活但内核 tick 正性不符 → PID 已被复用给陌生进程。
+   *     **不认领、永不向该 PID 发信号**，直接记为已完成（exited=true，reason=lost，
+   *     不发明退出码）——陌生 PID 的 kill 由后续路径的存活+tick 双校验兜底
+   *   - gone：PID 已死 → 同样 exited=true, reason=lost
+   *
+   * 与旧 restoreFromCheckpoint 的差异：旧方法信任 checkpoint 原样重建（无 PID 验证，
+   * 会复活死会话且把 PID 复用风险留给后续 kill）；本方法把 fail-safe 放在恢复入口。
+   * 返回实际认领的会话数（含被判定 lost 的记录——它们也进了 finished 表）。
+   */
+  async adoptFromCheckpoint(): Promise<number> {
+    const store = this.checkpointStore;
+    if (!store) return 0;
+    const json = store.load();
+    if (json == null) return 0;
+    const adopted = this.restoreFromCheckpoint(json);
+    // 命运判定：对恢复出的未退出 detached 会话逐一探测（只探测 checkpoint 记录的 pid）
+    for (const s of this.listRunning()) {
+      if (!s.detached || s.exited || s.pid == null) continue;
+      const alive = await this.pidAliveProbe(s.pid);
+      let fate: "running" | "reused" | "gone";
+      if (!alive) {
+        fate = "gone";
+      } else if (s.hostStartTime !== null) {
+        const current = readHostStartTime(s.pid);
+        // tick 不可读（非 Linux 等）→ 无法证伪 → running（Hermes「no baseline」语义）
+        fate = current !== null && current !== s.hostStartTime ? "reused" : "running";
+      } else {
+        fate = "running";
+      }
+      if (fate !== "running") {
+        s.exited = true;
+        s.completionReason = "lost";
+        s.finishedAt = Date.now();
+        this.running.delete(s.id);
+        this.finished.set(s.id, s);
+        this.waitPolicy.forget(s.id);
+      }
+    }
+    return adopted;
   }
 }
 

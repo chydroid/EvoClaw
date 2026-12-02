@@ -396,4 +396,78 @@ describe("KanbanBoard", () => {
     expect(board.getTask(task.id)?.status).toBe("ready");
     expect(board.getTask(task.id)?.assignedAgent).toBeNull();
   });
+
+  // ── 20. 状态机：review / blocked / reopen ─────────────────
+
+  itOrSkip("claimed → review → done 流转，review 状态可 complete", async () => {
+    const task = await board.addTask("board-1", makeTask({ title: "ReviewFlow" }));
+    await board.runDispatchCycle({ staleTimeoutMs: 60_000 });
+    await board.claimTask("agent-A", task.id);
+    const reviewed = await board.requestReview(task.id);
+    expect(reviewed.status).toBe("review");
+    const done = await board.completeTask(task.id, { ok: true });
+    expect(done.status).toBe("done");
+  });
+
+  itOrSkip("blocked → unblock 回到 pending，依赖满足后立即 ready", async () => {
+    const task = await board.addTask("board-1", makeTask({ title: "Blocked" }));
+    await board.runDispatchCycle({ staleTimeoutMs: 60_000 });
+    const blocked = await board.blockTask(task.id, "waiting on API key");
+    expect(blocked.status).toBe("blocked");
+    expect(blocked.error).toBe("waiting on API key");
+    const unblocked = await board.unblockTask(task.id);
+    expect(unblocked.status).toBe("ready");
+  });
+
+  itOrSkip("非法流转被拒绝（done → review）", async () => {
+    const task = await board.addTask("board-1", makeTask({ title: "Illegal" }));
+    await board.runDispatchCycle({ staleTimeoutMs: 60_000 });
+    await board.claimTask("agent-A", task.id);
+    await board.completeTask(task.id, null);
+    await expect(board.transitionTask(task.id, "review")).rejects.toThrow(/Illegal transition/);
+  });
+
+  itOrSkip("reopen_task：done → pending 清空领取/完成痕迹，依赖满足后 ready", async () => {
+    const task = await board.addTask("board-1", makeTask({ title: "Reopen" }));
+    await board.runDispatchCycle({ staleTimeoutMs: 60_000 });
+    await board.claimTask("agent-A", task.id);
+    await board.completeTask(task.id, { v: 1 });
+    const reopened = await board.transitionTask(task.id, "pending");
+    expect(reopened.status).toBe("ready");
+    expect(reopened.assignedAgent).toBeNull();
+    expect(reopened.completedAt).toBeNull();
+  });
+
+  itOrSkip("request_changes：review → in_progress 并可指派与留评论", async () => {
+    const task = await board.addTask("board-1", makeTask({ title: "Changes" }));
+    await board.runDispatchCycle({ staleTimeoutMs: 60_000 });
+    await board.claimTask("agent-A", task.id);
+    await board.requestReview(task.id);
+    const changed = await board.requestChanges(task.id, "agent-B", "needs tests");
+    expect(changed.status).toBe("in_progress");
+    expect(changed.assignedAgent).toBe("agent-B");
+    expect(board.listComments(task.id).some((c) => c.body.includes("needs tests"))).toBe(true);
+  });
+
+  // ── 21. 评论 / 附件 ─────────────────────────────────────
+
+  itOrSkip("评论按时间排序返回；附件按 URL 引用保存", async () => {
+    const task = await board.addTask("board-1", makeTask({ title: "Collab" }));
+    await board.addComment(task.id, "agent-A", "first");
+    await board.addComment(task.id, "agent-B", "second");
+    expect(board.listComments(task.id).map((c) => c.body)).toEqual(["first", "second"]);
+
+    await board.addAttachment(task.id, "spec", "https://example.com/spec.pdf");
+    const atts = board.listAttachments(task.id);
+    expect(atts).toHaveLength(1);
+    expect(atts[0]).toMatchObject({ name: "spec", url: "https://example.com/spec.pdf" });
+  });
+
+  itOrSkip("heartbeat 刷新领取租约；非领取者心跳被拒", async () => {
+    const task = await board.addTask("board-1", makeTask({ title: "Lease" }));
+    await board.runDispatchCycle({ staleTimeoutMs: 60_000 });
+    await board.claimTask("agent-A", task.id);
+    await expect(board.heartbeat("agent-A", task.id)).resolves.toBeUndefined();
+    await expect(board.heartbeat("agent-B", task.id)).rejects.toThrow(/not claimed by agent/);
+  });
 });

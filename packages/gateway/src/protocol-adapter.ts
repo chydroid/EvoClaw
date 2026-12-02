@@ -10365,6 +10365,194 @@ export class ProtocolAdapter {
       }
     });
 
+    // ── 看板任务协作（评审/阻塞/重开/心跳/评论/附件）────────────
+    // 与 kanban 工具的扩展 action 共用 KanbanBoard 同一套状态机。
+
+    // POST /api/kanban/tasks/:id/review — 提交评审（claimed/in_progress → review）
+    app.post("/api/kanban/tasks/:id/review", async (req: Request, res: Response) => {
+      try {
+        const kanban = this.registry.resolveService<{
+          requestReview(taskId: string): Promise<unknown>;
+        }>("kanbanBoard");
+        if (!kanban) {
+          res.status(503).json({ error: "Kanban board service not available" });
+          return;
+        }
+        res.json(await kanban.requestReview(String(req.params.id)));
+      } catch (err) {
+        this.handleError(err, res, "Failed to submit kanban task for review");
+      }
+    });
+
+    // POST /api/kanban/tasks/:id/request-changes — 评审打回（review → in_progress）
+    app.post("/api/kanban/tasks/:id/request-changes", async (req: Request, res: Response) => {
+      try {
+        const kanban = this.registry.resolveService<{
+          requestChanges(taskId: string, assignTo?: string, reason?: string): Promise<unknown>;
+        }>("kanbanBoard");
+        if (!kanban) {
+          res.status(503).json({ error: "Kanban board service not available" });
+          return;
+        }
+        const body = req.body as { assignTo?: unknown; reason?: unknown };
+        const assignTo = typeof body.assignTo === "string" ? body.assignTo : undefined;
+        const reason = typeof body.reason === "string" ? body.reason : undefined;
+        res.json(await kanban.requestChanges(String(req.params.id), assignTo, reason));
+      } catch (err) {
+        this.handleError(err, res, "Failed to request changes on kanban task");
+      }
+    });
+
+    // POST /api/kanban/tasks/:id/block — 阻塞任务
+    app.post("/api/kanban/tasks/:id/block", async (req: Request, res: Response) => {
+      try {
+        const kanban = this.registry.resolveService<{
+          blockTask(taskId: string, reason: string): Promise<unknown>;
+        }>("kanbanBoard");
+        if (!kanban) {
+          res.status(503).json({ error: "Kanban board service not available" });
+          return;
+        }
+        const body = req.body as { reason?: unknown };
+        const reason = typeof body.reason === "string" && body.reason ? body.reason : "blocked";
+        res.json(await kanban.blockTask(String(req.params.id), reason));
+      } catch (err) {
+        this.handleError(err, res, "Failed to block kanban task");
+      }
+    });
+
+    // POST /api/kanban/tasks/:id/unblock — 解除阻塞
+    app.post("/api/kanban/tasks/:id/unblock", async (req: Request, res: Response) => {
+      try {
+        const kanban = this.registry.resolveService<{
+          unblockTask(taskId: string): Promise<unknown>;
+        }>("kanbanBoard");
+        if (!kanban) {
+          res.status(503).json({ error: "Kanban board service not available" });
+          return;
+        }
+        res.json(await kanban.unblockTask(String(req.params.id)));
+      } catch (err) {
+        this.handleError(err, res, "Failed to unblock kanban task");
+      }
+    });
+
+    // POST /api/kanban/tasks/:id/reopen — 重开（done/failed → pending）
+    app.post("/api/kanban/tasks/:id/reopen", async (req: Request, res: Response) => {
+      try {
+        const kanban = this.registry.resolveService<{
+          transitionTask(taskId: string, to: string): Promise<unknown>;
+        }>("kanbanBoard");
+        if (!kanban) {
+          res.status(503).json({ error: "Kanban board service not available" });
+          return;
+        }
+        res.json(await kanban.transitionTask(String(req.params.id), "pending"));
+      } catch (err) {
+        this.handleError(err, res, "Failed to reopen kanban task");
+      }
+    });
+
+    // POST /api/kanban/tasks/:id/heartbeat — 刷新领取租约
+    app.post("/api/kanban/tasks/:id/heartbeat", async (req: Request, res: Response) => {
+      try {
+        const kanban = this.registry.resolveService<{
+          heartbeat(agentId: string, taskId: string): Promise<void>;
+        }>("kanbanBoard");
+        if (!kanban) {
+          res.status(503).json({ error: "Kanban board service not available" });
+          return;
+        }
+        const body = req.body as { agentId?: unknown };
+        if (typeof body.agentId !== "string" || !body.agentId) {
+          res.status(400).json({ error: "agentId is required" });
+          return;
+        }
+        await kanban.heartbeat(body.agentId, String(req.params.id));
+        res.json({ success: true });
+      } catch (err) {
+        this.handleError(err, res, "Failed to heartbeat kanban task");
+      }
+    });
+
+    // GET /api/kanban/tasks/:id/comments — 列出评论
+    app.get("/api/kanban/tasks/:id/comments", (req: Request, res: Response) => {
+      try {
+        const kanban = this.registry.resolveService<{
+          listComments(taskId: string): unknown[];
+        }>("kanbanBoard");
+        if (!kanban) {
+          res.status(503).json({ error: "Kanban board service not available" });
+          return;
+        }
+        const comments = kanban.listComments(String(req.params.id));
+        res.json({ comments });
+      } catch (err) {
+        this.handleError(err, res, "Failed to list kanban comments");
+      }
+    });
+
+    // POST /api/kanban/tasks/:id/comments — 添加评论
+    app.post("/api/kanban/tasks/:id/comments", async (req: Request, res: Response) => {
+      try {
+        const kanban = this.registry.resolveService<{
+          addComment(taskId: string, author: string, body: string): Promise<unknown>;
+        }>("kanbanBoard");
+        if (!kanban) {
+          res.status(503).json({ error: "Kanban board service not available" });
+          return;
+        }
+        const body = req.body as { body?: unknown; author?: unknown };
+        if (typeof body.body !== "string" || !body.body) {
+          res.status(400).json({ error: "body is required" });
+          return;
+        }
+        const author = typeof body.author === "string" && body.author ? body.author : "webui";
+        res.json(await kanban.addComment(String(req.params.id), author, body.body));
+      } catch (err) {
+        this.handleError(err, res, "Failed to add kanban comment");
+      }
+    });
+
+    // GET /api/kanban/tasks/:id/attachments — 列出附件
+    app.get("/api/kanban/tasks/:id/attachments", (req: Request, res: Response) => {
+      try {
+        const kanban = this.registry.resolveService<{
+          listAttachments(taskId: string): unknown[];
+        }>("kanbanBoard");
+        if (!kanban) {
+          res.status(503).json({ error: "Kanban board service not available" });
+          return;
+        }
+        const attachments = kanban.listAttachments(String(req.params.id));
+        res.json({ attachments });
+      } catch (err) {
+        this.handleError(err, res, "Failed to list kanban attachments");
+      }
+    });
+
+    // POST /api/kanban/tasks/:id/attachments — 添加附件（URL 引用）
+    app.post("/api/kanban/tasks/:id/attachments", async (req: Request, res: Response) => {
+      try {
+        const kanban = this.registry.resolveService<{
+          addAttachment(taskId: string, name: string, url: string): Promise<unknown>;
+        }>("kanbanBoard");
+        if (!kanban) {
+          res.status(503).json({ error: "Kanban board service not available" });
+          return;
+        }
+        const body = req.body as { name?: unknown; url?: unknown };
+        if (typeof body.url !== "string" || !body.url) {
+          res.status(400).json({ error: "url is required" });
+          return;
+        }
+        const name = typeof body.name === "string" && body.name ? body.name : body.url;
+        res.json(await kanban.addAttachment(String(req.params.id), name, body.url));
+      } catch (err) {
+        this.handleError(err, res, "Failed to add kanban attachment");
+      }
+    });
+
     // ── Computer Use 桌面控制 ─────────────────────────────
 
     // GET /api/computer-use/status — 获取后端可用性与屏幕尺寸

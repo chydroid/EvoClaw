@@ -8,6 +8,9 @@ export { registerWebTools } from "./web-tools";
 export { registerEmailTools } from "./email-tools";
 export { registerSchedulerTools } from "./scheduler-tools";
 export { registerShellMediaTools } from "./shell-media-tools";
+// 后台进程观测/控制（对标 Hermes process_manage）
+export { registerProcessTools } from "./process-tools";
+export type { ProcessToolDeps } from "./process-tools";
 export { registerSkillIndexTools } from "./skill-index-tools";
 // Word / Excel / PPT 生成工具合并为单一 `document` 复合工具（action: create_docx / create_xlsx / create_pptx）
 export { registerDocumentTools } from "./document-tools";

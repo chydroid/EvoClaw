@@ -69,7 +69,7 @@ export interface ToolAccessDecision {
 
 // ─── Pre-defined category rules ───────────────────────────────────────────────
 
-const SHELL_TOOLS = ["shell_exec", "exec", "bash", "process", "run"];
+const SHELL_TOOLS = ["shell_exec", "exec", "bash", "process", "process_manage", "run"];
 const FILE_TOOLS = ["file_read", "file_write", "file_delete", "file_list", "file_search"];
 const WEB_TOOLS = ["web_search", "web_fetch", "http_request"];
 const BROWSER_TOOLS = [
@@ -77,7 +77,7 @@ const BROWSER_TOOLS = [
   "browser_launch", "browser_tabs", "browser_scroll",
   "browser_extract_dom", "browser_login", "browser_wait", "browser_js_eval",
 ];
-const SYSTEM_TOOLS = ["shell_exec", "process", "cron", "scheduler", "gateway"];
+const SYSTEM_TOOLS = ["shell_exec", "process", "process_manage", "cron", "scheduler", "gateway"];
 
 function getToolCategory(toolName: string): string | null {
   if (SHELL_TOOLS.includes(toolName)) return "shell";

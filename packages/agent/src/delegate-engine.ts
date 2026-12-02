@@ -13,7 +13,7 @@
  * 与 Hermes 的差异（v1 明确取舍）：
  *   - steer 语义为「turn 间注入」而非「追加进下一轮 tool result」（chat() 是完整
  *     对话循环，无 tool-result 注入点；steer 消息作为新 turn 注入子会话）。
- *   - 子代理工具集不做按会话过滤（clarify/memory/cronjob 限制靠工具描述引导 +
+ *   - 子代理工具集不做按会话过滤（clarify/memory/scheduler 限制靠工具描述引导 +
  *     delegate 深度硬门禁；llm-caller 的按会话工具拦截留待后续）。
  *   - 子代理继承父模型（Hermes delegation.provider/model 路由不实现）。
  *   - 后台结果回投依赖父会话消息边界（takePendingResults），无消息即无回投。

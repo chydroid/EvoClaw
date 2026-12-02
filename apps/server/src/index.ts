@@ -47,7 +47,7 @@ import { SkillManager, AutoSkillManager, SkillDispatcher, SkillCurator, SkillCir
 import { EvolutionEngine, EvolutionTriggers, ExecutionAnalyzer, SkillQualityStore, SkillEvolver, EvolutionCoordinator, type SkillMetrics } from "@evoclaw/evolution";
 import { MemoryHub, SemanticMemoryStore, MemoryHost } from "@evoclaw/memory";
 import { SecurityGovernor, AuditCenter, TenantManager, SelfHealingManager, PermissionManager, ErrorRecoveryManager, ToolPolicyManager, DMPairingManager, PermissionRelay, TranscriptRedactor, MCPToolPoisoningScanner, ApprovalTimeoutManager, DevicePairingManager, setActiveSecurityLevel } from "@evoclaw/security";
-import { MessageQueue, ProcessManager, FileSystemManager, BrowserController, PlaywrightBrowser, Logger, Crestodian, Observability, SandboxManager, CodeKernelRegistry, ShutdownForensics, createDefaultTTSProvider, TTSPlaybackRegistry, createTTSRegistry, createSttRegistry } from "@evoclaw/infrastructure";
+import { MessageQueue, ProcessManager, FileSystemManager, BrowserController, PlaywrightBrowser, Logger, Crestodian, Observability, SandboxManager, CodeKernelRegistry, ShutdownForensics, createDefaultTTSProvider, TTSPlaybackRegistry, createTTSRegistry, createSttRegistry, processRegistry, ProcessCheckpointStore } from "@evoclaw/infrastructure";
 import { EmailClient } from "@evoclaw/email";
 import { ScheduleManager, CronSuggestionManager, CronScheduler, RunLogStore, listBlueprints, getBlueprint, fillBlueprint, type SqliteDatabaseLike } from "@evoclaw/scheduler";
 import { ReportGenerator } from "@evoclaw/reporting";
@@ -64,6 +64,7 @@ import {
   registerEmailTools,
   registerSchedulerTools,
   registerShellMediaTools,
+  registerProcessTools,
   registerSkillIndexTools,
   registerDocumentTools,
   registerVideoTools,
@@ -919,7 +920,11 @@ export class EvoClawServer {
 
     // ── Human-in-the-Loop Approval Manager (feature-flagged, default: off) ──
     if (this.featureFlagStore.isEnabled("humanApproval")) {
-      const humanApprovalManager = new HumanApprovalManager();
+      // storePath：信任规则 + 审批配置（超时/默认动作）持久化到磁盘，
+      // 否则 WebUI「已保存」重启后丢失。
+      const humanApprovalManager = new HumanApprovalManager({
+        storePath: path.resolve(__dirname, "..", "..", "..", "data", "human-approval.json"),
+      });
       this.agentModelExecutor.setHumanApprovalManager(humanApprovalManager);
       this.registry.registerService("humanApprovalManager", humanApprovalManager);
       this.logger.info("server", "Human-in-the-Loop approval system enabled");
@@ -945,8 +950,7 @@ export class EvoClawServer {
     a2aServer.setTaskHandler(async (task) => {
       const input = typeof task.input === "string" ? task.input : JSON.stringify(task.input);
       const sessionId = `a2a-${task.id}`;
-      const pending = this.delegateEngine.takePendingResults(sessionId);
-      const chatInput = pending.length > 0 ? `${this.formatDelegateResults(pending)}\n\n${input}` : input;
+      const chatInput = this.prependPendingResults(sessionId, input);
       const result = await this.delegateEngine.withSession(sessionId, () =>
         this.agentModelExecutor.chat(chatInput, { sessionId }),
       );
@@ -1148,6 +1152,24 @@ export class EvoClawServer {
 
     this.logger.info("server", "Starting all services...");
 
+    // ── 后台进程 checkpoint 恢复（崩溃恢复接线，对标 Hermes recover_from_checkpoint）──
+    // 前代服务崩溃（OOM/kill -9）时，shell_exec(background=true) 的进程还活在本机。
+    // 启动即认领：detached 会话 + PID 存活/host_start_time 双探针，PID 被复用（reused）
+    // 或已死（gone）的记录直接记 lost，绝不向陌生 PID 发信号。
+    // 同时把该目录挂给 registry：此后 spawn/完成/kill 都会自动原子写 checkpoint。
+    try {
+      const checkpointDir = path.resolve(__dirname, "..", "..", "..", "data");
+      const checkpointStore = new ProcessCheckpointStore(checkpointDir);
+      processRegistry.setCheckpointStore(checkpointStore);
+      const adopted = await processRegistry.adoptFromCheckpoint();
+      if (adopted > 0) {
+        this.logger.info("server", `Process checkpoint: adopted ${adopted} session(s) from previous run`);
+      }
+    } catch (err) {
+      // checkpoint 是保险路径，失败绝不阻塞启动（Hermes _write_checkpoint 同语义）
+      this.logger.warn("server", `Process checkpoint adopt failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
     this.logger.info("server", "Gateway server starting...");
     await this.gateway.start();
 
@@ -1212,13 +1234,10 @@ export class EvoClawServer {
           return;
         }
 
-        // ── 后台 delegate_task 结果回投（Hermes between-turns 语义）：
-        //    子代理完成后结果暂存于引擎；此处在下一个消息边界取走并 prepend 为
-        //    新消息，让父代理在回复用户前先看到子代理结果。──
-        const pendingDelegations = this.delegateEngine.takePendingResults(sessionId);
-        const chatInput = pendingDelegations.length > 0
-          ? `${this.formatDelegateResults(pendingDelegations)}\n\n${msg.text}`
-          : msg.text;
+        // ── 后台 delegate_task / 后台 shell 进程结果回投（Hermes between-turns 语义）：
+        //    结果暂存；此处在下一个消息边界取走并 prepend 为新消息，
+        //    让父代理在回复用户前先看到完成结果。──
+        const chatInput = this.prependPendingResults(sessionId, msg.text ?? "");
 
         const result = await Promise.race([
           this.delegateEngine.withSession(sessionId, () =>
@@ -1774,6 +1793,26 @@ export class EvoClawServer {
     // 销毁共享的 keep-alive HTTP/HTTPS agent，防止 socket 文件描述符泄漏
     try { destroyHttpAgents(); } catch { /* ignore */ }
     try { await this.processManager.killAll(); } catch (e) { this.logger.error("server", `killAll failed: ${e}`); }
+    // 后台 shell 进程（shell_exec background=true）：整树终止 + 幸存者复查。
+    // 上限 5s，避免关闭被进程树 settle 拖住；未杀死的进程由 OS 侧兜底。
+    try {
+      await Promise.race([
+        processRegistry.killAll(),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 5_000);
+          timer.unref?.();
+        }),
+      ]);
+    } catch (e) { this.logger.error("server", `background process killAll failed: ${e}`); }
+    // 正常关停：后台进程全清 → 删 checkpoint，下次启动不会认领陈旧记录。
+    // 若 killAll 超时仍有幸存者（残留 running），补写一次 checkpoint（原子写当前
+    // running 状态）——幸存者正是崩溃恢复要追的对象，下次启动 adopt 时双探针判定。
+    if (processRegistry.listRunning().length === 0) {
+      processRegistry.clearCheckpoint();
+    } else {
+      void processRegistry.saveCheckpoint().catch(() => {});
+    }
+    try { processRegistry.dispose(); } catch { /* ignore */ }
     // 会话持久 kernel（execute_code persistent=true）：干净的主动 kill，避免孤儿解释器
     try { this.codeKernelRegistry.shutdownAll(); } catch (e) { this.logger.error("server", `codeKernel shutdown failed: ${e}`); }
     // 清理插件：在 registry.stopAll() 之前调用插件的 unregisterPlugin/shutdown，避免资源泄漏
@@ -1834,8 +1873,7 @@ export class EvoClawServer {
     const CHANNEL_TIMEOUT = 5 * 60 * 1000;
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     try {
-      const pending = this.delegateEngine.takePendingResults(sessionId);
-      const chatInput = pending.length > 0 ? `${this.formatDelegateResults(pending)}\n\n${msg.text ?? ""}` : msg.text ?? "";
+      const chatInput = this.prependPendingResults(sessionId, msg.text ?? "");
       const result = await Promise.race([
         this.delegateEngine.withSession(sessionId, () =>
           this.agentModelExecutor.chat(chatInput, {
@@ -2482,6 +2520,40 @@ export class EvoClawServer {
     return `【后台子代理结果】\n${parts.join("\n\n")}\n\n以下是用户最新消息，请结合以上结果回复：`;
   }
 
+  /**
+   * 消息边界统一回投：取走后台子代理 + 后台 shell 进程的完成结果。
+   * 无待回投内容时原样返回 input（保持既有路径逐字节不变）。
+   */
+  private prependPendingResults(sessionId: string, input: string): string {
+    const delegates = this.delegateEngine.takePendingResults(sessionId);
+    // 只回投完成事件；watch_match 目前没有工具面暴露，不应被这里吞掉。
+    const processes = processRegistry
+      .takeNotificationsForSession(sessionId)
+      .filter((e) => e.type === "completion");
+    if (delegates.length === 0 && processes.length === 0) return input;
+
+    const blocks: string[] = [];
+    if (processes.length > 0) blocks.push(this.formatProcessCompletions(processes));
+    if (delegates.length > 0) blocks.push(this.formatDelegateResults(delegates));
+    // formatDelegateResults 自带「以下是用户最新消息」引导；只有进程块时补一句。
+    const lead = delegates.length === 0 ? "\n\n以下是用户最新消息，请结合以上结果回复：" : "";
+    return `${blocks.join("\n\n")}${lead}\n\n${input}`;
+  }
+
+  /** 把后台进程完成通知格式化为父会话消息边界的回投文本 */
+  private formatProcessCompletions(
+    events: Array<{ sessionId: string; exitCode?: number; output?: string }>,
+  ): string {
+    const parts = events.map((e) => {
+      const session = processRegistry.get(e.sessionId);
+      const cmd = session ? session.command.slice(0, 120) : "";
+      const head = `[后台进程 ${e.sessionId}${cmd ? `（${cmd}）` : ""} 已结束，退出码 ${e.exitCode ?? "unknown"}]`;
+      const body = (e.output ?? "").trim() || "(无输出)";
+      return `${head}\n${body}`;
+    });
+    return `【后台进程结果】\n${parts.join("\n\n")}`;
+  }
+
   private registerMarkItDownTools(): void {
     const { execFile } = require("child_process");
     const { promisify } = require("util");
@@ -2784,6 +2856,12 @@ export class EvoClawServer {
       this.agentModelExecutor,
       this.registry
     );
+    // 后台进程观测/控制（shell_exec background=true 的配套工具面）
+    registerProcessTools({
+      executor: this.agentModelExecutor,
+      registry: processRegistry,
+      getSessionId: () => this.agentModelExecutor.currentSessionId || "web-ui",
+    });
     registerVideoTools(
       this.agentModelExecutor
     );

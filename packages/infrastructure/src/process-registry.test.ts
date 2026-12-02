@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
 import { spawn } from "node:child_process";
 import {
@@ -6,6 +9,7 @@ import {
   processRegistry,
   formatUptimeShort,
 } from "./process-registry";
+import { ProcessCheckpointStore, readHostStartTime } from "./process-checkpoint";
 
 describe("process-registry", () => {
   describe("formatUptimeShort", () => {
@@ -331,6 +335,198 @@ describe("process-registry", () => {
       reg.poll(session.id);
       expect(session.notifyOnComplete).toBe(true);
       expect(reg.getStopNote(session.id)).toContain("主动通知");
+    });
+  });
+
+  describe("后台通知路由 + stdin", () => {
+    let reg: ProcessRegistry;
+
+    beforeEach(() => {
+      reg = new ProcessRegistry();
+    });
+
+    afterEach(() => {
+      reg.dispose();
+    });
+
+    it("takeNotificationsForSession 只取本会话，其余保留", () => {
+      const a = reg.register({ command: "a", sessionKey: "s1", notifyOnComplete: true });
+      const b = reg.register({ command: "b", sessionKey: "s2", notifyOnComplete: true });
+      reg.markCompleted(a.id, 0);
+      reg.markCompleted(b.id, 0);
+
+      expect(reg.takeNotificationsForSession("s1").map((e) => e.sessionId)).toEqual([a.id]);
+      expect(reg.drainNotifications().map((e) => e.sessionId)).toEqual([b.id]);
+    });
+
+    it("markConsumed 清掉已排队的同会话完成通知", () => {
+      const a = reg.register({ command: "a", sessionKey: "s1", notifyOnComplete: true });
+      reg.markCompleted(a.id, 0);
+      reg.markConsumed(a.id);
+      expect(reg.drainNotifications()).toEqual([]);
+    });
+
+    it("无 stdin 管道时 write/submit/close 返回 false", () => {
+      const s = reg.register({ command: "x" });
+      expect(reg.writeStdin(s.id, "data")).toBe(false);
+      expect(reg.submitStdin(s.id, "data")).toBe(false);
+      expect(reg.closeStdin(s.id)).toBe(false);
+    });
+  });
+
+  // ── 崩溃恢复（checkpoint adopt + detached kill 双校验，对标 Hermes recover_from_checkpoint）──
+  describe("checkpoint adopt + detached kill", () => {
+    let reg: ProcessRegistry;
+    let store: ProcessCheckpointStore;
+    let dir: string;
+
+    beforeEach(() => {
+      reg = new ProcessRegistry();
+      dir = mkdtempSync(join(tmpdir(), "evoclaw-proc-ckpt-"));
+      store = new ProcessCheckpointStore(dir);
+      reg.setCheckpointStore(store);
+    });
+
+    afterEach(() => {
+      reg.dispose();
+      reg.setCheckpointStore(null);
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    /** 写一个指定命运（pid 生死 / tick 是否相符）的 checkpoint 文件 */
+    async function seedCheckpoint(entries: Array<{
+      id: string; command: string; pid: number | null; hostStartTime: number | null;
+      exited?: boolean; exitCode?: number | null; completionReason?: string;
+    }>): Promise<void> {
+      await store.save(() =>
+        JSON.stringify({
+          version: 1,
+          savedAt: Date.now(),
+          sessions: entries.map((e) => ({
+            id: e.id, command: e.command, pid: e.pid,
+            hostStartTime: e.hostStartTime, pidScope: "host",
+            exited: e.exited ?? false, exitCode: e.exitCode ?? null,
+            completionReason: e.completionReason ?? "exited",
+            totalOutputChars: 0,
+          })),
+        }),
+      );
+    }
+
+    it("adoptFromCheckpoint 无 store / 无文件 → 0，不上抛", async () => {
+      const bare = new ProcessRegistry();
+      expect(await bare.adoptFromCheckpoint()).toBe(0);
+      bare.dispose();
+      // 有 store 但 checkpoint 文件不存在
+      expect(await reg.adoptFromCheckpoint()).toBe(0);
+    });
+
+    it("PID 存活 + tick 相符 → 认领为 running（detached 会话进 running 表）", async () => {
+      const ticks = process.platform === "linux" ? readHostStartTime(process.pid) : null;
+      await seedCheckpoint([{ id: "proc_a", command: "sleep 30", pid: process.pid, hostStartTime: ticks }]);
+      reg.setPidAliveProbe(async (pid) => pid === process.pid);
+      const adopted = await reg.adoptFromCheckpoint();
+      expect(adopted).toBe(1);
+      const s = reg.get("proc_a")!;
+      expect(s.detached).toBe(true);
+      expect(s.exited).toBe(false);
+      expect(reg.listRunning().some((x) => x.id === "proc_a")).toBe(true);
+    });
+
+    it("PID 已死（gone）→ 记 lost 完成，进 finished 表且不出现在 running", async () => {
+      await seedCheckpoint([{ id: "proc_gone", command: "x", pid: 424242, hostStartTime: null }]);
+      reg.setPidAliveProbe(async () => false);
+      expect(await reg.adoptFromCheckpoint()).toBe(1);
+      const s = reg.get("proc_gone")!;
+      expect(s.exited).toBe(true);
+      expect(s.completionReason).toBe("lost");
+      expect(reg.listRunning().some((x) => x.id === "proc_gone")).toBe(false);
+    });
+
+    it("PID 复用（tick 正性不符）→ adopt 即判 lost，且**绝不向陌生 PID 发信号**", async () => {
+      // 真实 sleep 进程做「陌生 PID」：记录值给一个错 tick，制造正性不符。
+      // 非 Linux 读不到 /proc → tick 不可证伪 → 判 running（本分支不可测，跳过断言）。
+      const child = spawn("sleep", ["30"], { stdio: "ignore", detached: true });
+      await new Promise((r) => setTimeout(r, 150));
+      const pid = child.pid!;
+      const childTicks = readHostStartTime(pid);
+      if (childTicks == null) {
+        child.kill("SIGKILL");
+        try { await child; } catch { /* ignore */ }
+        return; // 非 Linux：双校验降级为不可证伪
+      }
+      await seedCheckpoint([{ id: "proc_reused", command: "x", pid, hostStartTime: childTicks + 1 }]);
+      reg.setPidAliveProbe(async (p) => p === pid);
+      await reg.adoptFromCheckpoint();
+      // 命运判定在 adopt 入口做（比旧 restoreFromCheckpoint 的「信任原样重建」更安全）：
+      // tick 正性不符 → 不认领进 running，直接记 lost（无退出码）。
+      const s = reg.get("proc_reused")!;
+      expect(s.exited).toBe(true);
+      expect(s.completionReason).toBe("lost");
+      expect(s.exitCode).toBeNull();
+      expect(reg.listRunning().some((x) => x.id === "proc_reused")).toBe(false);
+      // 关键安全属性：从未向陌生 PID 发信号 → sleep 仍活着
+      const { pidExists } = await import("./process-tree-killer.js");
+      expect(await pidExists(pid)).toBe(true);
+      // 已在 finished（不在 running）→ kill 走旧契约 false（不假装杀过它）
+      expect(await reg.kill("proc_reused")).toBe(false);
+      child.kill("SIGKILL");
+      try { await child; } catch { /* SIGKILL 退出即 settle */ }
+    });
+
+    it("detached kill：存活 + tick 相符 → 真信号（真实 sleep 进程）后 killed 收据", async () => {
+      const child = spawn("sleep", ["30"], { stdio: "ignore", detached: true });
+      await new Promise((r) => setTimeout(r, 150));
+      const pid = child.pid!;
+      const childTicks = readHostStartTime(pid);
+      await seedCheckpoint([{ id: "proc_k", command: "x", pid, hostStartTime: childTicks ?? 0 }]);
+      reg.setPidAliveProbe(async (p) => p === pid);
+      await reg.adoptFromCheckpoint();
+      // tick 相符（或不可证伪）→ 双校验放行 → 真信号（SIGTERM→SIGKILL）终止 sleep
+      const ok = await reg.kill("proc_k", { killSettleMs: 20 });
+      expect(ok).toBe(true);
+      const finished = reg.listFinished().find((x) => x.id === "proc_k")!;
+      expect(finished.completionReason).toBe("killed");
+      child.kill("SIGKILL");
+      try { await child; } catch { /* 已死 → close/error 即 settle */ }
+    });
+
+    it("register 后自动写 checkpoint（attach 时）；未 attach 时为 no-op", async () => {
+      const s = reg.register({ command: "sleep 5" });
+      await new Promise((r) => setTimeout(r, 80)); // saveCheckpoint 是 fire-and-forget
+      const loaded = store.load();
+      expect(loaded).not.toBeNull();
+      expect(loaded!).toContain(s.id);
+      expect(loaded!).toContain("sleep 5");
+      // 未 attach 的 registry：register 不产生文件
+      const bare = new ProcessRegistry();
+      const s2 = bare.register({ command: "sleep 5" });
+      bare.markCompleted(s2.id, 0);
+      await new Promise((r) => setTimeout(r, 30));
+      // bare 无 store：无写入（store 里仍只有 s.id）
+      expect(store.load() ?? "").not.toContain(s2.id);
+      bare.dispose();
+    });
+
+    it("register 自动补 hostStartTime（Linux：存活 pid 读得到内核 tick）", () => {
+      if (process.platform !== "linux") return; // 非 Linux 降级为 null，不假断言
+      const s = reg.register({ command: "x", pid: process.pid });
+      expect(s.hostStartTime).toBeTypeOf("number");
+      expect(s.hostStartTime!).toBeGreaterThan(0);
+    });
+
+    it("serializeCheckpoint 对 command 脱敏（内联凭据不落盘）", () => {
+      const s = reg.register({ command: "deploy --api-key supersecret123" });
+      const json = reg.serializeCheckpoint();
+      expect(json).not.toContain("supersecret123");
+      expect(json).toContain("--api-key ***");
+    });
+
+    it("markCompleted 自动写 checkpoint（完成态落盘）", async () => {
+      const s = reg.register({ command: "x" });
+      reg.markCompleted(s.id, 0);
+      await new Promise((r) => setTimeout(r, 80));
+      expect(store.load() ?? "").toContain(s.id);
     });
   });
 });

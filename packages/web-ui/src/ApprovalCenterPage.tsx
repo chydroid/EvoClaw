@@ -52,12 +52,8 @@ interface ReactionEntry {
 
 interface TimeoutConfig {
   timeoutSeconds: number;
-  defaultAction: "deny" | "allow" | "fail-closed";
-  behaviorMode: "immediate" | "debounced" | "scheduled";
-  debounceWindowMs: number;
-  scheduleCron: string;
-  escalationEnabled: boolean;
-  escalationTimeout: number;
+  defaultAction: "deny" | "allow";
+  maxPendingPerSession: number;
 }
 
 interface BreakerSession {
@@ -100,9 +96,7 @@ export default function ApprovalCenterPage() {
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [reactions, setReactions] = useState<ReactionEntry[]>([]);
   const [config, setConfig] = useState<TimeoutConfig>({
-    timeoutSeconds: 300, defaultAction: "deny", behaviorMode: "immediate",
-    debounceWindowMs: 5000, scheduleCron: "",
-    escalationEnabled: false, escalationTimeout: 60,
+    timeoutSeconds: 300, defaultAction: "deny", maxPendingPerSession: 10,
   });
   const [confirmAction, setConfirmAction] = useState<{ type: "approve" | "deny"; req: PendingRequest } | null>(null);
   const [filter, setFilter] = useState<"all" | "approved" | "denied" | "expired">("all");
@@ -132,13 +126,9 @@ export default function ApprovalCenterPage() {
 
       if (configRes) {
         setConfig({
-          timeoutSeconds: Number(configRes.timeoutSeconds ?? configRes.timeout ?? 300),
-          defaultAction: configRes.defaultAction ?? "deny",
-          behaviorMode: configRes.behaviorMode ?? "immediate",
-          debounceWindowMs: Number(configRes.debounceWindowMs ?? 5000),
-          scheduleCron: configRes.scheduleCron ?? "",
-          escalationEnabled: !!configRes.escalationEnabled,
-          escalationTimeout: Number(configRes.escalationTimeout ?? 60),
+          timeoutSeconds: Number(configRes.timeoutSeconds ?? 300),
+          defaultAction: configRes.defaultAction === "allow" ? "allow" : "deny",
+          maxPendingPerSession: Number(configRes.maxPendingPerSession ?? 10),
         });
       }
 
@@ -450,66 +440,25 @@ export default function ApprovalCenterPage() {
                   <label style={{ fontSize: 12, color: "var(--text-muted)", display: "block", marginBottom: 4 }}>
                     {t("approval.settings.defaultAction")}
                   </label>
-                  <select value={config.defaultAction} onChange={e => setConfig(c => ({ ...c, defaultAction: e.target.value as any }))}
+                  <select value={config.defaultAction} onChange={e => setConfig(c => ({ ...c, defaultAction: e.target.value as "deny" | "allow" }))}
                     style={{ width: "100%", padding: "8px 12px", borderRadius: 6, background: "var(--bg-input)", border: "1px solid var(--border)", color: "var(--text-primary)", fontSize: 13, outline: "none" }}>
                     <option value="deny">{t("approval.settings.action.deny")}</option>
                     <option value="allow">{t("approval.settings.action.allow")}</option>
-                    <option value="fail-closed">{t("approval.settings.action.failClosed")}</option>
                   </select>
                 </div>
                 <div>
                   <label style={{ fontSize: 12, color: "var(--text-muted)", display: "block", marginBottom: 4 }}>
-                    {t("approval.settings.behaviorMode")}
+                    {t("approval.settings.maxPending")}
                   </label>
-                  <select value={config.behaviorMode} onChange={e => setConfig(c => ({ ...c, behaviorMode: e.target.value as any }))}
-                    style={{ width: "100%", padding: "8px 12px", borderRadius: 6, background: "var(--bg-input)", border: "1px solid var(--border)", color: "var(--text-primary)", fontSize: 13, outline: "none" }}>
-                    <option value="immediate">{t("approval.settings.behavior.immediate")}</option>
-                    <option value="debounced">{t("approval.settings.behavior.debounced")}</option>
-                    <option value="scheduled">{t("approval.settings.behavior.scheduled")}</option>
-                  </select>
+                  <input type="number" value={config.maxPendingPerSession}
+                    onChange={e => setConfig(c => ({ ...c, maxPendingPerSession: Number(e.target.value) }))}
+                    style={{ width: "100%", padding: "8px 12px", borderRadius: 6, background: "var(--bg-input)", border: "1px solid var(--border)", color: "var(--text-primary)", fontSize: 13, outline: "none" }} />
                 </div>
-                {config.behaviorMode === "debounced" && (
-                  <div>
-                    <label style={{ fontSize: 12, color: "var(--text-muted)", display: "block", marginBottom: 4 }}>
-                      {t("approval.settings.debounceWindow")}
-                    </label>
-                    <input type="number" value={config.debounceWindowMs}
-                      onChange={e => setConfig(c => ({ ...c, debounceWindowMs: Number(e.target.value) }))}
-                      style={{ width: "100%", padding: "8px 12px", borderRadius: 6, background: "var(--bg-input)", border: "1px solid var(--border)", color: "var(--text-primary)", fontSize: 13, outline: "none" }} />
-                  </div>
-                )}
-                {config.behaviorMode === "scheduled" && (
-                  <div>
-                    <label style={{ fontSize: 12, color: "var(--text-muted)", display: "block", marginBottom: 4 }}>
-                      {t("approval.settings.scheduleCron")}
-                    </label>
-                    <input type="text" value={config.scheduleCron} placeholder="*/5 * * * *"
-                      onChange={e => setConfig(c => ({ ...c, scheduleCron: e.target.value }))}
-                      style={{ width: "100%", padding: "8px 12px", borderRadius: 6, background: "var(--bg-input)", border: "1px solid var(--border)", color: "var(--text-primary)", fontSize: 13, fontFamily: "monospace", outline: "none" }} />
-                  </div>
-                )}
-                <div>
-                  <label style={{ fontSize: 12, color: "var(--text-muted)", display: "block", marginBottom: 4 }}>
-                    {t("approval.settings.escalationTimeout")}
-                  </label>
-                  <input type="number" value={config.escalationTimeout} disabled={!config.escalationEnabled}
-                    onChange={e => setConfig(c => ({ ...c, escalationTimeout: Number(e.target.value) }))}
-                    style={{ width: "100%", padding: "8px 12px", borderRadius: 6, background: "var(--bg-input)", border: "1px solid var(--border)", color: "var(--text-primary)", fontSize: 13, outline: "none", opacity: config.escalationEnabled ? 1 : 0.5 }} />
-                </div>
-              </div>
-              <div style={{ marginTop: 16, display: "flex", alignItems: "center", gap: 8 }}>
-                <input type="checkbox" checked={config.escalationEnabled}
-                  onChange={e => setConfig(c => ({ ...c, escalationEnabled: e.target.checked }))} />
-                <label style={{ fontSize: 13, color: "var(--text-primary)" }}>
-                  {t("approval.settings.escalationEnabled")}
-                </label>
               </div>
               <div style={{ display: "flex", gap: 8, marginTop: 16 }}>
                 <PrimaryButton onClick={handleSaveConfig}>✓ {t("approval.settings.save")}</PrimaryButton>
                 <SecondaryButton onClick={() => setConfig({
-                  timeoutSeconds: 300, defaultAction: "deny", behaviorMode: "immediate",
-                  debounceWindowMs: 5000, scheduleCron: "",
-                  escalationEnabled: false, escalationTimeout: 60,
+                  timeoutSeconds: 300, defaultAction: "deny", maxPendingPerSession: 10,
                 })}>↺</SecondaryButton>
               </div>
             </Card>

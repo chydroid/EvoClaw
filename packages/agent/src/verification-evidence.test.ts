@@ -8,6 +8,7 @@ import {
   pipelineLeadsLastPipe,
   resolvePipelineHeadExitCode,
   resolveStatusSentinelExitCode,
+  isBackgroundSpawnResult,
 } from "./verification-evidence";
 
 // ═══════════════════════════════════════════════════════════
@@ -447,5 +448,23 @@ describe("未归因运行的 since 清除语义（hermes last_unattributed_run�
     expect(s.getUnattributedStreak()).toBe(4);
     s.record(["x.js"], "node --test x.js", 1);
     expect(s.getUnattributedStreak()).toBe(0);
+  });
+});
+
+describe("isBackgroundSpawnResult（后台启动不是一次验证运行）", () => {
+  it("识别 shell_exec background=true 的启动回执", () => {
+    expect(isBackgroundSpawnResult({
+      success: true,
+      status: "running",
+      background: true,
+      sessionId: "proc_abc",
+    })).toBe(true);
+  });
+
+  it("前台结果 / 非对象 / 缺字段都不算后台启动", () => {
+    expect(isBackgroundSpawnResult({ success: true, exitCode: 0 })).toBe(false);
+    expect(isBackgroundSpawnResult({ background: true })).toBe(false);
+    expect(isBackgroundSpawnResult(null)).toBe(false);
+    expect(isBackgroundSpawnResult("running")).toBe(false);
   });
 });

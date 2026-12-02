@@ -436,30 +436,56 @@ export class CapabilityUpgrader {
   }
 
   private async applySkillLearning(action: UpgradeAction): Promise<boolean> {
-    // Trigger skill installation for the weak area
+    // 技能学习：检索注册表，找到匹配技能后确保它**已安装**。
+    // 旧实现只确认技能存在就返回 true，升级动作实际什么都没做。
     if (!this.registry) return false;
 
     const skillManager = this.registry.resolveService<{
-      searchSkills(query: Record<string, unknown>): Promise<unknown>;
+      searchSkills(query: Record<string, unknown>): Promise<{ entries?: Array<{ skillId?: string; name?: string }> } | unknown[]>;
+      listSkills(): Promise<Array<{ id: string; name: string }>>;
       installSkill(path: string): Promise<unknown>;
+      installOptionalSkill(name: string): Promise<unknown>;
+      installFromMarketplace(name: string): Promise<unknown>;
     }>("skillManager");
 
-    if (skillManager && action.target) {
+    if (!skillManager || !action.target) return false;
+
+    try {
+      const result = await skillManager.searchSkills({ keyword: action.target });
+      const entries: Array<{ skillId?: string; name?: string }> = Array.isArray(result)
+        ? (result as Array<{ skillId?: string; name?: string }>)
+        : (result?.entries ?? []);
+      if (entries.length === 0) return false;
+
+      const installed = await skillManager.listSkills();
+      const installedIds = new Set(installed.map((s) => s.id));
+      const installedNames = new Set(installed.map((s) => s.name));
+      const best = entries[0];
+      const name = typeof best.name === "string" ? best.name : "";
+
+      // 1. 已安装（注册表条目或同名本地技能）→ 技能学习已生效
+      if ((best.skillId && installedIds.has(best.skillId)) || (name && installedNames.has(name))) {
+        return true;
+      }
+      if (!name) return false;
+
+      // 2. 未安装：优先按名字激活 optional 技能，其次从 marketplace 安装。
+      //    两条路径都可能因「本地没有该技能 / 网络不可用」失败，失败即如实返回 false。
       try {
-        const results = await skillManager.searchSkills({ keyword: action.target });
-        // 使用搜索结果：仅当找到匹配技能时才声明成功，
-        // 避免未找到技能时仍返回 true（原实现结果未使用且总是返回 true）
-        if (Array.isArray(results) && results.length > 0) {
-          // TODO: 完整实现应调用 installSkill 安装最佳匹配技能，
-          // 但需搜索结果提供可用的安装路径，当前仅确认技能存在。
-          return true;
-        }
-        return false;
-      } catch {
+        await skillManager.installOptionalSkill(name);
+        return true;
+      } catch { /* not an optional skill */ }
+      try {
+        await skillManager.installFromMarketplace(name);
+        return true;
+      } catch (err) {
+        process.stderr.write(
+          `[CapabilityUpgrader] skill_learning install failed for "${name}": ${err instanceof Error ? err.message : String(err)}\n`,
+        );
         return false;
       }
+    } catch {
+      return false;
     }
-
-    return false;
   }
 }

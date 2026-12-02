@@ -69,7 +69,7 @@ export function summarizeToolResult(toolName: string, result: string): string {
   //   测试失败摘要/退出码/错误尾部全部丢失（实测 18052 → 514 字符）。
   //   现在保真交给上游 sanitizeExecResult（>48K 才头尾截断 + spill）与
   //   下游 60K 上限；exec 结果绝不经「内容整形」管线。
-  if (toolName === "shell_exec" || toolName === "execute_code") {
+  if (toolName === "shell_exec" || toolName === "execute_code" || toolName === "process_manage") {
     return result;
   }
 

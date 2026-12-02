@@ -49,13 +49,28 @@ export class CrossProcessLock {
   private static readonly POLL_INTERVAL_MS = 100;
   /** 本次 acquire 持有的 token（用于 release 时避免误删同进程其他实例后来获得的锁） */
   private heldToken: string | null = null;
+  /** 锁目录不可用（构造时探明：目录不存在且无法创建）→ acquire 立即上抛 ELOCKDIR */
+  private lockDirBroken = false;
 
   constructor(
     private readonly lockDir: string,
     private readonly lockName: string
   ) {
-    if (!fsSync.existsSync(lockDir)) {
-      fsSync.mkdirSync(lockDir, { recursive: true });
+    // 锁目录不可建（如 /proc 等只读文件系统、不存在且无写权限的目录）时：
+    // 构造本身不上抛（调用方多为 best-effort 路径），但**记住失败**——
+    // 后续 acquire 立即上抛，而非陷入「mkdir 永远失败 → wx 永远 EACCES」的
+    // 忙轮询死循环（实测 /proc 下 mkdirSync 被 try/catch 吞掉后锁不可用）。
+    let lockDirUsable = true;
+    try {
+      if (!fsSync.existsSync(this.lockDir)) {
+        fsSync.mkdirSync(this.lockDir, { recursive: true });
+      }
+    } catch {
+      lockDirUsable = false;
+    }
+    if (!lockDirUsable && !fsSync.existsSync(this.lockDir)) {
+      // 目录终究不存在（无法创建）：锁退化为「立即失败」，acquire 上抛 ELOCKDIR
+      this.lockDirBroken = true;
     }
   }
 
@@ -77,6 +92,13 @@ export class CrossProcessLock {
   }
 
   async acquire(timeoutMs: number = CrossProcessLock.DEFAULT_TIMEOUT_MS): Promise<void> {
+    // 锁目录不可用（构造时已探明：目录不存在且无法创建）→ 立即上抛，
+    // 让调用方走降级路径，而不是按「EEXIST」语义忙轮询到超时。
+    if (this.lockDirBroken) {
+      const err = new Error(`lock directory not available: ${this.lockDir}`) as NodeJS.ErrnoException;
+      err.code = "ELOCKDIR";
+      throw err;
+    }
     const deadline = Date.now() + timeoutMs;
     const pid = process.pid;
     while (Date.now() < deadline) {

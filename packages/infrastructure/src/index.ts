@@ -243,6 +243,12 @@ export type {
   TerminationSource,
   PidScope,
 } from "./process-registry";
+// 后台进程 checkpoint（崩溃恢复 + host_start_time 读取 + command 脱敏，对标 Hermes process_registry_checkpoint.py）
+export {
+  ProcessCheckpointStore,
+  readHostStartTime,
+  redactCommand,
+} from "./process-checkpoint";
 
 // ProcessSupervisor — 轻量级进程监督器，自动重启（指数退避 + 滑动窗口限流）
 // 借鉴 hermes-agent s6-overlay 的进程监督思路，在应用层实现等效的崩溃自动恢复

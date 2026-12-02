@@ -65,9 +65,9 @@ function normalizeTasks(raw: unknown): { items: DelegateTaskItem[]; error?: stri
 function buildDescription(maxSpawnDepth: number, orchestratorEnabled: boolean, maxConcurrent: number): string {
   const orchestrationAvailable = maxSpawnDepth >= 2 && orchestratorEnabled;
   const restrictions = orchestrationAvailable
-    ? `- Children cannot call clarify, memory, or cronjob.
+    ? `- Children cannot call clarify, memory, or scheduler.
 - Children can themselves delegate while depth remains (max_spawn_depth=${maxSpawnDepth}); the runtime derives this from depth automatically.`
-    : "- Children cannot call delegate_task, clarify, memory, or cronjob.";
+    : "- Children cannot call delegate_task, clarify, memory, or scheduler.";
   return [
     "Spawn subagents in isolated contexts; each gets its own conversation and toolset, and only its final summary returns to you. Pass every task in `tasks` — one entry spawns one subagent, several run in parallel (limit in the tasks description).",
     "",
@@ -76,13 +76,13 @@ function buildDescription(maxSpawnDepth: number, orchestratorEnabled: boolean, m
     "- Mechanical multi-step work with no reasoning needed -> execute_code",
     "- A single tool call -> call the tool directly",
     "- Tasks needing user interaction -> subagents cannot ask questions",
-    "- Durable work that must survive this session -> cronjob or terminal(background=True, notify=True); /stop, /new, or process exit halts running subagents (whole tree); each returns an 'interrupted' completion with partial output.",
+    "- Durable work that must survive this session -> scheduler (action=create, handlerType=shell); /stop, /new, or process exit halts running subagents (whole tree); each returns an 'interrupted' completion with partial output.",
     "",
     "RULES:",
     "- Children know nothing of this conversation: pass everything needed via each task's 'context', including any required output language, tone, or style (e.g. \"respond in Chinese\").",
     "- Child summaries are SELF-REPORTS, not verified facts: a child claiming \"uploaded successfully\" or \"file written\" may be wrong. For external side effects (uploads, remote writes, publishing), require a verifiable handle (URL, ID, absolute path) and verify it yourself before telling the user the operation succeeded.",
     "- Children cannot close tracked work: a child asked to close it returns findings instead; the parent applies the transition.",
-    "- Children inherit the parent model unless pinned via delegation.provider / delegation.model in config.yaml.",
+    "- Children inherit the parent model (per-child provider/model pinning is not supported).",
     restrictions,
     `Background mode: pass background=true to dispatch without waiting; results re-enter as a new message when children finish. Use action=list to check status, action=steer/stop to control them live.`,
   ].join("\n");
@@ -158,6 +158,13 @@ export function registerDelegateTools(deps: DelegateToolDeps): void {
             required: false,
             description:
               "For action='steer': the course correction, appended to the child's next turn. Be directive and specific.",
+          },
+          background: {
+            type: "boolean",
+            required: false,
+            description:
+              "Default false. When true (top-level spawn only), dispatch without waiting; " +
+              "child results re-enter as a new message when they finish.",
           },
         },
         required: [],

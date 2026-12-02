@@ -64,8 +64,27 @@ export interface ApprovalConfig {
   approvalTimeout: number;
   /** Maximum number of pending approvals per session */
   maxPendingPerSession: number;
+  /**
+   * 超时后的自动动作：deny（拒绝，默认）/ allow（放行）。
+   * 与 WebUI「超时默认动作」对应；allow 会让无响应的审批自动放行，
+   * 仅在用户明确选择时才生效。
+   */
+  timeoutAction?: "deny" | "allow";
   /** 持久化文件路径（可选，设置后 trust rules 和 pending approvals 会持久化） */
   storePath?: string;
+}
+
+/** 一条审批决策历史（供 WebUI 历史/统计展示） */
+export interface ApprovalDecisionRecord {
+  id: string;
+  sessionId: string;
+  toolName: string;
+  riskLevel: RiskLevel;
+  decision: "approved" | "rejected" | "expired";
+  decidedBy?: string;
+  decidedAt: number;
+  /** 从登记到决策的毫秒数 */
+  responseMs: number;
 }
 
 /** A trust rule that auto-approves certain operations */
@@ -104,6 +123,9 @@ const DEFAULT_RISK_LEVELS: Record<string, RiskLevel> = {
   // 要么失去护栏（email 整体 low → 发信免审批）。
   // Low risk - auto-approved
   shell_exec: "low",
+  // 后台进程控制与 shell_exec 同族：kill 有破坏性，按 low 处理（shell 层
+  // 已有硬拦；这里不额外抬高风险等级，避免 wait/poll 每次都触发审批）。
+  process_manage: "low",
   web_search: "low",
   web_fetch: "low",
   file_read: "low",
@@ -209,11 +231,16 @@ const DEFAULT_REQUIRE_APPROVAL: Record<RiskLevel, boolean> = {
   low: false,
 };
 
+/** 审批决策历史最大保留条数（防止无界增长） */
+const MAX_DECISION_HISTORY = 500;
+
 // ── HumanApprovalManager ───────────────────────────────────
 
 export class HumanApprovalManager {
   private config: ApprovalConfig;
   private pendingApprovals = new Map<string, PendingApproval>();
+  /** 最近决策历史（有界，供 WebUI 历史/统计） */
+  private decisionHistory: ApprovalDecisionRecord[] = [];
   private trustRules: TrustRule[] = [];
   private approvalResolvers = new Map<string, {
     resolve: (decision: "approved" | "rejected" | "modified", modifiedArgs?: Record<string, unknown>) => void;
@@ -235,6 +262,7 @@ export class HumanApprovalManager {
       requireApproval: { ...DEFAULT_REQUIRE_APPROVAL, ...config?.requireApproval },
       approvalTimeout: config?.approvalTimeout ?? 5 * 60 * 1000,
       maxPendingPerSession: config?.maxPendingPerSession ?? 10,
+      timeoutAction: config?.timeoutAction ?? "deny",
       storePath: config?.storePath,
     };
     // 从磁盘恢复状态
@@ -353,11 +381,14 @@ export class HumanApprovalManager {
       const timeoutId = setTimeout(() => {
         this.pendingTimeouts.delete(id);
         if (this.approvalResolvers.has(id)) {
-          pending.status = "expired";
+          // 超时动作遵循配置：allow 时才放行，否则按拒绝（默认 deny）。
+          const autoAllow = this.config.timeoutAction === "allow";
+          pending.status = autoAllow ? "approved" : "expired";
           pending.decidedAt = Date.now();
           this.pendingApprovals.set(id, pending);
           this.approvalResolvers.delete(id);
-          resolve({ decision: "rejected" });
+          this.recordDecision(pending, autoAllow ? "approved" : "expired", "timeout");
+          resolve({ decision: autoAllow ? "approved" : "rejected" });
         }
       }, this.config.approvalTimeout);
       this.pendingTimeouts.set(id, timeoutId);
@@ -466,6 +497,7 @@ export class HumanApprovalManager {
     }
 
     this.notifyDecision(pending, modifiedArgs ? "modified" : "approved");
+    this.recordDecision(pending, "approved", decidedBy);
     this.markDirty();
     return true;
   }
@@ -491,6 +523,7 @@ export class HumanApprovalManager {
     }
 
     this.notifyDecision(pending, "rejected");
+    this.recordDecision(pending, "rejected", decidedBy);
     this.markDirty();
     return true;
   }
@@ -602,14 +635,17 @@ export class HumanApprovalManager {
       const now = Date.now();
       for (const [id, pending] of this.pendingApprovals) {
         if (pending.status === "pending" && now - pending.createdAt > this.config.approvalTimeout) {
-          pending.status = "expired";
+          // 超时动作与 requestApproval 的超时路径保持一致（allow 才放行）。
+          const autoAllow = this.config.timeoutAction === "allow";
+          pending.status = autoAllow ? "approved" : "expired";
           pending.decidedAt = now;
           const resolver = this.approvalResolvers.get(id);
           if (resolver) {
             this.clearPendingTimeout(id);
-            resolver.resolve("rejected");
+            resolver.resolve(autoAllow ? "approved" : "rejected");
             this.approvalResolvers.delete(id);
           }
+          this.recordDecision(pending, autoAllow ? "approved" : "expired", "timeout");
         }
       }
       // Clean up old non-pending approvals (keep for 1 hour)
@@ -665,6 +701,13 @@ export class HumanApprovalManager {
       const state = {
         trustRules: this.trustRules,
         pendingApprovals: Array.from(this.pendingApprovals.values()).filter(p => p.status === "pending"),
+        // 配置也持久化：审批超时/默认动作是用户在 WebUI 设置的运维参数，
+        // 重启后必须仍然生效（否则「已保存」只是一次性的）。
+        config: {
+          approvalTimeout: this.config.approvalTimeout,
+          maxPendingPerSession: this.config.maxPendingPerSession,
+          timeoutAction: this.config.timeoutAction,
+        },
         savedAt: new Date().toISOString(),
       };
       atomicWriteFileSync(this.config.storePath, JSON.stringify(state, null, 2));
@@ -698,6 +741,19 @@ export class HumanApprovalManager {
           }
         }
       }
+      // 恢复持久化的配置（approvalTimeout / maxPendingPerSession / timeoutAction）
+      if (state.config && typeof state.config === "object") {
+        const saved = state.config as Record<string, unknown>;
+        if (typeof saved.approvalTimeout === "number" && saved.approvalTimeout > 0) {
+          this.config.approvalTimeout = saved.approvalTimeout;
+        }
+        if (typeof saved.maxPendingPerSession === "number" && saved.maxPendingPerSession > 0) {
+          this.config.maxPendingPerSession = saved.maxPendingPerSession;
+        }
+        if (saved.timeoutAction === "deny" || saved.timeoutAction === "allow") {
+          this.config.timeoutAction = saved.timeoutAction;
+        }
+      }
     } catch (err) {
       process.stderr.write("[HumanApproval] loadState failed: " + err + "\n");
     }
@@ -707,12 +763,47 @@ export class HumanApprovalManager {
   updateConfig(config: Partial<ApprovalConfig>): void {
     if (config.riskLevels) this.config.riskLevels = { ...this.config.riskLevels, ...config.riskLevels };
     if (config.requireApproval) this.config.requireApproval = { ...this.config.requireApproval, ...config.requireApproval };
-    if (config.approvalTimeout) this.config.approvalTimeout = config.approvalTimeout;
-    if (config.maxPendingPerSession) this.config.maxPendingPerSession = config.maxPendingPerSession;
+    if (typeof config.approvalTimeout === "number" && config.approvalTimeout > 0) {
+      this.config.approvalTimeout = config.approvalTimeout;
+    }
+    if (typeof config.maxPendingPerSession === "number" && config.maxPendingPerSession > 0) {
+      this.config.maxPendingPerSession = config.maxPendingPerSession;
+    }
+    if (config.timeoutAction === "deny" || config.timeoutAction === "allow") {
+      this.config.timeoutAction = config.timeoutAction;
+    }
+    this.markDirty();
   }
 
   /** Get current configuration */
   getConfig(): Readonly<ApprovalConfig> {
     return this.config;
+  }
+
+  /** 最近审批决策（最新的在后；limit 取尾部） */
+  getDecisionHistory(limit = 100): ApprovalDecisionRecord[] {
+    return this.decisionHistory.slice(-limit);
+  }
+
+  /** 记录一条决策历史（有界；超时/批准/拒绝都走这里） */
+  private recordDecision(
+    pending: PendingApproval,
+    decision: ApprovalDecisionRecord["decision"],
+    decidedBy?: string,
+  ): void {
+    const decidedAt = pending.decidedAt ?? Date.now();
+    this.decisionHistory.push({
+      id: pending.id,
+      sessionId: pending.sessionId,
+      toolName: pending.toolName,
+      riskLevel: pending.riskLevel,
+      decision,
+      decidedBy,
+      decidedAt,
+      responseMs: Math.max(0, decidedAt - pending.createdAt),
+    });
+    if (this.decisionHistory.length > MAX_DECISION_HISTORY) {
+      this.decisionHistory = this.decisionHistory.slice(-MAX_DECISION_HISTORY);
+    }
   }
 }

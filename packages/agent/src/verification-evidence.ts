@@ -281,6 +281,17 @@ export function resolveVerificationExitCode(rawResult: unknown): number | null {
   return typeof exitCode === "number" && Number.isFinite(exitCode) ? exitCode : null;
 }
 
+/**
+ * 后台启动结果不是一次验证运行：命令此刻才刚开始跑，没有退出码。
+ * 若按「缺退出码」处理会被记成 unattributed run，污染证据账本并让
+ * 验证门在真正跑测试之前就反复 nudge。
+ */
+export function isBackgroundSpawnResult(rawResult: unknown): boolean {
+  if (!rawResult || typeof rawResult !== "object") return false;
+  const r = rawResult as Record<string, unknown>;
+  return r.background === true && r.status === "running" && typeof r.sessionId === "string";
+}
+
 /** 取最后一个顶层 `;` 之后的命令片段；单/双引号与反引号内的 `;` 不算分隔符。 */
 function lastTopLevelSegment(command: string): string {
   let quote: string | null = null;

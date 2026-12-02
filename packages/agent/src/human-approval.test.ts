@@ -1,4 +1,7 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 import { HumanApprovalManager, type PendingApproval } from "./human-approval";
 import { setActiveSecurityLevel } from "@evoclaw/security";
 import { stableHash } from "./stable-stringify";
@@ -135,5 +138,91 @@ describe("HumanApprovalManager — HITL 非阻塞审批登记", () => {
     expect(manager.registerPendingApproval(pending)).toBe(true);
     expect(manager.registerPendingApproval(pending)).toBe(true);
     expect(manager.getPendingApprovals("sess-1")).toHaveLength(1);
+  });
+});
+
+describe("HumanApprovalManager — 超时动作 / 决策历史 / 配置持久化", () => {
+  let manager: HumanApprovalManager | null = null;
+  let dir: string;
+
+  afterEach(() => {
+    manager?.destroy();
+    manager = null;
+    vi.useRealTimers();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function makePending(overrides: Partial<PendingApproval> = {}): PendingApproval {
+    return {
+      id: `hitl-${Math.random().toString(16).slice(2)}`,
+      sessionId: "sess-1",
+      toolName: "file_delete",
+      toolArgs: { path: "/tmp/a.txt" },
+      riskLevel: "critical",
+      reason: "requires approval",
+      createdAt: Date.now(),
+      requestedBy: "agent",
+      status: "pending",
+      ...overrides,
+    };
+  }
+
+  it("timeoutAction=deny（默认）：等待超时按拒绝解析并记录历史", async () => {
+    vi.useFakeTimers();
+    manager = new HumanApprovalManager({ approvalTimeout: 50 });
+    const promise = manager.requestApproval("sess-1", "file_delete", { path: "/tmp/a.txt" }, "agent");
+    await vi.advanceTimersByTimeAsync(60);
+    const decision = await promise;
+    expect(decision.decision).toBe("rejected");
+    const entry = manager.getDecisionHistory().find((d) => d.toolName === "file_delete");
+    expect(entry?.decision).toBe("expired");
+  });
+
+  it("timeoutAction=allow：等待超时自动放行并记 approved", async () => {
+    vi.useFakeTimers();
+    manager = new HumanApprovalManager({ approvalTimeout: 50, timeoutAction: "allow" });
+    const promise = manager.requestApproval("sess-1", "file_delete", { path: "/tmp/a.txt" }, "agent");
+    await vi.advanceTimersByTimeAsync(60);
+    const decision = await promise;
+    expect(decision.decision).toBe("approved");
+    const entry = manager.getDecisionHistory().find((d) => d.toolName === "file_delete");
+    expect(entry?.decision).toBe("approved");
+  });
+
+  it("approve/reject 写入决策历史（含响应时间）", () => {
+    manager = new HumanApprovalManager();
+    manager.registerPendingApproval(makePending({ id: "hitl-a" }));
+    manager.registerPendingApproval(makePending({ id: "hitl-b" }));
+    expect(manager.approve("hitl-a", "op")).toBe(true);
+    expect(manager.reject("hitl-b", "op", "no")).toBe(true);
+    const history = manager.getDecisionHistory();
+    expect(history.find((d) => d.id === "hitl-a")?.decision).toBe("approved");
+    expect(history.find((d) => d.id === "hitl-b")?.decision).toBe("rejected");
+    expect(history.find((d) => d.id === "hitl-a")?.responseMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("配置持久化：approvalTimeout / timeoutAction 重启后恢复", () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "hitl-cfg-"));
+    const storePath = path.join(dir, "state.json");
+    manager = new HumanApprovalManager({ storePath, approvalTimeout: 120_000 });
+    manager.updateConfig({ approvalTimeout: 90_000, timeoutAction: "allow", maxPendingPerSession: 3 });
+    // 触发防抖落盘
+    vi.useFakeTimers();
+    vi.advanceTimersByTime(2000);
+    manager.destroy();
+    manager = null;
+
+    manager = new HumanApprovalManager({ storePath });
+    const cfg = manager.getConfig();
+    expect(cfg.approvalTimeout).toBe(90_000);
+    expect(cfg.timeoutAction).toBe("allow");
+    expect(cfg.maxPendingPerSession).toBe(3);
+  });
+
+  it("updateConfig 忽略非法值（负超时/未知动作）", () => {
+    manager = new HumanApprovalManager({ approvalTimeout: 60_000 });
+    manager.updateConfig({ approvalTimeout: -5, timeoutAction: "maybe" as never });
+    expect(manager.getConfig().approvalTimeout).toBe(60_000);
+    expect(manager.getConfig().timeoutAction).toBe("deny");
   });
 });

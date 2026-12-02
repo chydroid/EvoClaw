@@ -809,6 +809,10 @@ describe("resolveToolTimeoutMs — 声明 deadline 地板", () => {
     expect(resolveToolTimeoutMs("browser_navigate", {})).toBe(300_000);
     expect(resolveToolTimeoutMs("file_read", {})).toBe(30_000);
   });
+
+  it("process_manage 的 wait 上限 300s 不被 30s 默认超时截断", () => {
+    expect(resolveToolTimeoutMs("process_manage", { action: "wait", timeout: 300 })).toBe(310_000);
+  });
 });
 
 // ═══════════════════════════════════════════════════════════

@@ -173,6 +173,7 @@ import {
   resolvePipelineHeadExitCode,
   resolveStatusSentinelExitCode,
   pipelineLeadsLastPipe,
+  isBackgroundSpawnResult,
 } from "./verification-evidence";
 import { extractRequiredDeliverables, evaluateDeliverables, extractFrozenInputs, snapshotFrozenInputs, findFrozenMutations, type FrozenSnapshot, type FrozenMutation } from "./deliverable-contract";
 import { summarizeAcceptance, buildAcceptanceCorrection, buildAcceptanceFooter, buildWrapUpNotice, type AcceptanceSummary } from "./acceptance-notice";
@@ -1472,7 +1473,15 @@ function formatToolSummary(toolName: string, args: Record<string, unknown>): str
       const cmd = String(args.command || "");
       // 截断长命令
       const short = cmd.length > 80 ? cmd.slice(0, 80) + "..." : cmd;
-      return `🔧 执行命令: ${short}`;
+      return args.background === true
+        ? `🚀 后台启动: ${short}`
+        : `🔧 执行命令: ${short}`;
+    }
+    case "process_manage": {
+      const action = String(args.action || "");
+      const sid = String(args.session_id || "");
+      const shortSid = sid.length > 12 ? `${sid.slice(0, 12)}...` : sid;
+      return `⚙️ 进程管理: ${action}${shortSid ? ` (${shortSid})` : ""}`;
     }
     case "web_search": {
       const q = String(args.query || "");
@@ -1529,6 +1538,11 @@ export function formatToolResultSummary(toolName: string, args: Record<string, u
     case "shell_exec": {
       const cmd = String(args.command || "");
       const short = cmd.length > 50 ? cmd.slice(0, 50) + "..." : cmd;
+      // 后台启动不是完成：显示「已启动」而不是「命令完成」。
+      if (parsed?.background === true && parsed?.status === "running") {
+        const sid = typeof parsed.sessionId === "string" ? parsed.sessionId : "";
+        return `🚀 后台已启动${sid ? ` (${sid})` : ""}: ${short}`;
+      }
       // 尝试提取执行时间
       const duration = parsed?.duration as number | undefined;
       const timeStr = duration ? ` (${duration}ms)` : "";
@@ -1540,6 +1554,20 @@ export function formatToolResultSummary(toolName: string, args: Record<string, u
         return `✅ 命令完成${meaning}${timeStr}: ${short}`;
       }
       return success ? `✅ 命令完成${timeStr}: ${short}` : `❌ 命令失败: ${short}`;
+    }
+    case "process_manage": {
+      const action = String(args.action || "");
+      if (action === "list") {
+        const count = Array.isArray(parsed?.processes) ? parsed.processes.length : undefined;
+        return count !== undefined ? `⚙️ 进程列表: ${count} 个会话` : "⚙️ 进程列表";
+      }
+      if (action === "wait") {
+        const status = typeof parsed?.status === "string" ? parsed.status : "";
+        return status === "exited"
+          ? `⚙️ 等待结束: 退出码 ${parsed?.exitCode ?? "unknown"}`
+          : "⚙️ 等待超时: 进程仍在运行";
+      }
+      return success ? `⚙️ 进程 ${action} 完成` : `❌ 进程 ${action} 失败`;
     }
     case "web_search": {
       const q = String(args.query || "");
@@ -1770,6 +1798,9 @@ export function truncateToolResult(text: string, maxChars: number = TOOL_RESULT_
  * 这里取 max(300s 地板, 声明值 + 5s 宽限)，上限 1260s（工具自身上限 1200s）。
  */
 export function resolveToolTimeoutMs(toolName: string, args: Record<string, unknown>): number {
+  // process_manage wait 最长 300s（schema 上限），外层必须留够。
+  // 否则 30s 默认超时会在工具自己的 deadline 前把一次正常的长等待判死。
+  if (toolName === "process_manage") return 310_000;
   if (toolName === "shell_exec" || toolName === "execute_code") {
     const declaredSec = Number(args.timeout);
     const declaredMs = Number.isFinite(declaredSec) && declaredSec > 0 ? declaredSec * 1000 : 0;
@@ -1871,6 +1902,8 @@ export const NO_RESULT_CACHE_TOOLS = new Set([
   // （目录内容随 create/delete 变化）。
   "file_read",
   "file_list",
+  // process_manage 读取活进程状态（输出增长、退出码），不是 args 的纯函数。
+  "process_manage",
 ]);
 
 /**
@@ -8748,7 +8781,11 @@ if (deps.contextPruningManager && !prunerNoop) {
               const verifyKind = toolName === "shell_exec" || toolName === "execute_code"
                 ? classifyVerificationCommand(verifyCommand)
                 : null;
-              if (verifyKind) {
+              // 后台启动不是一次验证运行（命令刚开始跑、没有退出码）：
+              // 按「缺退出码」记 unattributed 会让验证门在测试真正跑完前就 nudge。
+              if (verifyKind && isBackgroundSpawnResult(rawResult)) {
+                // 不记账、不 nudge；完成结果由消息边界回投或 process_manage 读取。
+              } else if (verifyKind) {
                 // ★ 2026-11-19（hermes PIPESTATUS 捕获移植）：shell_exec 现在经
                 //   eval 包装捕获 bash PIPESTATUS 数组（pipelineStatus）。检查命令
                 //   在最后一条管道首段时，用 pipelineStatus[0] 归因——`pnpm test |
@@ -9107,7 +9144,7 @@ if (deps.contextPruningManager && !prunerNoop) {
           //   48K 输出进模型只剩前 4K，失败尾部彻底丢失。
           const maxChars = (toolName === "file_read" || toolName === "code_search")
             ? 32_000
-            : (toolName === "shell_exec" || toolName === "execute_code")
+            : (toolName === "shell_exec" || toolName === "execute_code" || toolName === "process_manage")
               ? 60_000
               : TOOL_RESULT_MAX_CHARS;
           // ★ 2026-11-26（hermes `flag_unknown_args` 对齐）：未声明参数名写进结果

@@ -70,9 +70,16 @@ describe("delegate_task 工具注册", () => {
     expect(props.action.enum).toEqual(["spawn", "list", "steer", "stop"]);
     expect(props.subagent_id).toBeDefined();
     expect(props.message).toBeDefined();
+    // background 是描述里宣传的能力，必须同时出现在 schema 中，
+    // 否则模型传了会被判为未声明参数（与描述自相矛盾）。
+    expect(props.background).toBeDefined();
+    expect(props.background.type).toBe("boolean");
     // 描述含 Hermes 契约关键指引
     expect(tool.definition.description).toContain("USE FOR");
     expect(tool.definition.description).toContain("SELF-REPORTS");
+    // 不得指向本仓库不存在的工具名（hermes 文案残留）
+    expect(tool.definition.description).not.toContain("terminal(");
+    expect(tool.definition.description).not.toContain("cronjob");
   });
 
   it("action=list 返回运行列表", async () => {

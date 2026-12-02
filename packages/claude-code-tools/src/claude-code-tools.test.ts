@@ -1104,8 +1104,11 @@ describe("CapabilityUpgrader", () => {
 
     it("should apply skill_learning with skillManager in registry", async () => {
       const skillManager = {
-        searchSkills: vi.fn().mockResolvedValue([{ name: "debug-skill" }]),
+        searchSkills: vi.fn().mockResolvedValue({ entries: [{ skillId: "s1", name: "debug-skill" }] }),
+        listSkills: vi.fn().mockResolvedValue([]),
         installSkill: vi.fn(),
+        installOptionalSkill: vi.fn().mockResolvedValue({ id: "s1", name: "debug-skill" }),
+        installFromMarketplace: vi.fn(),
       };
       const regWithSkill = createMockRegistry({ skillManager });
       const upgraderWithSkill = new CapabilityUpgrader(regWithSkill, eventBus);
@@ -1123,6 +1126,41 @@ describe("CapabilityUpgrader", () => {
 
       expect(result.applied).toBe(true);
       expect(skillManager.searchSkills).toHaveBeenCalled();
+      // 未安装的技能必须真正触发安装，而不是只确认存在
+      expect(skillManager.installOptionalSkill).toHaveBeenCalledWith("debug-skill");
+    });
+
+    it("skill_learning: 已安装的技能不重复安装，直接返回成功", async () => {
+      const skillManager = {
+        searchSkills: vi.fn().mockResolvedValue({ entries: [{ skillId: "s1", name: "debug-skill" }] }),
+        listSkills: vi.fn().mockResolvedValue([{ id: "s1", name: "debug-skill" }]),
+        installSkill: vi.fn(),
+        installOptionalSkill: vi.fn(),
+        installFromMarketplace: vi.fn(),
+      };
+      const upgrader = new CapabilityUpgrader(createMockRegistry({ skillManager }), eventBus);
+      const result = await upgrader.applyAction({
+        type: "skill_learning", description: "x", target: "debugging", params: {}, priority: 5, estimatedImpact: 0.2,
+      });
+      expect(result.applied).toBe(true);
+      expect(skillManager.installOptionalSkill).not.toHaveBeenCalled();
+      expect(skillManager.installFromMarketplace).not.toHaveBeenCalled();
+    });
+
+    it("skill_learning: optional 失败时回退 marketplace，全部失败如实返回 false", async () => {
+      const skillManager = {
+        searchSkills: vi.fn().mockResolvedValue({ entries: [{ skillId: "s1", name: "debug-skill" }] }),
+        listSkills: vi.fn().mockResolvedValue([]),
+        installSkill: vi.fn(),
+        installOptionalSkill: vi.fn().mockRejectedValue(new Error("not optional")),
+        installFromMarketplace: vi.fn().mockRejectedValue(new Error("offline")),
+      };
+      const upgrader = new CapabilityUpgrader(createMockRegistry({ skillManager }), eventBus);
+      const result = await upgrader.applyAction({
+        type: "skill_learning", description: "x", target: "debugging", params: {}, priority: 5, estimatedImpact: 0.2,
+      });
+      expect(result.applied).toBe(false);
+      expect(skillManager.installFromMarketplace).toHaveBeenCalledWith("debug-skill");
     });
 
     it("should fail skill_learning without registry", async () => {

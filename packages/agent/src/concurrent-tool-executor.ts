@@ -80,6 +80,8 @@ const NEVER_PARALLEL_TOOLS = new Set([
   // shell/命令执行
   "shell_exec", "shellExec", "exec", "execute", "bash", "sh", "cmd", "command",
   "terminal", "run_command", "runCommand",
+  // 后台进程控制（kill/wait 等会改变进程状态，必须串行）
+  "process_manage",
   // 版本控制（git_commit / git_push 已合并为 git，此处仅保留 git 及驼峰别名）
   "git", "gitCommit", "gitPush", "git_reset", "gitReset",
   // 包管理

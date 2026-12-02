@@ -17,9 +17,6 @@ import type {
   RedactionResult,
   MCPToolPoisoningScanner,
   PoisoningScanResult,
-  ApprovalTimeoutManager,
-  ApprovalTimeoutConfig,
-  ApprovalDecision,
 } from "@evoclaw/security";
 import { AuthProvider } from "./auth-provider";
 import { ProtocolAdapter } from "./protocol-adapter";
@@ -1827,26 +1824,63 @@ export class GatewayServer {
     });
 
     // GET /api/approvals/history — approval history
+    // 数据源是真实的 HumanApprovalManager（HITL 审批），不是无人调用的
+    // ApprovalTimeoutManager——后者没有 request 调用方，历史恒为空。
     this.app.get("/api/approvals/history", (_req: Request, res: Response) => {
-      const approvalMgr = this.registry.resolveService<ApprovalTimeoutManager>("approvalTimeoutManager");
-      if (approvalMgr) {
-        const history = approvalMgr.getHistory(100);
-        const stats = approvalMgr.getStats();
-        res.json({ history, stats });
+      const agentExecutor = this.registry.resolveService<{
+        getHumanApprovalManager(): {
+          getDecisionHistory(limit?: number): Array<{
+            id: string; sessionId: string; toolName: string; riskLevel: string;
+            decision: "approved" | "rejected" | "expired"; decidedBy?: string;
+            decidedAt: number; responseMs: number;
+          }>;
+          getPendingApprovals(): Array<{ id: string }>;
+        } | null;
+      }>("agentModelExecutor");
+      const manager = agentExecutor?.getHumanApprovalManager();
+      if (!manager) {
+        res.json({ history: [], stats: { total: 0, approved: 0, denied: 0, expired: 0 } });
         return;
       }
-      res.status(503).json({ error: "approvalTimeoutManager not available" });
+      const decisions = manager.getDecisionHistory(100);
+      const history = decisions.map((d) => ({
+        id: d.id,
+        timestamp: new Date(d.decidedAt).toISOString(),
+        operation: d.toolName,
+        target: "",
+        requester: d.decidedBy ?? d.sessionId,
+        decision: d.decision === "rejected" ? "denied" : d.decision,
+        responseTime: Math.round((d.responseMs / 1000) * 10) / 10,
+        channel: "webui",
+      }));
+      const stats = {
+        total: decisions.length,
+        approved: decisions.filter((d) => d.decision === "approved").length,
+        denied: decisions.filter((d) => d.decision === "rejected").length,
+        expired: decisions.filter((d) => d.decision === "expired").length,
+        pendingCount: manager.getPendingApprovals().length,
+      };
+      res.json({ history, stats });
     });
 
     // GET /api/approvals/timeout-config — get timeout configuration
+    // 旧字段名（askFallback）保留兼容，值来自真实审批管理器。
     this.app.get("/api/approvals/timeout-config", (_req: Request, res: Response) => {
-      const approvalMgr = this.registry.resolveService<ApprovalTimeoutManager>("approvalTimeoutManager");
-      if (approvalMgr) {
-        const stats = approvalMgr.getStats();
-        res.json({ askFallback: stats.askFallback ?? "fail-closed", stats });
+      const agentExecutor = this.registry.resolveService<{
+        getHumanApprovalManager(): {
+          getConfig(): { approvalTimeout: number; timeoutAction?: "deny" | "allow"; maxPendingPerSession: number };
+        } | null;
+      }>("agentModelExecutor");
+      const manager = agentExecutor?.getHumanApprovalManager();
+      if (manager) {
+        const config = manager.getConfig();
+        res.json({
+          askFallback: config.timeoutAction === "allow" ? "allow" : "fail-closed",
+          timeoutSeconds: Math.round(config.approvalTimeout / 1000),
+        });
         return;
       }
-      res.status(503).json({ error: "approvalTimeoutManager not available" });
+      res.status(503).json({ error: "Human approval manager not available" });
     });
 
     // GET /api/approvals/config — get approval configuration
@@ -1937,43 +1971,74 @@ export class GatewayServer {
       }
     });
 
-    // GET /api/approval-timeout/config — return timeout configuration
+    // GET /api/approval-timeout/config — 真实审批（HITL）的超时/默认动作配置。
+    // 数据源是 HumanApprovalManager：只有它的 approvalTimeout / timeoutAction
+    // 真正影响审批等待行为。此前接的 ApprovalTimeoutManager 无 request 调用方，
+    // 设置项永远不生效。
     this.app.get("/api/approval-timeout/config", (_req: Request, res: Response) => {
-      const manager = this.registry.resolveService<ApprovalTimeoutManager>("approvalTimeoutManager");
+      const agentExecutor = this.registry.resolveService<{
+        getHumanApprovalManager(): {
+          getConfig(): { approvalTimeout: number; timeoutAction?: "deny" | "allow"; maxPendingPerSession: number };
+        } | null;
+      }>("agentModelExecutor");
+      const manager = agentExecutor?.getHumanApprovalManager();
       if (!manager) {
-        res.status(503).json({ error: "approvalTimeoutManager not available" });
+        res.status(503).json({ error: "Human approval manager not available" });
         return;
       }
-      res.json(manager.getConfig());
+      const config = manager.getConfig();
+      res.json({
+        timeoutSeconds: Math.round(config.approvalTimeout / 1000),
+        defaultAction: config.timeoutAction ?? "deny",
+        maxPendingPerSession: config.maxPendingPerSession,
+      });
     });
 
     // PUT /api/approval-timeout/config — update timeout configuration
     this.app.put("/api/approval-timeout/config", (req: Request, res: Response) => {
       try {
-        const manager = this.registry.resolveService<ApprovalTimeoutManager>("approvalTimeoutManager");
+        const agentExecutor = this.registry.resolveService<{
+          getHumanApprovalManager(): {
+            updateConfig(config: Record<string, unknown>): void;
+            getConfig(): { approvalTimeout: number; timeoutAction?: "deny" | "allow"; maxPendingPerSession: number };
+          } | null;
+        }>("agentModelExecutor");
+        const manager = agentExecutor?.getHumanApprovalManager();
         if (!manager) {
-          res.status(503).json({ error: "ApprovalTimeoutManager not available" });
+          res.status(503).json({ error: "Human approval manager not available" });
           return;
         }
         const body = (req.body || {}) as {
           timeoutSeconds?: number;
-          defaultAction?: "deny" | "allow" | "fail-closed";
-          behaviorMode?: "immediate" | "debounced" | "scheduled";
-          debounceWindowMs?: number;
-          scheduleCron?: string;
-          escalationEnabled?: boolean;
-          escalationTimeout?: number;
+          defaultAction?: "deny" | "allow";
+          maxPendingPerSession?: number;
+          // 旧前端字段：已无运行时语义，忽略而不是静默写入死配置
+          behaviorMode?: unknown;
+          debounceWindowMs?: unknown;
+          scheduleCron?: unknown;
+          escalationEnabled?: unknown;
+          escalationTimeout?: unknown;
         };
-        manager.updateConfig({
-          timeoutSeconds: body.timeoutSeconds,
-          defaultAction: body.defaultAction,
-          behaviorMode: body.behaviorMode,
-          debounceWindowMs: body.debounceWindowMs,
-          scheduleCron: body.scheduleCron,
-          escalationEnabled: body.escalationEnabled,
-          escalationTimeout: body.escalationTimeout,
+        const patch: Record<string, unknown> = {};
+        if (typeof body.timeoutSeconds === "number" && body.timeoutSeconds > 0) {
+          patch.approvalTimeout = Math.round(body.timeoutSeconds * 1000);
+        }
+        if (body.defaultAction === "deny" || body.defaultAction === "allow") {
+          patch.timeoutAction = body.defaultAction;
+        }
+        if (typeof body.maxPendingPerSession === "number" && body.maxPendingPerSession > 0) {
+          patch.maxPendingPerSession = Math.floor(body.maxPendingPerSession);
+        }
+        manager.updateConfig(patch);
+        const config = manager.getConfig();
+        res.json({
+          success: true,
+          config: {
+            timeoutSeconds: Math.round(config.approvalTimeout / 1000),
+            defaultAction: config.timeoutAction ?? "deny",
+            maxPendingPerSession: config.maxPendingPerSession,
+          },
         });
-        res.json({ success: true, config: manager.getConfig() });
       } catch (err) {
         res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
       }
@@ -1983,14 +2048,24 @@ export class GatewayServer {
     // 前端 ApprovalCenterPage 期望 ReactionEntry[]（含 messageId/emoji/user/channel）。
     // 此前错误地返回 approvalTimeoutManager 的 ApprovalDecision[]（字段完全不匹配），
     // 导致前端的 reactions 标签页永远显示空白或 undefined 字段。
-    // ReactionApprovalHandler 目前不维护历史记录，返回空数组直到历史功能上线。
+    // ReactionApprovalHandler 目前不维护历史记录，返回空数组直到历史功能上线；
+    // stats 取真实审批管理器的决策计数，不再依赖无人调用的 ApprovalTimeoutManager。
     this.app.get("/api/reaction-approvals", (_req: Request, res: Response) => {
-      const manager = this.registry.resolveService<ApprovalTimeoutManager>("approvalTimeoutManager");
-      if (!manager) {
-        res.status(503).json({ error: "approvalTimeoutManager not available" });
-        return;
-      }
-      const stats = manager.getStats();
+      const agentExecutor = this.registry.resolveService<{
+        getHumanApprovalManager(): {
+          getDecisionHistory(limit?: number): Array<{ decision: "approved" | "rejected" | "expired" }>;
+          getPendingApprovals(): Array<{ id: string }>;
+        } | null;
+      }>("agentModelExecutor");
+      const manager = agentExecutor?.getHumanApprovalManager();
+      const decisions = manager?.getDecisionHistory(500) ?? [];
+      const stats = {
+        total: decisions.length,
+        approved: decisions.filter((d) => d.decision === "approved").length,
+        denied: decisions.filter((d) => d.decision === "rejected").length,
+        expired: decisions.filter((d) => d.decision === "expired").length,
+        pendingCount: manager?.getPendingApprovals().length ?? 0,
+      };
       res.json({ history: [], pending: [], stats });
     });
   }

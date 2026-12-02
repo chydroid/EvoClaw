@@ -103,3 +103,99 @@ describe("审批路由 — HITL 回退（P0）", () => {
     expect(d.status).toBe(404);
   });
 });
+
+describe("审批配置路由 — 接真实 HumanApprovalManager", () => {
+  let registry: ServiceRegistry;
+  let eventBus: EventBus;
+  let gateway: GatewayServer;
+  let base: string;
+  let headers: Record<string, string>;
+  let updateConfig: ReturnType<typeof vi.fn>;
+  let config: { approvalTimeout: number; timeoutAction: "deny" | "allow"; maxPendingPerSession: number };
+
+  beforeEach(async () => {
+    vi.unstubAllGlobals();
+    registry = new ServiceRegistry();
+    eventBus = new EventBus();
+    registry.registerService("permissionManager", {
+      approveRequest: () => undefined,
+      denyRequest: () => undefined,
+      getPendingRequests: () => [],
+      addToWhitelist: () => ({}),
+      removeFromWhitelist: () => true,
+      getWhitelist: () => [],
+    });
+    config = { approvalTimeout: 300_000, timeoutAction: "deny", maxPendingPerSession: 10 };
+    updateConfig = vi.fn((patch: Record<string, unknown>) => {
+      if (typeof patch.approvalTimeout === "number") config.approvalTimeout = patch.approvalTimeout;
+      if (patch.timeoutAction === "allow" || patch.timeoutAction === "deny") config.timeoutAction = patch.timeoutAction;
+      if (typeof patch.maxPendingPerSession === "number") config.maxPendingPerSession = patch.maxPendingPerSession;
+    });
+    registry.registerService("agentModelExecutor", {
+      getHumanApprovalManager: () => ({
+        getConfig: () => ({ ...config }),
+        updateConfig,
+        getPendingApprovals: () => [],
+        getDecisionHistory: () => [
+          { id: "a1", sessionId: "s", toolName: "file_delete", riskLevel: "critical", decision: "approved", decidedBy: "op", decidedAt: Date.now(), responseMs: 1500 },
+          { id: "a2", sessionId: "s", toolName: "email", riskLevel: "high", decision: "rejected", decidedBy: "op", decidedAt: Date.now(), responseMs: 2500 },
+        ],
+      }),
+    });
+
+    gateway = new GatewayServer(registry, eventBus);
+    gateway.configure({ port: 0, host: "127.0.0.1", enableWS: false, shutdownTimeoutMs: 2000 });
+    await gateway.start();
+    const address = (gateway as unknown as { server: { address(): { port: number } } }).server.address();
+    base = `http://127.0.0.1:${address.port}`;
+    const login = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "admin", password: "admin" }),
+    });
+    const { token } = await login.json() as { token: string };
+    headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  });
+
+  afterEach(async () => {
+    await gateway.stop();
+  });
+
+  it("GET /api/approval-timeout/config 返回真实超时配置", async () => {
+    const res = await fetch(`${base}/api/approval-timeout/config`, { headers });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ timeoutSeconds: 300, defaultAction: "deny" });
+  });
+
+  it("PUT /api/approval-timeout/config 写入真实管理器（秒→毫秒）", async () => {
+    const res = await fetch(`${base}/api/approval-timeout/config`, {
+      method: "PUT", headers,
+      body: JSON.stringify({ timeoutSeconds: 120, defaultAction: "allow", maxPendingPerSession: 5 }),
+    });
+    expect(res.status).toBe(200);
+    expect(updateConfig).toHaveBeenCalledWith({
+      approvalTimeout: 120_000,
+      timeoutAction: "allow",
+      maxPendingPerSession: 5,
+    });
+    expect(await res.json()).toMatchObject({ success: true });
+  });
+
+  it("PUT 忽略未实现的旧字段（behaviorMode / escalation），不写入死配置", async () => {
+    await fetch(`${base}/api/approval-timeout/config`, {
+      method: "PUT", headers,
+      body: JSON.stringify({ behaviorMode: "debounced", escalationEnabled: true, scheduleCron: "* * * * *" }),
+    });
+    const patch = updateConfig.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(patch).toEqual({});
+  });
+
+  it("GET /api/approvals/history 返回真实决策历史", async () => {
+    const res = await fetch(`${base}/api/approvals/history`, { headers });
+    expect(res.status).toBe(200);
+    const body = await res.json() as { history: Array<{ decision: string }>; stats: { approved: number; denied: number } };
+    expect(body.history).toHaveLength(2);
+    expect(body.stats).toMatchObject({ approved: 1, denied: 1 });
+    expect(body.history[0].decision).toBe("approved");
+  });
+});

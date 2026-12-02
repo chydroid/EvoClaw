@@ -327,7 +327,7 @@ export type { BoardTask, BoardComment, BoardRun, BoardColumn } from "./workboard
 //   Board 硬边界 / Tenant 软命名空间 / Dispatcher 长期循环回收 stale claims + 推进 ready
 //   注：TaskStatus/TaskPriority 与 ./types、./task-scheduler 同名类型冲突，故用别名导出
 export { KanbanBoard } from "./kanban-board";
-export type { Task, TaskInput, TaskStatus as KanbanTaskStatus, TaskPriority as KanbanTaskPriority, BoardStats, DispatchResult } from "./kanban-board";
+export type { Task, TaskInput, TaskStatus as KanbanTaskStatus, TaskPriority as KanbanTaskPriority, BoardStats, DispatchResult, KanbanComment, KanbanAttachment } from "./kanban-board";
 
 // TodoStore — 内存修订版本任务列表（对标 hermes-agent tools/todo_tool.py）
 //   每 session 一个 TodoStore，跟踪多步任务进度；压缩后重新注入活跃任务

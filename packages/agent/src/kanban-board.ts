@@ -89,6 +89,24 @@ export interface DispatchResult {
   promoted: string[];
 }
 
+/** 看板评论 */
+export interface KanbanComment {
+  id: string;
+  taskId: string;
+  author: string;
+  body: string;
+  createdAt: string;
+}
+
+/** 看板附件（URL 引用，不做内容托管） */
+export interface KanbanAttachment {
+  id: string;
+  taskId: string;
+  name: string;
+  url: string;
+  createdAt: string;
+}
+
 // ── 内部 Row schema ────────────────────────────────────────
 
 interface TaskRow {
@@ -170,6 +188,22 @@ export class KanbanBoard {
       CREATE INDEX IF NOT EXISTS idx_kanban_tasks_board_status ON kanban_tasks(board_id, status);
       CREATE INDEX IF NOT EXISTS idx_kanban_tasks_assigned ON kanban_tasks(assigned_agent);
       CREATE INDEX IF NOT EXISTS idx_kanban_tasks_status ON kanban_tasks(status);
+      CREATE TABLE IF NOT EXISTS kanban_comments (
+        id         TEXT PRIMARY KEY,
+        task_id    TEXT NOT NULL,
+        author     TEXT NOT NULL,
+        body       TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_kanban_comments_task ON kanban_comments(task_id);
+      CREATE TABLE IF NOT EXISTS kanban_attachments (
+        id         TEXT PRIMARY KEY,
+        task_id    TEXT NOT NULL,
+        name       TEXT NOT NULL,
+        url        TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_kanban_attachments_task ON kanban_attachments(task_id);
     `);
 
     // 注册到 ServiceRegistry（幂等：已注册则跳过）
@@ -438,8 +472,155 @@ export class KanbanBoard {
     return failed;
   }
 
-  // ── 查询 ───────────────────────────────────────────────
+  // ── 状态机（review / blocked / unblock / 重开 / 流转） ──
 
+  /**
+   * 通用状态流转（显式白名单，不做任意写）。
+   * 支持：claimed/in_progress → review；ready → blocked；
+   *       blocked → pending/ready；done/failed → pending（重开）。
+   */
+  async transitionTask(
+    taskId: string,
+    to: TaskStatus,
+    options: { reason?: string; assignTo?: string } = {},
+  ): Promise<Task> {
+    const db = this.requireDb();
+    const existing = this.getTask(taskId);
+    if (!existing) throw new Error(`Task "${taskId}" not found`);
+    const from = existing.status;
+
+    const allowedFrom: Record<TaskStatus, TaskStatus[]> = {
+      pending: [],
+      // ready 只能被 claim 或阻塞；直接进 in_progress 会绕过领取（无归属人）。
+      ready: ["blocked"],
+      claimed: ["review", "in_progress", "blocked"],
+      in_progress: ["review", "blocked"],
+      review: ["done", "in_progress", "blocked"],
+      done: ["pending"],
+      failed: ["pending"],
+      blocked: ["pending", "ready"],
+    };
+    if (!allowedFrom[from].includes(to)) {
+      throw new Error(`Illegal transition "${from}" → "${to}" for task "${taskId}"`);
+    }
+
+    const ts = nowIso();
+    const sets: string[] = ["status = ?", "updated_at = ?"];
+    const params: unknown[] = [to, ts];
+    if (to === "review") {
+      // 进入 review：保留 assigned_agent 作为审阅归属
+      sets.push("error = NULL");
+    } else if (to === "pending") {
+      // 重开/解除阻塞：清空领取与完成痕迹，重新进入依赖调度
+      sets.push("assigned_agent = NULL", "claimed_at = NULL", "completed_at = NULL", "error = NULL");
+    } else if (to === "ready" || to === "in_progress") {
+      if (options.assignTo) {
+        sets.push("assigned_agent = ?", "claimed_at = ?");
+        params.push(options.assignTo, ts);
+      }
+      if (to === "ready") {
+        sets.push("assigned_agent = NULL", "claimed_at = NULL");
+      }
+    } else if (to === "blocked") {
+      sets.push("error = ?");
+      params.push(options.reason ?? existing.error ?? "blocked");
+    }
+    params.push(taskId);
+    db.prepare(`UPDATE kanban_tasks SET ${sets.join(", ")} WHERE id = ?`).run(...params);
+
+    const updated = this.getTask(taskId);
+    if (!updated) throw new Error(`Task "${taskId}" disappeared after transition`);
+    if (to === "pending") {
+      // 重开的任务若依赖已满足，立即推进到 ready，避免要等下一个 dispatch tick
+      const row = db.prepare(`SELECT * FROM kanban_tasks WHERE id = ?`).get(taskId) as TaskRow | undefined;
+      if (row && this.depsSatisfied(row)) {
+        db.prepare(`UPDATE kanban_tasks SET status = 'ready', updated_at = ? WHERE id = ?`).run(nowIso(), taskId);
+        return this.getTask(taskId) ?? updated;
+      }
+    }
+    await this.eventBus.publish(
+      "kanban.task_transitioned",
+      { taskId, boardId: updated.boardId, from, to },
+      "kanban",
+    );
+    return updated;
+  }
+
+  /** 提交审阅（claimed/in_progress → review） */
+  async requestReview(taskId: string): Promise<Task> {
+    return this.transitionTask(taskId, "review");
+  }
+
+  /** 请求修改（review → in_progress，可指定处理人） */
+  async requestChanges(taskId: string, assignTo?: string, reason?: string): Promise<Task> {
+    const task = await this.transitionTask(taskId, "in_progress", { assignTo, reason });
+    if (reason) {
+      await this.addComment(taskId, "reviewer", `Changes requested: ${reason}`);
+    }
+    return task;
+  }
+
+  /** 阻塞任务（ready/claimed/in_progress/review → blocked） */
+  async blockTask(taskId: string, reason: string): Promise<Task> {
+    return this.transitionTask(taskId, "blocked", { reason });
+  }
+
+  /** 解除阻塞（blocked → pending，依赖满足即 ready） */
+  async unblockTask(taskId: string): Promise<Task> {
+    return this.transitionTask(taskId, "pending");
+  }
+
+  // ── 评论 / 附件 ────────────────────────────────────────
+
+  async addComment(taskId: string, author: string, body: string): Promise<KanbanComment> {
+    const db = this.requireDb();
+    if (!this.getTask(taskId)) throw new Error(`Task "${taskId}" not found`);
+    const comment: KanbanComment = {
+      id: randomUUID(),
+      taskId,
+      author,
+      body,
+      createdAt: nowIso(),
+    };
+    db.prepare(
+      `INSERT INTO kanban_comments (id, task_id, author, body, created_at) VALUES (?, ?, ?, ?, ?)`,
+    ).run(comment.id, comment.taskId, comment.author, comment.body, comment.createdAt);
+    return comment;
+  }
+
+  listComments(taskId: string): KanbanComment[] {
+    const db = this.requireDb();
+    const rows = db.prepare(
+      `SELECT id, task_id, author, body, created_at FROM kanban_comments WHERE task_id = ? ORDER BY created_at ASC`,
+    ).all(taskId) as Array<{ id: string; task_id: string; author: string; body: string; created_at: string }>;
+    return rows.map((r) => ({ id: r.id, taskId: r.task_id, author: r.author, body: r.body, createdAt: r.created_at }));
+  }
+
+  async addAttachment(taskId: string, name: string, url: string): Promise<KanbanAttachment> {
+    const db = this.requireDb();
+    if (!this.getTask(taskId)) throw new Error(`Task "${taskId}" not found`);
+    const attachment: KanbanAttachment = {
+      id: randomUUID(),
+      taskId,
+      name,
+      url,
+      createdAt: nowIso(),
+    };
+    db.prepare(
+      `INSERT INTO kanban_attachments (id, task_id, name, url, created_at) VALUES (?, ?, ?, ?, ?)`,
+    ).run(attachment.id, attachment.taskId, attachment.name, attachment.url, attachment.createdAt);
+    return attachment;
+  }
+
+  listAttachments(taskId: string): KanbanAttachment[] {
+    const db = this.requireDb();
+    const rows = db.prepare(
+      `SELECT id, task_id, name, url, created_at FROM kanban_attachments WHERE task_id = ? ORDER BY created_at ASC`,
+    ).all(taskId) as Array<{ id: string; task_id: string; name: string; url: string; created_at: string }>;
+    return rows.map((r) => ({ id: r.id, taskId: r.task_id, name: r.name, url: r.url, createdAt: r.created_at }));
+  }
+
+  // ── 查询 ───────────────────────────────────────────────
   getTask(taskId: string): Task | null {
     const db = this.requireDb();
     const row = db.prepare(`SELECT * FROM kanban_tasks WHERE id = ?`).get(taskId) as TaskRow | undefined;
