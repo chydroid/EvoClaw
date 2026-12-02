@@ -1107,8 +1107,16 @@ export interface ToolCallSignature {
 export interface ToolLoopCheckResult {
   /** 检测到的循环类型 */
   detection: "none" | "exact_failure" | "same_tool_failure" | "no_progress" | "identical_cycle" | "web_search_cap";
-  /** 建议动作 */
-  action: "continue" | "warn" | "halt";
+  /**
+   * 建议动作。
+   * ★ 2026-12 R14（hermes `11da2bebc75` #96247 裁决）：`steer` = identical-call
+   *   家族（exact_failure / no_progress / identical_cycle）达到阻断阈值——
+   *   不终结 turn：本次结果里附上 steering 文案（带计数 + 换招指令），
+   *   后续同参调用由 `beforeCall` 拒绝执行（计数递增），iteration budget 兜底。
+   *   仅 `same_tool_failure`（不同参数反复失败）与 `web_search_cap` 保留 `halt`
+   *   （终结 turn + canned 总结）。
+   */
+  action: "continue" | "warn" | "steer" | "halt";
   /** 人类可读的警告/阻断消息 */
   message: string;
   /** 当前计数 */
@@ -1118,11 +1126,28 @@ export interface ToolLoopCheckResult {
 }
 
 /**
+ * ★ 2026-12 R14（hermes `11da2bebc75` #96247）：identical-call 家族的
+ * pre-call steering 文案（拒绝执行时作为工具结果返回，计数递增）。
+ * 「重复执行不会改变结果——换方法（不同参数或不同工具），或基于已有结果回答。」
+ */
+export const LOOP_STEER_CHANGE_COURSE =
+  "重复执行不会改变结果。请换一种方法（不同的参数或不同的工具），或基于已得到的结果直接回答。";
+
+/** 循环护栏拒绝标记：合成工具结果携带此字段，供对账/失败归因识别「护栏拒绝」≠「工具失败」。 */
+export const LOOP_GUARD_REFUSAL_KEY = "loop_guard_refusal";
+/** 循环护栏 steer 标记：事后检测命中 steer 时附加在工具结果上的换招指令字段（hermes steer 语义）。 */
+export const LOOP_GUARD_STEER_KEY = "loop_guard_steer";
+
+/**
  * 工具循环检测配置。
  *
  * 借鉴 hermes-agent ToolCallGuardrailConfig：
  *   - warnings_enabled：达到 warn 阈值时发出警告（progress 事件）
- *   - hard_stop_enabled：达到 halt 阈值时抛出 ToolLoopDetectedError
+ *   - hard_stop_enabled：★ R14（hermes `11da2bebc75` #96247 裁决）起**只管
+ *     same_tool_failure 的 halt**（不同参数反复失败 = 同一路径走不通，收尾）；
+ *     identical-call 家族（exact_failure / no_progress / identical_cycle）达到
+ *     阻断阈值后改为 steer（pre-call 拒绝 + 结果附换招文案，turn 继续，
+ *     iteration budget 兜底），与 hermes 一致「fires on every platform」。
  *   - 区分 exact_failure / same_tool_failure / no_progress 三种检测
  */
 export interface ToolLoopGuardrailConfig {
@@ -1132,19 +1157,22 @@ export interface ToolLoopGuardrailConfig {
   hardStopEnabled: boolean;
   /** 完全相同的工具调用（同 name + 同 argsHash）失败 N 次后警告 */
   exactFailureWarnAfter: number;
-  /** 完全相同的工具调用失败 N 次后阻断 */
+  /** ★ R14：identical-call 家族达到此阈值后 **steer**（不终结 turn：本次结果附
+   *   steering 文案，后续同参调用由 beforeCall 拒绝执行）。hermes #96247 裁决。 */
   exactFailureHaltAfter: number;
   /** 同名工具（不同 args）失败 N 次后警告 */
   sameToolFailureWarnAfter: number;
-  /** 同名工具失败 N 次后阻断 */
+  /** 同名工具失败 N 次后阻断（★ R14：唯一保留 halt 语义的失败家族——
+   *   换参数反复失败 = 同一路径整体走不通，steer 无意义，直接收尾。
+   *   受 hardStopEnabled 门控，与 hermes 一致。） */
   sameToolFailureHaltAfter: number;
   /** 无进展（工具返回相同结果）N 次后警告 */
   noProgressWarnAfter: number;
-  /** 无进展 N 次后阻断 */
+  /** ★ R14：identical-call 无进展达到此阈值后 steer（同 exactFailureHaltAfter 语义） */
   noProgressHaltAfter: number;
   /** 多调用周期循环（A,B,A,B…）重复 N 个周期后警告（hermes identical-cycle，oh-my-pi#10521） */
   identicalCycleWarnAfter: number;
-  /** 多调用周期循环重复 N 个周期后阻断 */
+  /** ★ R14：identical-call 周期循环达到此阈值后 steer（同 exactFailureHaltAfter 语义） */
   identicalCycleHaltAfter: number;
   /** 每 turn web_search 类工具硬顶（超过即阻断；0 表示不限制） */
   maxWebSearchesPerTurn: number;
@@ -1297,18 +1325,23 @@ export class ToolCallLoopDetector {
       const toolCount = (this.sameToolFailureCounts.get(toolName) ?? 0) + 1;
       this.sameToolFailureCounts.set(toolName, toolCount);
 
-      // 检查 halt 阈值（优先级：exact > same_tool）
+      // 检查阻断/steer 阈值（优先级：exact > same_tool）
       if (this.config.hardStopEnabled) {
+        // ★ 2026-12 R14（hermes #96247）：exact_failure（identical-call 家族）
+        //   达到阈值不再 halt 终结 turn，改为 steer——本次结果附换招文案，
+        //   后续同参调用由 beforeCall 拒绝执行（计数递增），iteration budget 兜底。
         if (exactCount >= this.config.exactFailureHaltAfter) {
           return {
             detection: "exact_failure",
-            action: "halt",
-            message: `工具 "${toolName}" 以相同参数失败 ${exactCount} 次，达到阻断阈值 ${this.config.exactFailureHaltAfter}。已停止循环。`,
+            action: "steer",
+            message: `工具 "${toolName}" 以相同参数已失败 ${exactCount} 次，达到阈值 ${this.config.exactFailureHaltAfter}。${LOOP_STEER_CHANGE_COURSE}`,
             count: exactCount,
             threshold: this.config.exactFailureHaltAfter,
           };
         }
         if (toolCount >= this.config.sameToolFailureHaltAfter) {
+          // ★ R14：唯一保留 halt 语义的失败家族（hermes 裁决：不同参数反复失败
+          //   = 同一路径整体走不通，steer「换参数」无意义——直接收尾总结）。
           return {
             detection: "same_tool_failure",
             action: "halt",
@@ -1344,11 +1377,12 @@ export class ToolCallLoopDetector {
 
     // ── no_progress 检测 ──
     if (this.consecutiveSameResults > 0 && success) {
+      // ★ R14（hermes #96247）：identical-call 家族 steer 而非 halt。
       if (this.config.hardStopEnabled && this.consecutiveSameResults >= this.config.noProgressHaltAfter) {
         return {
           detection: "no_progress",
-          action: "halt",
-          message: `工具连续 ${this.consecutiveSameResults} 次返回相同结果，无实质进展。已停止循环。`,
+          action: "steer",
+          message: `工具连续 ${this.consecutiveSameResults} 次返回相同结果，无实质进展。${LOOP_STEER_CHANGE_COURSE}`,
           count: this.consecutiveSameResults,
           threshold: this.config.noProgressHaltAfter,
         };
@@ -1371,10 +1405,11 @@ export class ToolCallLoopDetector {
     const cycle = this.detectIdenticalCycle();
     if (cycle) {
       if (this.config.hardStopEnabled && cycle.laps >= this.config.identicalCycleHaltAfter) {
+        // ★ R14（hermes #96247）：identical-call 家族 steer 而非 halt（turn 继续）。
         return {
           detection: "identical_cycle",
-          action: "halt",
-          message: `工具调用呈 ${cycle.period} 步周期循环重复 ${cycle.laps} 轮且结果不变（${cycle.tail.map(t => t.toolName).join("→")}…），无实质进展。已停止循环。`,
+          action: "steer",
+          message: `工具调用呈 ${cycle.period} 步周期循环重复 ${cycle.laps} 轮且结果不变（${cycle.tail.map(t => t.toolName).join("→")}…）。${LOOP_STEER_CHANGE_COURSE}`,
           count: cycle.laps,
           threshold: this.config.identicalCycleHaltAfter,
         };
@@ -1453,6 +1488,40 @@ export class ToolCallLoopDetector {
     const sig = this.computeSignature(toolName, args);
     const exactKey = `${sig.toolName}:${sig.argsHash}`;
     return this.exactFailureCounts.get(exactKey) ?? 0;
+  }
+
+  /**
+   * ★ 2026-12 R14（hermes `11da2bebc75` #96247 before_call 语义）：执行前循环
+   * steer 检查。
+   *
+   * identical-call 家族（exact_failure）的失败次数达到阻断阈值后，**拒绝再次
+   * 执行**同参调用，返回带计数的拒绝结果（调用方把它作为工具结果回给模型）——
+   * turn 继续，模型下一轮可换招；iteration budget 是忽略 steer 时的兜底。
+   * 没有这一步，有副作用工具的「成功重放」会重复其效果（hermes 裁决点名的
+   * 主要危害：「a state-changing replay kept duplicating its effect」）。
+   *
+   * 只有 exact_failure 家族在此拒绝（与 hermes before_call 的 exact 门一致；
+   * hermes 的 no-progress/successful-replay 门依赖 per-signature 成功记录与
+   * 工具副作用元数据，EvoClaw 无此状态——no_progress/identical_cycle 由
+   * check() 的事后 steer 承担，预算兜底）。拒绝本身使计数递增：忽略 steer
+   * 的模型每次重发都读到更大的计数（hermes 同款）。
+   *
+   * @returns 拒绝指令（action="steer"），或 null（放行执行）
+   */
+  beforeCall(toolName: string, args: Record<string, unknown>): ToolLoopCheckResult | null {
+    if (!this.config.hardStopEnabled) return null;
+    const sig = this.computeSignature(toolName, args);
+    const exactKey = `${sig.toolName}:${sig.argsHash}`;
+    const exactCount = this.exactFailureCounts.get(exactKey) ?? 0;
+    if (exactCount < this.config.exactFailureHaltAfter) return null;
+    this.exactFailureCounts.set(exactKey, exactCount + 1);
+    return {
+      detection: "exact_failure",
+      action: "steer",
+      message: `已拒绝再次执行：工具 "${toolName}" 的这一次完全相同的调用此前已失败 ${exactCount} 次并达到阈值 ${this.config.exactFailureHaltAfter}。${LOOP_STEER_CHANGE_COURSE}`,
+      count: exactCount + 1,
+      threshold: this.config.exactFailureHaltAfter,
+    };
   }
 
   /**

@@ -189,8 +189,20 @@ function extractTurnContentForSummary(trajectory: LLMMessage[], start: number, e
   return parts.join("\n\n");
 }
 
+/**
+ * 摘要语言规则（★ 2026-12 R14，hermes #130117 摘要语言族）。
+ * 摘要语言只锚定**用户消息**语言：长会话助手回复漂移到另一语言时，
+ * 漂移语言不得决定摘要语言（否则每次压缩重播种漂移）。
+ * 有用户轮 → 以用户消息语言为准；无用户轮 → 以源轮自然语言为准。
+ */
+function buildSummaryLanguageRule(hasUserTurn: boolean): string {
+  return hasUserTurn
+    ? "Write the summary in the language of the user's own messages (not assistant replies or tool output) — do not translate or switch to another language."
+    : "This slice contains no user-authored turns. Write the summary in the dominant natural language of the turns being summarized.";
+}
+
 /** 构建摘要提示词（对齐 Hermes _summary_prompt） */
-function buildSummaryPrompt(content: string, summaryTargetTokens: number): string {
+function buildSummaryPrompt(content: string, summaryTargetTokens: number, hasUserTurn: boolean): string {
   return `Summarize the following agent conversation turns concisely. This summary will replace these turns in the conversation history.
 
 Write the summary from a neutral perspective describing what the assistant did and learned. Include:
@@ -199,6 +211,7 @@ Write the summary from a neutral perspective describing what the assistant did a
 3. Any important decisions or findings
 4. Relevant data, file names, values, or outputs
 
+${buildSummaryLanguageRule(hasUserTurn)}
 Keep the summary factual and informative. Target approximately ${summaryTargetTokens} tokens.
 
 ---
@@ -311,7 +324,10 @@ export class TrajectoryCompressor {
 
     // 生成摘要
     const content = extractTurnContentForSummary(trajectory, snappedStart, snappedUntil);
-    const prompt = buildSummaryPrompt(content, this.config.summaryTargetTokens);
+    // ★ R14（hermes #130117）：摘要语言锚定用户消息——判断**整个轨迹**是否
+    //   存在用户轮（与 hermes 的 session 级 has_user_turn 同口径）。
+    const hasUserTurn = trajectory.some((m) => m.role === "user");
+    const prompt = buildSummaryPrompt(content, this.config.summaryTargetTokens, hasUserTurn);
     let summary: string = "";
     for (let attempt = 0; attempt < this.config.maxRetries; attempt++) {
       try {

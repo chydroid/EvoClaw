@@ -221,7 +221,7 @@ function cacheExtrasFromResult(
   };
 }
 import { getProviderSkipList } from "./provider-skip-list";
-import { ToolCallLoopDetector } from "./guardrails";
+import { ToolCallLoopDetector, LOOP_GUARD_REFUSAL_KEY, LOOP_GUARD_STEER_KEY } from "./guardrails";
 import { validateToolResult } from "./tool-types";
 import { PromptRegistry } from "./prompt-registry";
 import { parseXmlToolCalls } from "./xml-tool-calls";
@@ -8103,6 +8103,39 @@ if (deps.contextPruningManager && !prunerNoop) {
           //   `{_partial:true}`、XML 来源完全不记 → 同一功能不同 provider 表现不一。）
           trace.addDecision(toolName, args, round + 1);
 
+          // ── ★ 2026-12 R14（hermes `11da2bebc75` #96247 before_call steer）──
+          // identical-call 家族（同 name+args 反复失败）达到阻断阈值后，后续
+          // 同参调用在此**拒绝执行**：返回带计数与换招指令的合成工具结果，
+          // turn 继续（模型下一轮可换参数/换工具），iteration budget 兜底。
+          // 此前行为是「halt 终结 turn + canned 总结」（hermes 旧语义）——
+          // 无交互 surface 上模型直接失去恢复机会。拒绝 ≠ 工具失败：
+          // 不计入 failedTools（hermes is_guardrail_refusal 语义，结果带
+          // LOOP_GUARD_REFUSAL_KEY 标记供 extractToolFailure 识别）。
+          // 位置纪律：必须在 trace.addDecision **之后**（拒绝也要有轨迹结果，
+          // 否则「决定调用 X」断裂无下文）；且早于幂等/结果缓存查询
+          // （缓存里可能存着该签名的失败结果，拒绝优先于缓存回放）。
+          const loopRefusal = toolLoopDetector.beforeCall(toolName, args);
+          if (loopRefusal) {
+            const refusalContent = JSON.stringify({
+              success: false,
+              [LOOP_GUARD_REFUSAL_KEY]: true,
+              error: loopRefusal.message,
+              retryable: false,
+              hint: "This exact call was refused by the loop guardrail: it already failed repeatedly with identical arguments. Do not retry it unchanged — change the arguments or use a different tool, or answer the user with what you already have.",
+            });
+            process.stderr.write(`[AgentModelExecutor] Tool loop steer (pre-call refusal): ${loopRefusal.message}\n`);
+            onProgress?.({
+              type: "status",
+              phase: "tool_calling",
+              detail: loopRefusal.message,
+              progress: 55,
+              toolName,
+              round: round + 1,
+            });
+            trace.addToolResult(toolName, refusalContent, { round: round + 1, ok: false });
+            return { role: "tool", tool_call_id: tc.id, name: toolName, content: refusalContent };
+          }
+
           // ── 进度反馈：生成可读的工具操作摘要 ──
           const toolSummary = formatToolSummary(toolName, args);
           const toolIdx = toolCalls.indexOf(tc);
@@ -9022,6 +9055,20 @@ if (deps.contextPruningManager && !prunerNoop) {
               toolLoopHalt = true;
               toolLoopHaltMessage = loopResult.message;
               toolLoopHaltDetection = loopResult.detection;
+            } else if (loopResult.action === "steer") {
+              // ★ 2026-12 R14（hermes #96247）：identical-call 家族达到阈值——
+              //   本次调用**已执行**，把 steer 文案（计数 + 换招指令）追加进
+              //   工具结果；turn 不终结，模型下一轮自行换招，后续同参调用由
+              //   beforeCall 拒绝，iteration budget 兜底。
+              process.stderr.write(`[AgentModelExecutor] Tool loop steer: ${loopResult.message}\n`);
+              onProgress?.({
+                type: "status",
+                phase: "tool_calling",
+                detail: loopResult.message,
+                progress: 55,
+                round: round + 1,
+              });
+              toolResult = toolResult + `\n\n[${LOOP_GUARD_STEER_KEY}] ${loopResult.message}`;
             } else if (loopResult.action === "warn" && !toolLoopWarnedThisTurn) {
               toolLoopWarnedThisTurn = true;
               process.stderr.write(`[AgentModelExecutor] Tool loop warning: ${loopResult.message}\n`);

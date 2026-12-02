@@ -41,15 +41,17 @@ describe("ToolCallLoopDetector — identical_cycle（hermes oh-my-pi#10521 对�
     expect(results[5]!.message).toContain("2 步周期");
   });
 
-  it("交替 A,B 循环 5 个完整周期时阻断（默认 halt 阈值）", () => {
+  it("交替 A,B 循环 5 个完整周期时 steer（★ R14 hermes #96247：identical-call 家族不再 halt 终结 turn）", () => {
     const d = new ToolCallLoopDetector();
     const steps: Step[] = [];
     for (let lap = 0; lap < 5; lap++) {
       steps.push(["tool_a", true, "r_a"], ["tool_b", true, "r_b"]);
     }
     const results = run(d, steps);
-    const halt = results.find(r => r.action === "halt");
-    expect(halt).toMatchObject({ detection: "identical_cycle", count: 5 });
+    const steer = results.find(r => r.action === "steer");
+    expect(steer).toMatchObject({ detection: "identical_cycle", count: 5 });
+    // steer 文案带换招指令（不再「已停止循环」）
+    expect(steer!.message).toContain("换一种方法");
   });
 
   it("结果与工具序列都在变化时不判为周期循环（no_progress 与 cycle 均不误报）", () => {
@@ -169,5 +171,75 @@ describe("ToolCallLoopDetector — resetTurn 清场", () => {
     expect(d.check("web_search", { q: "1" }, true, "r1").detection).toBe("none");
     expect(d.check("web_search", { q: "2" }, true, "r1").detection).toBe("none");
     expect(d.check("web_search", { q: "3" }, true, "r1").detection).toBe("web_search_cap");
+  });
+});
+
+describe("ToolCallLoopDetector — R14 hermes #96247：identical-call steer + beforeCall 拒绝", () => {
+  it("exact_failure 达到阈值返回 steer（不再 halt 终结 turn）", () => {
+    const d = new ToolCallLoopDetector(); // 默认 exactFailureHaltAfter=5
+    const results: import("./guardrails").ToolLoopCheckResult[] = [];
+    for (let i = 1; i <= 4; i++) {
+      results.push(d.check("api_call", { url: "x" }, false, "boom"));
+    }
+    // 第 2 次起 warn（exactFailureWarnAfter=2），第 4 次仍非 steer
+    expect(results[1]).toMatchObject({ detection: "exact_failure", action: "warn" });
+    expect(results[3]!.action).toBe("warn");
+    // 第 5 次达到阈值 → steer（hermes 旧行为是 halt）
+    const steer = d.check("api_call", { url: "x" }, false, "boom");
+    expect(steer).toMatchObject({ detection: "exact_failure", action: "steer", count: 5 });
+    expect(steer.message).toContain("换一种方法");
+  });
+
+  it("beforeCall：阈值前放行，阈值后拒绝同参调用且计数递增", () => {
+    const d = new ToolCallLoopDetector();
+    for (let i = 1; i <= 5; i++) {
+      d.check("deploy", { v: "1" }, false, "fail"); // 5 次同参失败
+    }
+    expect(d.beforeCall("deploy", { v: "1" })).toMatchObject({
+      action: "steer",
+      detection: "exact_failure",
+      count: 6, // 拒绝本身使计数递增（hermes 同款：忽略 steer 的重发读到更大计数）
+    });
+    expect(d.beforeCall("deploy", { v: "1" })).toMatchObject({ count: 7 });
+    // 不同参数放行（steer 指令就是「换参数」——换参后是新的实验）
+    expect(d.beforeCall("deploy", { v: "2" })).toBeNull();
+    // 其他工具不受影响
+    expect(d.beforeCall("file_read", { path: "a" })).toBeNull();
+  });
+
+  it("no_progress 与 identical_cycle 达到阈值均 steer", () => {
+    // no_progress（默认阈值 5）：consecutiveSameResults 在第 N 次调用 = N-1，
+    // 故 steer 在第 6 次调用触发。
+    const d1 = new ToolCallLoopDetector();
+    let r = d1.check("reader", {}, true, "same");
+    for (let i = 0; i < 5; i++) r = d1.check("reader", {}, true, "same");
+    expect(r).toMatchObject({ detection: "no_progress", action: "steer", count: 5 });
+
+    // identical_cycle（默认阈值 5 laps）
+    const d2 = new ToolCallLoopDetector();
+    let c = d2.check("a", {}, true, "ra");
+    for (let lap = 0; lap < 4; lap++) {
+      c = d2.check("b", {}, true, "rb");
+      c = d2.check("a", {}, true, "ra");
+    }
+    c = d2.check("b", {}, true, "rb");
+    expect(c).toMatchObject({ detection: "identical_cycle", action: "steer", count: 5 });
+  });
+
+  it("same_tool_failure（不同参数反复失败）保留 halt 语义", () => {
+    const d = new ToolCallLoopDetector(); // 默认 sameToolFailureHaltAfter=8
+    let r: import("./guardrails").ToolLoopCheckResult;
+    for (let i = 1; i <= 8; i++) {
+      r = d.check("tool", { attempt: i }, false, `fail-${i}`); // 不同参数
+    }
+    expect(r).toMatchObject({ detection: "same_tool_failure", action: "halt", count: 8 });
+  });
+
+  it("hardStopEnabled=false 时 beforeCall 恒放行、阈值检测不产生 steer", () => {
+    const d = new ToolCallLoopDetector({ hardStopEnabled: false });
+    for (let i = 1; i <= 6; i++) d.check("x", { a: 1 }, false, "fail");
+    expect(d.beforeCall("x", { a: 1 })).toBeNull();
+    // steer 检测受 hardStopEnabled 门控 → 只有 warn 级结果
+    expect(d.check("x", { a: 1 }, false, "fail").action).toBe("warn");
   });
 });

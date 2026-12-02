@@ -17,6 +17,7 @@
  * 超时/续跑改造目标冲突），而确定性追加能 100% 保证用户不会看到
  * 未被更正的虚假成功。
  */
+import { LOOP_GUARD_REFUSAL_KEY } from "./guardrails";
 
 /** 未决权限的最小结构（与 llm-caller 中 pendingPermissions 元素一致） */
 export interface PendingPermission {
@@ -206,6 +207,13 @@ function pickError(o: Record<string, unknown>): string | null {
   if (!o || typeof o !== "object") return null;
   // 等待审批不是失败
   if (o.requiresPermission === true || o.status === "pending") return null;
+  // ★ 2026-12 R14（hermes #96247 is_guardrail_refusal 语义）：循环护栏的
+  //   **合成拒绝结果**（guardrails.ts LOOP_GUARD_REFUSAL_KEY）不是工具失败——
+  //   护栏拒绝的是重放，工具本身此前已执行过。若把它计入 failedTools，拒绝
+  //   的计数会喂大它自己试图打断的 exact_failure streak（hermes 明确排除的
+  //   放大器）。单一真相常量从 guardrails 导入（guardrails 仅依赖 security，
+  //   无循环）。
+  if (o[LOOP_GUARD_REFUSAL_KEY] === true) return null;
   // ★ 2026-11-26（对标 hermes：terminal 结果只有 exit_code，没有 success 概念）：
   //   信息性非零退出码（grep/diff/test/find/git 的「非零但正常」）由 shell_exec
   //   标注 non_error_exit。此前这类结果被计进 failedTools → 无谓的自动续跑

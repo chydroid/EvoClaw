@@ -5,6 +5,7 @@ import {
   isNonTransientReason,
   isAccountWallText,
   isUpstreamBlockedText,
+  isInputOverflowText,
   CONTENT_POLICY_BLOCKED_PATTERNS,
   MODEL_NOT_FOUND_PATTERNS as MODEL_NOT_FOUND_PATTERNS_TEXT,
   PROVIDER_POLICY_BLOCKED_PATTERNS,
@@ -126,6 +127,13 @@ const CONTEXT_OVERFLOW_PATTERNS = [
   /token.limit/i,
   /ollama.error.*context.length.exceeded/i,
 ];
+
+// ── ★ 2026-12 R14（hermes `5a501e5eeb2` 逐 provider 溢出措辞族）──
+// 单一真相表在 failover-policy `INPUT_OVERFLOW_PROVIDER_PATTERNS`（DeepInfra /
+// HF TGI / DashScope / SiliconFlow 逐字措辞）。直接复用其判定函数
+// `isInputOverflowText`（与 4xx 兜底同口径），**不**在此另立第二张表——
+// 否则 classifier 判 type=context_overflow、policy 却判 unclassified，
+// 正是 v34 F1 归族治过的那类「双份表漂移」。
 
 const RATE_LIMIT_PATTERNS = [
   /rate.limit/i,
@@ -636,6 +644,31 @@ export function classifyLLMError(
     }
   }
 
+  // ── ★ 2026-12 R14（hermes `5a501e5eeb2`）：逐 provider 输入溢出措辞 ──
+  // DeepInfra "exceeds maximum input length" / HF TGI "`inputs` tokens + `max_new_tokens`"
+  // / DashScope "Range of input length" / SiliconFlow "must be less than max_seq_len"
+  // / Together "maximum allowed input length"。此前泛化表 + output-cap 门都不命中
+  // → 4xx 兜底 format_error 跳过 provider，单 provider 场景丢失唯一的压缩恢复路径。
+  // 单一真相表 `INPUT_OVERFLOW_PROVIDER_PATTERNS` 与 failover-policy 同口径
+  // （isInputOverflowText 即 4xx 兜底放行 context_overflow 的同一函数）。
+  if (isInputOverflowText(combinedText)) {
+    // 与上方泛化 overflow 块同构：type=CONTEXT_OVERFLOW + shouldCompact，
+    // reason 用上面已解析的单一真相值（5xx 上 = server_error，4xx/无状态码
+    // 上 = context_overflow）——跨模块同判门禁（reason === resolveFailoverReason）
+    // 恒成立。
+    return {
+      type: LLMErrorType.CONTEXT_OVERFLOW,
+      retryable: true,
+      shouldCompact: true,
+      shouldRotateAuth: false,
+      shouldSkipProvider: false,
+      backoffMs: applyBackoffJitter(1000),
+      message: "Context overflow detected (provider input-length wording). Compacting conversation before retry.",
+      reason,
+      isTransient,
+    };
+  }
+
   for (const pattern of RATE_LIMIT_PATTERNS) {
     if (pattern.test(lower)) {
       const backoffMatch = lower.match(/retry.after.(\d+)/i);
@@ -784,6 +817,26 @@ export function classifyLLMError(
   // 3 次重试 + 一次 failover 才收敛。
   // 4xx 语义即「客户端请求形态有问题」：不可重试，跳过该 provider。
   if (typeof statusCode === "number" && statusCode >= 400 && statusCode < 500) {
+    // ★ 2026-12 R14（hermes `5a501e5eeb2` `_V_AUTH_ROTATE`）：400 上逐 provider
+    //   无效-key 措辞（单一真相表 AUTH_400_PATTERNS，经 resolveFailoverReason
+    //   判 reason="auth"）→ 判 AUTH：轮换凭证 + 跳过 provider——key 坏了换请求
+    //   形态没有救，与 401 的 auth 判定同语义。必须**先于**下面的「泛泛错误体 +
+    //   大 session → 当 overflow」启发式（hermes 同序）：`"no connected db."`
+    //   是短文本，若先被大 session 启发式吞掉，reason=auth 的行为就与单一真相
+    //   相反（F1 归族纪律）。422 不会判 reason=auth（auth 不在 422 精化集合）。
+    if (statusCode === 400 && reason === "auth") {
+      return {
+        type: LLMErrorType.AUTH,
+        retryable: false,
+        shouldCompact: false,
+        shouldRotateAuth: true,
+        shouldSkipProvider: true,
+        backoffMs: 0,
+        message: `Invalid API key reported as HTTP 400 (provider-specific wording). Rotating credential.`,
+        reason,
+        isTransient: false,
+      };
+    }
     // hermes `_classify_400` 尾部启发式：错误体泛泛（短/空/仅 "error"）且
     // session 很大时，大概率是「上下文太长」被网关笼统拒绝——压缩才有救，
     // 按 format_error 跳过 provider 反而会丢掉唯一可行的恢复路径。
@@ -827,6 +880,8 @@ export function classifyLLMError(
     // image_too_large / provider_policy_blocked …）在 resolveFailoverReason
     // 里先于状态码默认值命中，与 hermes `_classify_400` 的判定顺序一致；
     // 写死会覆盖掉这些更精确的恢复路径。
+    // （400 无效-key 措辞已在本块顶部经 `reason === "auth"` 单一真相拦下，
+    //   此处不再重判 isAuth400Text——两者等价，避免双份表。）
     return {
       type: LLMErrorType.PROVIDER_ERROR,
       retryable: false,

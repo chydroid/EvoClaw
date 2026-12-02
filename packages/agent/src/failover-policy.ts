@@ -377,6 +377,70 @@ export function isAccountWallText(text: string | undefined | null): boolean {
 }
 
 /**
+ * 400 上的**无效 key** 措辞表（单一真相）。
+ *
+ * 对标 hermes-agent `agent/error_classifier.py:_400_AUTH_PATTERNS`
+ * （`5a501e5eeb2`，2026-12）：部分 provider 把无效 key 报成 HTTP 400 而非
+ * 401/403——xAI 的 `invalid-argument`（"Incorrect API key provided"）、
+ * Google `INVALID_ARGUMENT` + `API_KEY_INVALID`（"API key not valid"，含
+ * 机器可读 ErrorInfo reason）、LiteLLM 无数据库代理（查不到的 virtual key
+ * "No connected db." / 没带 key "No api key passed in."）。
+ *
+ * 这些措辞在 400 上必须判 `auth`（轮换凭证 + 换人），而不是 4xx 泛化兜底
+ * `format_error`（abort 且 key 原地不动）——key 坏了换请求形态没有救。
+ *
+ * 纪律（与 hermes 同）：只收 provider 逐字措辞，不收泛化词
+ * （裸 "400"/"bad request"/"invalid" 一律不入表）。
+ */
+export const AUTH_400_PATTERNS: readonly string[] = [
+  "incorrect api key provided", // xAI 400 invalid-argument
+  "api key not valid", // Google INVALID_ARGUMENT
+  "api_key_invalid", // Google ErrorInfo reason / code
+  "no connected db", // LiteLLM 无数据库代理（virtual key 查不到）
+  "no api key passed in", // LiteLLM（请求根本没带 key）
+];
+
+/** 文本是否命中 400 无效 key 措辞（大小写不敏感）。 */
+export function isAuth400Text(text: string | undefined | null): boolean {
+  if (!text) return false;
+  const lower = text.toLowerCase();
+  return AUTH_400_PATTERNS.some((p) => lower.includes(p));
+}
+
+/**
+ * 输入/上下文溢出的**逐 provider 措辞**（单一真相）。
+ *
+ * 对标 hermes-agent `_CONTEXT_OVERFLOW_PATTERNS` 2026-12 扩充（`5a501e5eeb2`）：
+ * DeepInfra "requested input length N exceeds maximum input length M"、
+ * HF TGI/TEI "`inputs` tokens + `max_new_tokens` must be <= N" /
+ * "`inputs` must have less than N tokens"（TGI 路由把校验错答成 422）、
+ * DashScope "Range of input length should be [1, N]"（`max_tokens` 的 range
+ * 错共享 "Range of … should be" 句式，故模式点名 input length——
+ * "Range of top_p should be" 保持 format_error）、
+ * SiliconFlow 20015 "length of prompt_tokens (N) must be less than max_seq_len (M)"。
+ *
+ * 此前 EvoClaw 两侧措辞表全缺 → 这些 400/422 落 4xx 泛化兜底 format_error
+ * 跳过 provider：单 provider 场景丢失唯一的压缩恢复路径。
+ * 注意：每条都是 provider 逐字措辞；裸 "max tokens"/"too long" 不在此表
+ * （由 classifier 的 CONTEXT_OVERFLOW_PATTERNS 泛化正则 + output-cap 门兜底）。
+ */
+export const INPUT_OVERFLOW_PROVIDER_PATTERNS: readonly string[] = [
+  "maximum allowed input length", // Together/Fireworks: "Input length N exceeds the maximum allowed input length of M tokens"
+  "exceeds maximum input length", // DeepInfra
+  "`inputs` tokens + `max_new_tokens`", // HF TGI/TEI
+  "`inputs` must have less than", // HF TGI/TEI
+  "range of input length", // DashScope / Model Studio（点名 input length，避开 top_p range 错）
+  "must be less than max_seq_len", // SiliconFlow 20015
+];
+
+/** 文本是否命中输入溢出的逐 provider 措辞（大小写不敏感）。 */
+export function isInputOverflowText(text: string | undefined | null): boolean {
+  if (!text) return false;
+  const lower = text.toLowerCase();
+  return INPUT_OVERFLOW_PROVIDER_PATTERNS.some((p) => lower.includes(p));
+}
+
+/**
  * 模型不存在 / 路由已死的**唯一**措辞表（单一真相）。
  *
  * 对标 hermes-agent `agent/error_classifier.py:_MODEL_NOT_FOUND_PATTERNS`
@@ -562,6 +626,14 @@ export function resolveFailoverReason(
   //   里多半是网关复述的噪声（例如 "upstream timeout, invalid request"），
   //   照单全收会把「必然再被拒的请求体」变成可重试 → 熔断风暴。
   if (typeof statusCode === "number" && statusCode >= 400 && statusCode < 500) {
+    // ★ 2026-12 R14（hermes `5a501e5eeb2` `_classify_400`）：400 上的**逐 provider
+    //   无效-key 措辞**（xAI "Incorrect API key provided"、Google "API key not
+    //   valid"、LiteLLM "No connected db"/"No api key passed in"）判 auth（轮换
+    //   凭证 + 换人）——key 坏了换请求形态没有救，此前落 4xx 兜底 format_error：
+    //   abort 且 key 原地不动。只限 400（hermes `_classify_image_tool_422` 同样
+    //   不查 auth 措辞），不开放成全 4xx 泛化 auth 精化（v35 纪律：4xx 里泛化
+    //   auth 措辞多为网关复述噪声）。与 classifier 侧 isAuth400Text 同表同源。
+    if (statusCode === 400 && isAuth400Text(errorText)) return "auth";
     return firstMessageRule(errorText, CLIENT_ERROR_REFINEMENT_REASONS) ?? "format_error";
   }
 
@@ -582,6 +654,10 @@ const CLIENT_ERROR_REFINEMENT_REASONS: ReadonlySet<FailoverReason> = new Set<Fai
   "rate_limit",
   "billing",
   "model_not_found",
+  // ★ 2026-12 R14：不开放 "auth"——4xx 里泛化 auth 措辞（"unauthorized" 等）多半是
+  //   网关复述噪声（v35 纪律）。400 上的**逐 provider 无效-key 措辞**由下方
+  //   resolveFailoverReason 的显式 400 分支（isAuth400Text，hermes `_400_AUTH_PATTERNS`）
+  //   单独放行；无状态码路径经 MESSAGE_RULES 的 isAuth400Text 规则放行。
 ]);
 
 /** 措辞规则：`[匹配器, reason]`；顺序即优先级（对齐 hermes `_MESSAGE_*_RULES`）。 */
@@ -599,6 +675,10 @@ const MESSAGE_RULES: readonly MessageRule[] = [
   //   CONTEXT_OVERFLOW_PATTERNS 措辞，使其成为超集——否则 classifier 判
   //   type=context_overflow、policy 却判 unclassified，reason 欠具体）
   [/context.length.exceeded|request_too_large|input.exceeds.the.maximum.number.of.tokens|input.token.count.exceeds|input.is.too.long|maximum.context.length|too.many.tokens|token.limit|context.window|reduce.the.length|prompt.is.too.long|prompt.exceeds.max.length|max_model_len/, "context_overflow"],
+  // ★ 2026-12 R14（hermes `5a501e5eeb2`）：逐 provider 输入溢出措辞（DeepInfra /
+  //   HF TGI / DashScope / SiliconFlow）——与 classifier CONTEXT_OVERFLOW_PATTERNS
+  //   同源；422 路由（TGI 校验错）经 4xx 泛化兜底也能拿到 context_overflow 而非 format。
+  [isInputOverflowText, "context_overflow"],
   // 图片过大（hermes `_IMAGE_TOO_LARGE_PATTERNS`）
   [/image.exceeds|image.too.large|image_too_large|image.size.exceeds|image.dimensions.exceed/, "image_too_large"],
   // 请求体过大
@@ -609,6 +689,9 @@ const MESSAGE_RULES: readonly MessageRule[] = [
   [/rate.limit|too.many.requests|throttl|requests.too.frequent|resource.exhausted|try.again.in|please.retry.after|please.wait|retry.after|quota.exceeded/, "rate_limit"],
   // 认证（★ 补 authentication——classifier 的 AUTH_PATTERNS 有 /authentication/i，
   //   本表缺席会让 "authentication failed" 判 unclassified）
+  // ★ 2026-12 R14：先走逐 provider 无效-key 表（hermes `_400_AUTH_PATTERNS`）——
+  //   "API key not valid"/"No connected db" 等措辞被通用正则漏掉。
+  [isAuth400Text, "auth"],
   [/invalid.api.key|unauthorized|auth.failed|authentication|incorrect.api.key|not.authorized|access.denied|permission.denied|token.expired|token.revoked/, "auth"],
   // 计费（★ 补 free.trial / plan.limit——classifier 的 BILLING_PATTERNS 有对应项）
   [/billing|insufficient.quota|insufficient_quota|account.*balance|payment|credit|usage.limit|subscription|insufficient.credits|credits.exhausted|out.of.funds|balance.depleted|free.trial|plan.limit/, "billing"],

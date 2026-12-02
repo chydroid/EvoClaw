@@ -726,6 +726,23 @@ describe("★ 跨模块同判门禁：classifyLLMError.reason === resolveFailove
     [503, "Service Unavailable", "overloaded"],
     [504, "Gateway Timeout", "timeout"],
     [529, "at capacity", "overloaded"],
+    // ── ★ 2026-12 R14（hermes `5a501e5eeb2` 4xx 措辞族）──
+    // 400 上的逐 provider 无效-key 措辞 → auth（轮换凭证 + 换人，非 format_error abort）
+    [400, "Incorrect API key provided", "auth"],
+    [400, "API key not valid", "auth"],
+    [400, "No connected db.", "auth"],
+    [400, "No api key passed in.", "auth"],
+    // 输入溢出逐 provider 措辞（DeepInfra/TGI/DashScope/SiliconFlow/Together）
+    // → context_overflow（压缩恢复路径，非 4xx 泛化 format_error）
+    [400, "requested input length 135000 exceeds maximum input length 131072", "context_overflow"],
+    [422, "`inputs` tokens + `max_new_tokens` must be <= 32768", "context_overflow"],
+    [422, "`inputs` must have less than 131072 tokens", "context_overflow"],
+    [400, "Range of input length should be [1, 129024]", "context_overflow"],
+    [400, "length of prompt_tokens (51353) must be less than max_seq_len (32768)", "context_overflow"],
+    [400, "Input length 131393 exceeds the maximum allowed input length of 131040 tokens", "context_overflow"],
+    // 无状态码路径：同一措辞表经 MESSAGE_RULES 放行
+    [undefined, "Incorrect API key provided", "auth"],
+    [undefined, "Range of input length should be [1, 129024]", "context_overflow"],
     [undefined, "context length exceeded", "context_overflow"],
     [undefined, "invalid api key", "auth"],
     [undefined, "your request was rejected as a result of our safety system", "content_policy_blocked"],
