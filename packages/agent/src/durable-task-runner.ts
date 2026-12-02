@@ -21,6 +21,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as crypto from "crypto";
+import { hasExplicitUnfinishedWork } from "./unfinished-work";
 
 export type DurableTaskStatus =
   | "running" // 续跑进行中
@@ -57,6 +58,16 @@ export type ResumeDriver = (task: DurableTask) => Promise<string>;
 export type DeliverFn = (sessionId: string, event: string, payload: Record<string, unknown>) => void;
 
 const TASKS_FILE = "index.json";
+
+/**
+ * 最终回复明确自述「仍有剩余工作」时，后台续跑的最大尝试次数。
+ *
+ * v39 T3 实证：模型在兜底总结里写「README.md 尚未创建 / 剩余工作…」，旧实现
+ * 仍把 durable 任务标记 completed——用户拿到假完成态，且 harness 的延迟核验
+ * 只能看着一个「已完成」但交付物缺失的任务。明确自述未完成时视为**未完成**：
+ * 未用尽次数则重新入队续跑（新一轮有独立轮次/预算），用尽后才 fail（如实告知）。
+ */
+export const MAX_INCOMPLETE_RESUME_ATTEMPTS = 3;
 
 export class DurableTaskRunner {
   private tasks = new Map<string, DurableTask>();
@@ -244,6 +255,20 @@ export class DurableTaskRunner {
     this.bumpResumeCount(id);
     try {
       const reply = await this.resumeDriver(task);
+      // 完成判定 fail-closed：模型自己说「尚未创建 / 还没做 / 仍在进行」，就不能把
+      // 任务标记 completed。未用尽续跑次数时重新入队（新一轮有独立轮次与预算），
+      // 用尽后才 fail——宁可如实失败，也不能交付假完成态。
+      if (hasExplicitUnfinishedWork(reply)) {
+        if ((task.resumeCount ?? 0) < MAX_INCOMPLETE_RESUME_ATTEMPTS) {
+          this.appendProgress(id, "最终回复自述仍有剩余工作，自动重新续跑");
+          this.pause(id);
+          // resume() 的 finally 会先清理 activeResume，延迟到下一拍再续跑
+          setTimeout(() => { void this.resume(id); }, 50);
+          return;
+        }
+        this.fail(id, "任务未完成：模型最终回复自述仍有剩余工作（已用尽自动续跑次数）");
+        return;
+      }
       this.complete(id, reply);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

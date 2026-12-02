@@ -86,6 +86,9 @@ test-*.mjs
 !scripts/test-v35-lib.mjs
 !scripts/test-v35-tasks.mjs
 !scripts/test-v35-golden.mjs
+# v39 参考实现（随 runner 一并入库，2026-12-02）
+!scripts/test-sim-tasks-v39.mjs
+!scripts/test-v39-lib.mjs
 test-*.json
 *-report.json
 *-report.html

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { hasUnfinishedWorkMarker } from "./unfinished-work";
+import { hasExplicitUnfinishedWork, hasUnfinishedWorkMarker } from "./unfinished-work";
 
 describe("hasUnfinishedWorkMarker — v28 进度报告式收尾", () => {
   it("★ T1 原话：『还在进行中 / 还没到最后一步 / 还没做』", () => {
@@ -39,5 +39,32 @@ describe("hasUnfinishedWorkMarker — v28 进度报告式收尾", () => {
     expect(hasUnfinishedWorkMarker("")).toBe(false);
     expect(hasUnfinishedWorkMarker(null)).toBe(false);
     expect(hasUnfinishedWorkMarker(undefined)).toBe(false);
+  });
+});
+
+describe("hasExplicitUnfinishedWork — durable 完成判定只认未完成状态", () => {
+  it.each([
+    "README.md 尚未创建，需补写",
+    "自测还没跑通",
+    "任务仍在进行中",
+    "尚未执行 CLI 生成 report.json",
+  ])("明确剩余工作 → true：%s", (text) => {
+    expect(hasExplicitUnfinishedWork(text)).toBe(true);
+  });
+
+  it.each([
+    // 计划式收尾可能是给用户的建议，不能据此反复重跑 durable 任务
+    "下一步：运行 npm test 验证",
+    "接下来：补全测试",
+    "✅ 全部完成，12 项测试全绿。",
+    "剩余工作：无。",
+  ])("计划/完成类表述 → false：%s", (text) => {
+    expect(hasExplicitUnfinishedWork(text)).toBe(false);
+  });
+
+  it("空文本 / null 安全", () => {
+    expect(hasExplicitUnfinishedWork("")).toBe(false);
+    expect(hasExplicitUnfinishedWork(null)).toBe(false);
+    expect(hasExplicitUnfinishedWork(undefined)).toBe(false);
   });
 });

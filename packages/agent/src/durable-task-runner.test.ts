@@ -20,6 +20,7 @@ import {
   DurableTaskRunner,
   getDurableTaskRunner,
   resetDurableTaskRunner,
+  MAX_INCOMPLETE_RESUME_ATTEMPTS,
 } from "./durable-task-runner";
 
 function mkTempDir(): string {
@@ -101,6 +102,50 @@ describe("DurableTaskRunner — 持久化与状态机", () => {
     expect(runner.get(t.id)?.status).toBe("failed");
     expect(runner.get(t.id)?.error).toBe("boom");
     expect(events).toContain("durable_task_failed");
+  });
+
+  it("★ v39：最终回复自述『尚未创建』→ 不标 completed，自动重新续跑", async () => {
+    const runner = new DurableTaskRunner(dir);
+    let calls = 0;
+    const events: string[] = [];
+    runner.setDeliver((_sid, ev) => events.push(ev));
+    runner.setResumeDriver(async () => {
+      calls++;
+      return calls === 1 ? "README.md 尚未创建，需补写" : "全部完成";
+    });
+    const t = runner.create("长任务", "sess-1", "web-ui");
+    await runner.resume(t.id);
+    // 第一次回复自述未完成：任务回到 paused，等待下一次续跑
+    expect(runner.get(t.id)?.status).toBe("paused");
+    expect(calls).toBe(1);
+    expect(events).not.toContain("durable_task_completed");
+
+    for (let i = 0; i < 100 && runner.get(t.id)?.status !== "completed"; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(runner.get(t.id)?.status).toBe("completed");
+    expect(runner.get(t.id)?.finalReply).toBe("全部完成");
+    expect(calls).toBe(2);
+    expect(events).toContain("durable_task_completed");
+  });
+
+  it("★ v39：始终自述未完成 → 用尽续跑次数后 failed（不交付假完成态）", async () => {
+    const runner = new DurableTaskRunner(dir);
+    let calls = 0;
+    runner.setResumeDriver(async () => {
+      calls++;
+      return "任务还没做完";
+    });
+    const t = runner.create("永远做不完的任务", "sess-1", "web-ui");
+    await runner.resume(t.id);
+    for (let i = 0; i < 200; i++) {
+      const st = runner.get(t.id)?.status;
+      if (st === "failed" || st === "completed") break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(runner.get(t.id)?.status).toBe("failed");
+    expect(runner.get(t.id)?.error).toContain("未完成");
+    expect(calls).toBe(MAX_INCOMPLETE_RESUME_ATTEMPTS);
   });
 
   it("cancel 取消任务并投递 durable_task_cancelled（终态不可再续跑）", async () => {

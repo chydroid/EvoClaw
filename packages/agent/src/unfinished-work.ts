@@ -23,21 +23,47 @@ const WORK_VERBS =
 const PLAN_VERBS =
   "修正|修复|运行|执行|生成|测试|验证|重跑|补齐|补全|完成|继续|编写|创建|更新|调整|对齐|跑通|落盘|写入|产出|交付";
 
-export const UNFINISHED_WORK_PATTERNS: readonly RegExp[] = [
-  // 「尚未执行 / 尚未向主人汇报 / 还未运行」——(?:向…)? 容纳「尚未向用户汇报」
+/**
+ * 「明确自述仍有剩余工作」的模式——只认**未完成状态**（尚未创建/还没做/仍在进行），
+ * 不认「下一步：…」这类计划式收尾。
+ *
+ * 用途：持久化任务（durable）的**完成判定**。后台续跑结束后若最终回复明确说
+ * 「README 尚未创建」却把任务标记 completed，用户拿到的是假完成态（v39 T3 实证）。
+ * 计划式「下一步：运行测试」可能是给用户的建议而非模型待办，不能据此无限重跑，
+ * 故完成判定只取本组；轮内自动续跑仍用完整的 UNFINISHED_WORK_PATTERNS。
+ */
+const EXPLICIT_UNFINISHED_PATTERNS: readonly RegExp[] = [
+  // 「尚未执行 / 尚未向主人汇报 / 还未运行」
   new RegExp(`(?:还|尚)未\\s*(?:向[^。\\n]{0,12}?)?\\s*(?:${WORK_VERBS})`),
   // 「还没做 / 还没跑 / 还没写 / 还没开始」
   new RegExp(`还没\\s*(?:做|跑|改|写|开始|${WORK_VERBS})`),
   // 「还没到最后一步 / 还在进行中」
   /(?:还|尚)没\s*到(?:最后一步|最终)|还在进行中|仍在进行/,
+];
+
+const PLAN_UNFINISHED_PATTERNS: readonly RegExp[] = [
   // 「下一步：修正 …」——冒号后必须是动作词，排除「下一步建议：…」这类给用户的建议
   new RegExp(`(?:下一步|接下来|后续)\\s*[:：]\\s*(?:${PLAN_VERBS})`),
   // 「我先把剩下的全部跑完再给你最终汇报」
   /先把[^。\n]{0,30}?(?:跑完|做完|写完|改完|修完|跑通|完成|补全)[^。\n]{0,20}?(?:再|然后|之后)/,
+];
+
+export const UNFINISHED_WORK_PATTERNS: readonly RegExp[] = [
+  ...EXPLICIT_UNFINISHED_PATTERNS,
+  ...PLAN_UNFINISHED_PATTERNS,
 ] as const;
 
 /** 文本是否包含「尚未完成」的自我陈述标记 */
 export function hasUnfinishedWorkMarker(text: string | null | undefined): boolean {
   if (!text) return false;
   return UNFINISHED_WORK_PATTERNS.some((re) => re.test(text));
+}
+
+/**
+ * 文本是否**明确**自述仍有剩余工作（只认未完成状态，不含计划式收尾）。
+ * 用于 durable 任务的完成判定：明确自述未完成时不得标记 completed。
+ */
+export function hasExplicitUnfinishedWork(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return EXPLICIT_UNFINISHED_PATTERNS.some((re) => re.test(text));
 }

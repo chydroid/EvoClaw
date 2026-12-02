@@ -9429,6 +9429,50 @@ if (deps.contextPruningManager && !prunerNoop) {
           } catch {
             finalReply = "工具已执行完毕，但未能生成总结回复。";
           }
+
+          // ── v39 T3：末轮兜底总结自述「仍未完成」时不得当作最终答复 ──
+          // 事故：后台续跑在最后一轮走总结兜底，总结明确写「README.md 尚未创建 /
+          // 剩余工作…」，DurableTaskRunner 仍把任务标记 completed，用户拿到假完成态。
+          // 总结调用没有工具权限，接受它就等于让任务带着未完成交付结束。token 预算
+          // 仍有 ≥10% 余量时一次性展轮，回灌续跑指令让模型真正把剩余工作做完
+          // （与上方末轮宽限同源，alreadyGranted 保证每 turn 只展一次）。
+          if (finalReply) {
+            const summaryPremature = detectPrematureStop(finalReply, { toolCallsThisRound: false });
+            if (
+              summaryPremature &&
+              shouldGrantFinalRoundContinuation({
+                atFinalRound: true,
+                premature: summaryPremature,
+                alreadyGranted: finalRoundContinuationGranted,
+                autoContinueCount,
+                maxAutoContinue: MAX_AUTO_CONTINUE,
+                tokensUsed: totalTokensUsed,
+                tokenBudget: TOKEN_BUDGET,
+              })
+            ) {
+              finalRoundContinuationGranted = true;
+              autoContinueCount++;
+              roundLimit += FINAL_ROUND_CONTINUATION_EXTENSION;
+              asyncLog(
+                `[AgentModelExecutor] End-of-budget summary reports unfinished work (${summaryPremature}); extending round limit by ${FINAL_ROUND_CONTINUATION_EXTENSION} (now ${roundLimit}) for session "${sessionId}"\n`,
+              );
+              onProgress?.({
+                type: "auto_continue",
+                phase: "thinking",
+                detail: `检测到任务未完成（${summaryPremature}），自动继续执行（${autoContinueCount}/${MAX_AUTO_CONTINUE}）…`,
+                progress: Math.min(30 + round * 3, 90),
+                thinkingSteps: trace.toJSON(),
+              });
+              lastReplyBackup = finalReply;
+              pendingTransient.push({
+                role: "user",
+                content: buildContinuationDirective({ kind: summaryPremature, userMessage: message }),
+              });
+              finalReply = "";
+              finalReplyRound = -1;
+              continue;
+            }
+          }
         }
       }
 
