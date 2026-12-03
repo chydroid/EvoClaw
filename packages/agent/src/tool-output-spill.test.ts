@@ -13,6 +13,7 @@ import {
   truncationNotice,
   truncateExecJson,
   truncateHeadTail,
+  sweepToolSpillFiles,
   wrapLongLines,
 } from "./tool-output-spill";
 
@@ -190,5 +191,47 @@ describe("sanitizeExecResult", () => {
     expect(out).not.toBe(input);
     expect(input.output.length).toBe(100000);
     expect(input).not.toHaveProperty("full_output_path");
+  });
+});
+
+describe("sweepToolSpillFiles（★ 2026-12 R16 hermes 7 天清扫对位）", () => {
+  let dir: string;
+
+  afterEach(() => {
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    dir = "";
+    // 各用例独立 mkdtemp 目录，节流互不干扰
+  });
+
+  function mk(file: string, ageMs: number) {
+    const p = path.join(dir, file);
+    fs.writeFileSync(p, "x");
+    const t = new Date(Date.now() - ageMs);
+    fs.utimesSync(p, t, t);
+    return p;
+  }
+
+  it("删除过期普通文件，保留新文件", () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "sweep-test-"));
+    const old = mk("old.log", 8 * 24 * 60 * 60 * 1000);
+    const fresh = mk("fresh.log", 60_000);
+    const removed = sweepToolSpillFiles(dir, 7 * 24 * 60 * 60 * 1000);
+    expect(removed).toBe(1);
+    expect(fs.existsSync(old)).toBe(false);
+    expect(fs.existsSync(fresh)).toBe(true);
+  });
+
+  it("目录缺失返回 0 且不抛错（hermes is_dir() guard 对位）", () => {
+    expect(sweepToolSpillFiles("/nonexistent-dir-r16", 1000)).toBe(0);
+  });
+
+  it("指向目录的 symlink 保留（只删普通文件）", () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "sweep-sym-"));
+    const sub = path.join(dir, "subdir");
+    fs.mkdirSync(sub);
+    fs.utimesSync(sub, new Date(Date.now() - 9 * 86400_000), new Date(Date.now() - 9 * 86400_000));
+    fs.symlinkSync(sub, path.join(dir, "link.log"));
+    expect(sweepToolSpillFiles(dir, 7 * 86400_000)).toBe(0);
+    expect(fs.existsSync(sub)).toBe(true);
   });
 });

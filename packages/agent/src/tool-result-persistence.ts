@@ -146,6 +146,15 @@ const PERSISTED_OUTPUT_TAG = "<persisted-output>";
 const PERSISTED_OUTPUT_END_TAG = "</persisted-output>";
 const STORAGE_DIR_NAME = "evoclaw-results";
 
+/**
+ * ★ 2026-12 R16（hermes spillover retention 对位）：持久化结果档案保留 7 天。
+ * hermes 侧 = 会话保留窗口（默认 90 天，24h 地板）；EvoClaw 持久化目录在
+ * 系统 temp，按 7 天归档口径（与 tool-spill SPILL_MAX_AGE_MS 同值）。
+ */
+const RESULTS_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** 每进程清扫节流窗口（5 分钟，R16） */
+let lastResultsSweepAt = 0;
+
 // ── 工具函数 ────────────────────────────────────────────────────────────────
 
 /**
@@ -382,6 +391,10 @@ export class ToolResultPersistenceManager {
     this.stats.maybePersistCalls++;
     this.stats.totalChars += content.length;
 
+    // ★ 2026-12 R16（hermes spillover 7 天清扫对位）：写入前轻量清扫过期档案
+    // （5 分钟/进程节流，best-effort；过期指针读回由调用方 ENOENT 兜底）。
+    this.cleanupOldResults(RESULTS_MAX_AGE_MS);
+
     // 不超过阈值，直接返回
     if (threshold === Infinity || content.length <= threshold) {
       this.turnResults.push({ toolCallId, content, size: content.length, persisted: false });
@@ -500,18 +513,23 @@ export class ToolResultPersistenceManager {
   /**
    * 清理过期的持久化文件。
    * 借鉴 hermes-agent 的清理逻辑：删除超过 maxAgeMs 的文件。
+   * ★ 2026-12 R16（hermes `unlink_files_older_than` 语义）：只删普通文件，
+   * 目录/单条目失败静默跳过；节流 5 分钟/进程。
    */
   cleanupOldResults(maxAgeMs: number = 3600_000): number {
+    const now = Date.now();
+    if (now - lastResultsSweepAt < 300_000) return 0;
+    lastResultsSweepAt = now;
     let cleaned = 0;
     try {
       if (!existsSync(this.storageDir)) return 0;
-      const { readdirSync, unlinkSync } = require("fs") as typeof import("fs");
-      const now = Date.now();
+      const { readdirSync, unlinkSync, lstatSync } = require("fs") as typeof import("fs");
       for (const file of readdirSync(this.storageDir)) {
         const filePath = join(this.storageDir, file);
         try {
-          const stat = statSync(filePath);
-          if (now - stat.mtimeMs > maxAgeMs) {
+          const st = lstatSync(filePath);
+          // 只删普通文件（symlink/FIFO/目录保留，hermes 同款）
+          if (st.isFile() && now - st.mtimeMs > maxAgeMs) {
             unlinkSync(filePath);
             cleaned++;
           }

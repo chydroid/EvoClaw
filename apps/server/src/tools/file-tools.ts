@@ -960,13 +960,28 @@ export function registerFileTools(
         //   在报错里附上两个根目录的绝对路径，让模型能自行推导正确路径。
         const message = err instanceof Error ? err.message : String(err);
         if (message.includes("ENOENT") || message.includes("no such file")) {
+          // ★ 2026-12 R16（hermes expired_archive_fields 对位）：路径命中持久化
+          //   结果/spill 档案模式（tmp 下 evoclaw-results / tool-spill / spill 后缀）
+          //   且缺失 → 归因为「档案已过期」，避免模型把清扫误当路径打错。
+          const isArchivePath =
+            /(?:evoclaw-results|tool-spill)[/\\]|[\\/]spill[/\\/]/i.test(resolvedPath) ||
+            /evoclaw-results|tool-spill/i.test(filePath);
           return {
             success: false,
             error: message,
-            hint:
-              `文件不存在。相对路径以 workspace 根为基准解析：${resolveWorkspaceBase()}；` +
-              `沙箱根（仓库根）：${fsBase}；本次调用被解析为：${resolvedPath}。` +
-              `如需访问仓库源码，请用工作区切换工具把工作区切到仓库根，或改用真实存在的相对路径。`,
+            ...(isArchivePath
+              ? {
+                  expired: true,
+                  hint:
+                    `这是一个持久化的工具结果/spill 档案，已被 7 天清扫删除（或会话归档时一并清理）——全文不可恢复。` +
+                    `不要重发该路径；如需要其中的信息，请重新执行产生它的那次工具调用（注意它当时可能已生效），或直接检查当前状态。`,
+                }
+              : {
+                  hint:
+                    `文件不存在。相对路径以 workspace 根为基准解析：${resolveWorkspaceBase()}；` +
+                    `沙箱根（仓库根）：${fsBase}；本次调用被解析为：${resolvedPath}。` +
+                    `如需访问仓库源码，请用工作区切换工具把工作区切到仓库根，或改用真实存在的相对路径。`,
+                }),
           };
         }
         throw err;

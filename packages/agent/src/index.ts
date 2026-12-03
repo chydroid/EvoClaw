@@ -869,3 +869,4 @@ export type {
   DiagnosticChecker,
   DiagnosticSeverity,
 } from "./lsp-verdicts";
+export { sweepToolSpillFiles, SPILL_MAX_AGE_MS } from "./tool-output-spill";
