@@ -83,6 +83,7 @@ export {
   stripAnsi,
   normalizeCommand,
   checkHardline,
+  checkHardlineCore,
   checkDangerous,
   checkAllCommandGuards,
   HARDLINE_PATTERNS,

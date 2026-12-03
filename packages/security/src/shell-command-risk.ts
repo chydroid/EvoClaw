@@ -29,7 +29,7 @@
  *   `for` 循环里的 `$(wc -c < "$f")` 全部误杀（v32/v33 压测 5 次，每次白烧一轮）。
  */
 
-import { checkHardline, normalizeCommand } from "./command-guard";
+import { checkHardlineCore, normalizeCommand } from "./command-guard";
 
 export type ShellRiskLevel = "safe" | "caution" | "critical" | "blocked";
 
@@ -274,7 +274,10 @@ export function assessShellCommand(command: string): ShellRiskAssessment {
   // 硬线地板（hermes approval_floors 语义）：任何安全等级都硬拦，不接受审批。
   // _CMDPOS 把行首、`;`、`&`、`|`、换行、`$(`、反引号都当作命令起始位置，
   // 所以 `ls\nrm -rf /`、`$(rm -rf /)` 依然命中，而引号里的同名文本是数据。
-  const hardline = checkHardline(normalized);
+  // 锚定规则（系统动词族）额外跑地板投影变体（wrapper 剥离 / 重定向空白化 /
+  // 载体抽离）——投影必须读**原始命令**（cmd）而非掩码后的 visible：
+  // `sh -c "reboot"` 的引号载荷在掩码里是数据，只有原文里 shell 才真正执行它。
+  const hardline = checkHardlineCore(normalized, cmd);
   const hardlineReason = hardline.blocked ? hardline.reason : undefined;
   const floor = hardlineReason ? { hardlineReason } : {};
 

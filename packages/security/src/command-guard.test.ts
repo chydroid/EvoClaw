@@ -222,6 +222,81 @@ describe("command-guard > checkHardline", () => {
     const result = checkHardline("\x1b[31mrm\x1b[0m -rf /");
     expect(result.normalizedCommand).toBe("rm -rf /");
   });
+
+  // ── 地板投影族（hermes alignment round15，端口 b2a9525 #131563/#131590）──
+  // 包装器前缀把系统动词藏到 _CMDPOS 锚点之后；地板投影（wrapper 剥离 +
+  // 重定向空白化 + 载体抽离）把它们放回锚点。
+
+  it.each([
+    "timeout 1 shutdown now",
+    "nice shutdown now",
+    "stdbuf -o0 shutdown now",
+    "prlimit --nproc=64 shutdown now",
+    "prlimit --output RESOURCE shutdown now",
+    "flock /tmp/hermes.lock shutdown now",
+    "flock -- /tmp/hermes.lock shutdown now",
+    "flock -n -- /tmp/hermes.lock shutdown now",
+    "unbuffer shutdown now",
+    "xargs shutdown now",
+    "command shutdown now",
+    "builtin shutdown now",
+    "eval shutdown now",
+    "screen shutdown now",
+    "nohup timeout 1 shutdown now",
+    "sudo -u alice shutdown now",
+    "env -i shutdown now",
+    "timeout -s KILL 5 reboot",
+    "ls; timeout 5 mkfs.ext4 /dev/sda1",
+    "timeout 30 rm -rf /",
+    "2>/dev/null reboot",
+    "busybox reboot",
+    "env -S \"reboot\"",
+    "su -c \"shutdown\"",
+  ])("包装器/重定向/载体包裹的系统动词命中硬线地板：$cmd", (cmd) => {
+    expect(checkHardline(cmd).blocked).toBe(true);
+  });
+
+  it("阻止 sh -c / 引号载体里的系统动词", () => {
+    expect(checkHardline('sh -c "reboot"').blocked).toBe(true);
+    expect(checkHardline('bash -c "shutdown -h now"').blocked).toBe(true);
+    expect(checkHardline('eval "reboot"').blocked).toBe(true);
+  });
+
+  it.each([
+    "timeout 60 curl https://example.com/big.tar.gz -o /tmp/x",
+    "nice -n 10 make build",
+    "stdbuf -oL grep -r pattern logs/",
+    "flock /tmp/hermes.lock python backup.py",
+    "grep timeout /var/log/syslog",
+    "screen -r reboot",
+    "screen -x reboot",
+    "screen -list reboot",
+    "screen -ls reboot",
+    "screen -wipe reboot",
+    "screen -dls reboot",
+    "flock -- reboot ls",
+    "flock -n -- reboot ls",
+    "echo reboot",
+    "grep shutdown /var/log/syslog",
+    "rm -rf /tmp/safe-dir",
+    "curl -rf /",
+  ])("包装器的良性/数据形态不命中硬线地板：$cmd", (cmd) => {
+    expect(checkHardline(cmd).blocked).toBe(false);
+  });
+
+  it("包装器 option 的操作数不当成程序（timeout -s KILL 5 / flock 锁文件）", () => {
+    // option 吞掉的操作数之后才是真正的程序：良性命令保持安静
+    expect(checkHardline("timeout -s KILL 5 curl https://example.com/x -o /tmp/x").blocked).toBe(false);
+    // 但同一语法裹着系统动词时必须命中
+    expect(checkHardline("timeout -s KILL 5 shutdown now").blocked).toBe(true);
+  });
+
+  it("地板投影不破坏既有归一化混淆防护", () => {
+    expect(checkHardline("\x1b[31mshutdown\x1b[0m -h now").blocked).toBe(true);
+    // 反斜杠剥离后 `reboot` 落回命令位 → 命中
+    expect(checkHardline("\\reboot").blocked).toBe(true);
+    expect(checkHardline("r\\eboot").blocked).toBe(true);
+  });
 });
 
 describe("command-guard > ENV_VAR_NAME_DENYLIST", () => {

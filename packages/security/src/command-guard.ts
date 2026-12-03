@@ -103,6 +103,15 @@ export interface HardlinePattern {
   pattern: RegExp;
   /** 人类可读的阻止原因 */
   reason: string;
+  /**
+   * 该规则以 `_CMDPOS` 命令位置锚点开头（系统动词族：shutdown / reboot /
+   * init / systemctl / telinit）。锚定规则只对「命令起始位置」的动词生效，
+   * 所以 wrapper 前缀（`flock /lock shutdown`）、重定向（`2>/dev/null reboot`）、
+   * 引号载体（`sh -c "reboot"`）会把它藏起来——需要 `hardlineFloorVariants`
+   * 的投影补齐。非锚定规则（rm / mkfs / dd / kill / fork bomb）在任何前缀后
+   * 都会命中，无需投影，故省略此标记。
+   */
+  anchored?: boolean;
 }
 
 /**
@@ -178,20 +187,623 @@ export const HARDLINE_PATTERNS: HardlinePattern[] = [
   {
     pattern: new RegExp(_CMDPOS + "(shutdown|reboot|halt|poweroff)\\b", "i"),
     reason: "system shutdown/reboot",
+    anchored: true,
   },
   {
     pattern: new RegExp(_CMDPOS + "init\\s+[06]\\b", "i"),
     reason: "init 0/6 (shutdown/reboot)",
+    anchored: true,
   },
   {
     pattern: new RegExp(_CMDPOS + "systemctl\\s+(poweroff|reboot|halt|kexec)\\b", "i"),
     reason: "systemctl poweroff/reboot",
+    anchored: true,
   },
   {
     pattern: new RegExp(_CMDPOS + "telinit\\s+[06]\\b", "i"),
     reason: "telinit 0/6 (shutdown/reboot)",
+    anchored: true,
   },
 ];
+
+// ── Hardline 地板投影（wrapper / 载体 / 重定向 绕过族） ───────
+//
+// 端口自 hermes `approval/detection/wrappers.py`（commit b2a9525，#131563/#131590）
+// 与 `patterns.py` 的 `_iter_shell_command_starts` / `_read_shell_word` 原语。
+//
+// 背景：`_CMDPOS` 锚定规则只认「行首 / `;`/`&`/`|` 后 / 子 shell 开头」的命令位。
+// 一批 exec 包装器 / 重定向 / 引号载体把系统动词藏在这些锚点之后，旧实现一律
+// 放行为「需审批」而非「无条件硬拦」，甚至把 `2>/dev/null reboot`、`screen -r reboot`
+// 这类**纯数据**误判为需审批（无命令位置锚定的散文误命中，v36 同族陷阱）。
+//
+// 做法：把命令投影成若干「地板变体」，只对**锚定规则**跑这些变体：
+//   1. 剥前导 exec 包装器链（sudo/doas/env/exec/nohup/setsid/time/nice/…/flock/…）——
+//      逐包装器解析各自的 option 语法，option 的操作数绝不当成程序
+//      （`timeout -s KILL 5 reboot`、`flock /tmp/x.lock reboot`）。
+//   2. 空白化前导重定向（`2>/dev/null`、`&>log`）——shell 照跑下一个词。
+//   3. 抽离 shell 载体字面载荷（`sh -c "…"` / `env -S '…'` / `su/runuser -c "…"` /
+//      `eval "…"` / `busybox|toybox <applet> …`）作为独立命令再扫一遍。
+//   4. 引号包裹的路径操作数去引号（`rm -rf "/"`）。
+// 这些是「进程内地板」的启发式加固，不是安全边界（hermes 同款定位）。
+
+/** 包装器词集合：前导这些词时，shell 仍会执行其后真正的程序。 */
+const _WRAPPER_WORDS: ReadonlySet<string> = new Set([
+  "sudo", "doas", "env", "exec", "nohup", "setsid", "time",
+  "command", "builtin", "nice", "ionice", "stdbuf", "timeout", "xargs",
+  "prlimit", "flock", "unbuffer", "screen",
+]);
+
+/** 多调用词：程序是 argv[1] 的 applet（`busybox reboot`）。 */
+const _MULTI_CALL_WORDS: ReadonlySet<string> = new Set(["busybox", "toybox"]);
+
+/** 前导位置参数个数（包装器在读程序前先消费的实参）：flock 先读锁文件。 */
+const _WRAPPER_LEADING_POSITIONALS: Record<string, number> = { flock: 1 };
+
+/** 各包装器的「取下一个词为操作数」的短/长 option（大小写敏感：`sudo -H` vs `sudo -h host`）。 */
+const _WRAPPER_STR_OPERAND: Record<string, ReadonlySet<string>> = {
+  sudo: new Set(["-u", "-g", "-h", "-p", "-U", "-D", "-R", "-T", "-a", "-c", "-r", "-t",
+    "--user", "--group", "--host", "--prompt", "--chdir", "--auth-type", "--login-class",
+    "--role", "--type", "--chroot", "--command-timeout", "--other-user"]),
+  doas: new Set(["-u", "-C"]),
+  env: new Set(["-u", "-C", "-a", "--unset", "--chdir", "--argv0", "--split-string"]),
+  exec: new Set(["-a"]),
+  flock: new Set(["-w", "-E", "--wait", "--timeout", "--conflict-exit-code"]),
+  prlimit: new Set(["-p", "--pid", "-o", "--output"]),
+  screen: new Set(["-S", "-c", "-e", "-h", "-p", "-s", "-t", "-T"]),
+  ionice: new Set(["-c", "-p", "--class", "--pid"]),
+  stdbuf: new Set(["-i", "-o", "-e", "--input", "--output", "--error"]),
+  time: new Set(["-f", "-o", "--format", "--output"]),
+  timeout: new Set(["-s", "-k", "--signal", "--kill-after"]),
+  xargs: new Set(["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s",
+    "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars", "--process-slot-var"]),
+};
+
+/** 各包装器的「取下一个词为数值操作数」的 option。 */
+const _WRAPPER_NUM_OPERAND: Record<string, ReadonlySet<string>> = {
+  sudo: new Set(["-C", "--close-from"]),
+  nice: new Set(["-n", "--adjustment"]),
+  ionice: new Set(["-n", "--classdata"]),
+};
+
+/** 查询/列举模式：这些 option 只是「点名程序」而不运行它（`command -v reboot`、`screen -r name`）。 */
+const _WRAPPER_QUERY_OPTIONS: Record<string, ReadonlySet<string>> = {
+  command: new Set(["-v", "-V"]),
+  ionice: new Set(["-p", "--pid", "--pgid", "--uid"]),
+  screen: new Set(["-r", "-x"]),
+  sudo: new Set(["-l", "--list", "-v", "--validate", "-K", "--remove-timestamp"]),
+};
+
+/** screen 的列表模式（`-ls` / `-list` / `-wipe`，也可拼在无值 flag 之后如 `-dls`）：
+ *  读下一个词作会话名过滤，从不启动程序。 */
+const _SCREEN_LIST_RE = /-(?:(?![ScehpstT])[A-Za-z])*?l[si][A-Za-z]*|-wipe/;
+
+/** GNU timeout 时长词：可带 `+`、十/十六进制/科学计数、`inf`、s/m/h/d 后缀。 */
+const _WRAPPER_DURATION_RE = /^\+?(?:(?i:inf(?:inity)?)|0[xX][0-9a-fA-F]+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)[smhd]?$/;
+
+/** 包装器的数值操作数：纯整数（nice -n、ionice -n、sudo -C）。 */
+const _WRAPPER_NUMBER_RE = /^[+-]?\d+$/;
+
+/** 环境赋值词（`VAR=1`、`VAR=1 nice reboot`）。 */
+const _ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=.*$/;
+
+/** 前导重定向子句的操作符部分：`>` / `>>` / `<` / `<>` / `>&` / `<&` / `<<<` /
+ *  `&>` / fd 前缀（`2>`、`3<`，数字须紧贴操作符）。**不含目标词**——目标词由
+ *  调用方按 shell 词法（`_readShellWord`）读，引号目标才不会被误吞/漏读。
+ *  heredoc 与进程替换不算。数字作前导位置实参（如 `flock 5 lock`）时其后是
+ *  空白而非操作符，不会被误判为重定向。 */
+const _LEADING_REDIRECT_RE = /^\s*(?:\d[<>]|&>|(?:\d)?(?:>>|>&|<>|<&|<<<|<|>))(?![<(])/;
+
+/** 载体（sh -c / env -S / su -c …）的载荷扫描深度上限，防二次方展开。 */
+const _MAX_CARRIER_DEPTH = 3;
+
+/** 读一个 shell 词：返回 [词首偏移, 词尾偏移, 词文本]。不执行任何展开。
+ *  引号/转义/`$()`/反引号作为数据保持原样；`&`/`|`/`;`/`<`/`>`/换行是词边界。
+ *  对齐 hermes `_read_shell_word`。 */
+function _readShellWord(command: string, pos: number): [number, number, string] {
+  let i = pos;
+  while (i < command.length && /\s/.test(command[i])) i++;
+  const start = i;
+  let inSingle = false;
+  let inDouble = false;
+  while (i < command.length) {
+    const c = command[i];
+    if (inSingle) {
+      if (c === "'") inSingle = false;
+    } else if (inDouble) {
+      if (c === '"') inDouble = false;
+      else if (c === "\\" && i + 1 < command.length) i++; // 双引号内转义
+    } else {
+      if (c === "\\") { i += 2; continue; }
+      else if (c === "'") inSingle = true;
+      else if (c === '"') inDouble = true;
+      else if (c === " " || c === "\t" || c === "\n" || c === ";" || c === "&" || c === "|" || c === "<" || c === ">" || c === ")") break;
+      else if (c === "`" || (c === "$" && command[i + 1] === "(")) {
+        // 命令替换 / 反引号内部是独立命令，对「词」而言是边界
+        break;
+      }
+    }
+    i++;
+  }
+  return [start, i, command.slice(start, i)];
+}
+
+/** 去混淆一个 shell 词：折叠引号/转义/简单字面 `$()` 得到检测用词。
+ *  端口 hermes `_deobfuscate_shell_word_for_detection` 的最小忠实子集
+ *  （不解析 shell 参数展开，只处理引号包裹的单个词）。 */
+function _deobfuscateShellWord(word: string): string {
+  let out = "";
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < word.length; i++) {
+    const c = word[i];
+    if (inSingle) {
+      out += c === "'" ? "" : c;
+      if (c === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      out += c === '"' ? "" : c;
+      if (c === '"') inDouble = false;
+      continue;
+    }
+    if (c === "'") { inSingle = true; continue; }
+    if (c === '"') { inDouble = true; continue; }
+    out += c;
+  }
+  return out;
+}
+
+/** 词的去引号程序名（`/sbin/reboot` → `reboot`、`'reboot'` → `reboot`）。 */
+function _baseProgramName(word: string): string {
+  const deob = _deobfuscateShellWord(word);
+  const slash = deob.lastIndexOf("/");
+  return (slash >= 0 ? deob.slice(slash + 1) : deob).toLowerCase();
+}
+
+/** 空白化前导重定向子句（对齐 hermes `_skip_redirects` 的净效果）：
+ *  `2>/dev/null`、`&>log` 等整体替为一个空格，词间相对位置不变。
+ *  重定向目标词按 shell 词法读（引号内不截断），绝不吃掉目标后面的词。 */
+function _blankLeadingRedirects(command: string): string {
+  let out = "";
+  let i = 0;
+  while (i < command.length) {
+    const rest = command.slice(i);
+    const m = _LEADING_REDIRECT_RE.exec(rest);
+    if (m && m.index === 0) {
+      const target = _readShellWord(command, i + m[0].length);
+      out += " ";
+      i = target[1];
+      continue;
+    }
+    out += command[i];
+    i++;
+  }
+  return out;
+}
+
+/**
+ * 剥前导 exec 包装器链，使真正的系统动词落回 `_CMDPOS` 锚点。
+ *
+ * 从 *start*（一个命令起始偏移）起，逐个解析包装器的 option 语法；
+ * 遇到真正的程序（非包装器词）即停，返回程序的起始偏移（*start* 表示无前导包装器）。
+ * 对齐 hermes `_wrapper_prefix_end`：option 的操作数绝不当成程序
+ * （`timeout -s KILL 5 reboot`、`flock /tmp/x.lock reboot`），前导重定向
+ * 被跳过（`2>/dev/null reboot`）。
+ */
+function _wrapperPrefixEnd(command: string, start: number): number {
+  let pos = _skipShellWhitespace(command, start);
+  let seenPrefix = false;
+  for (;;) {
+    // 前导重定向：`2>/dev/null reboot` → shell 照跑下一个词
+    const redir = _LEADING_REDIRECT_RE.exec(command.slice(pos));
+    if (redir) {
+      pos = _readShellWord(command, pos + redir[0].length)[1];
+      seenPrefix = true;
+      continue;
+    }
+    const [ws, we, word] = _readShellWord(command, pos);
+    if (ws === we) return start; // 前缀无程序：什么都不执行
+
+    const base = _baseProgramName(word);
+
+    if (_ENV_ASSIGNMENT_RE.test(word)) {
+      // `X=1 nice reboot`：环境赋值仍是包装器链的一部分，shell 会接着跑下一个词
+      pos = we;
+      seenPrefix = true;
+      continue;
+    }
+    if (_MULTI_CALL_WORDS.has(base)) {
+      // `busybox "reboot"`：applet 是 argv[1]；option 在前（`busybox --help`）则无 applet
+      const [nws, nwe, nword] = _readShellWord(command, we);
+      if (nws === nwe || nword.startsWith("-")) return seenPrefix ? ws : start;
+      seenPrefix = true;
+      pos = we;
+      continue;
+    }
+    if (!_WRAPPER_WORDS.has(base)) {
+      return seenPrefix ? ws : start; // 真正的程序开始
+    }
+    // 这是一个包装器词：解析它自己的 option 语法
+    pos = we;
+    seenPrefix = true;
+    let positionals = _WRAPPER_LEADING_POSITIONALS[base] ?? 0;
+    for (;;) {
+      pos = _skipShellWhitespace(command, pos);
+      const redir2 = _LEADING_REDIRECT_RE.exec(command.slice(pos));
+      if (redir2) { pos = _readShellWord(command, pos + redir2[0].length)[1]; continue; }
+      const [ows, owe, oword] = _readShellWord(command, pos);
+      if (ows === owe) return pos; // 无更多词
+      if (oword === "--") {
+        // `--` 结束 option；尚未读够的前导实参（flock 锁文件 / timeout 时长）仍要先消费
+        let p = _skipShellWhitespace(command, owe);
+        for (let k = 0; k < positionals; k++) p = _readShellWord(command, p)[1];
+        if (base === "timeout") {
+          const [_ds, de, dw] = _readShellWord(command, p);
+          if (_WRAPPER_DURATION_RE.test(dw)) p = de;
+        }
+        return p;
+      }
+      if (oword.startsWith("-") && oword !== "-") {
+        const kind = _wrapperOptionKind(base, oword);
+        if (kind === "query") return start; // 查询/列举模式不启动程序（`command -v`、`screen -list`…）
+        if (kind === "str" || kind === "num") {
+          if (oword.includes("=")) { pos = owe; continue; } // `--opt=value` 自含操作数
+          const [vws, vwe, value] = _readShellWord(command, owe);
+          if (vws === vwe) return owe; // option 无操作数：包装器在此报错
+          if (kind === "num" && !_WRAPPER_NUMBER_RE.test(value)) return start;
+          pos = vwe;
+          continue;
+        }
+        pos = owe; // 无操作数 flag / attached 值（`-o0`）
+        continue;
+      }
+      // 非 option 词：
+      if (base === "env" && _ENV_ASSIGNMENT_RE.test(oword)) { pos = owe; continue; } // `env X=1 …`
+      // 前导位置实参：flock 锁文件 / timeout 时长（hermes `_is_leading_positional`）
+      if (positionals > 0 || (base === "timeout" && _WRAPPER_DURATION_RE.test(oword))) {
+        positionals = Math.max(positionals - 1, 0);
+        pos = owe;
+        if (positionals === 0) break; // 实参读够，下一个词起继续
+        continue;
+      }
+      break; // 非实参位置：下一个词起继续
+    }
+    // 该包装器的 option / 前导实参读完了；下一个词**仍可能是另一个包装器**
+    // （`nohup timeout 1 shutdown`）——外层循环接着剥，直到遇到真正的程序。
+  }
+}
+
+/** 跳过空白。 */
+function _skipShellWhitespace(command: string, pos: number): number {
+  let i = pos;
+  while (i < command.length && /\s/.test(command[i])) i++;
+  return i;
+}
+
+/** 包装器 option 的类型：`str`（取下一个词为值）/ `num`（取下一个词，须为整数）/ `query`（不启动程序）/ null（无操作数 flag，或值粘在本词内）。
+ *  对齐 hermes `_option_kind` + `_short_bundle` + `_is_query_option`。大小写敏感。
+ *  短 option 簇（`-o0`、`-ul`）走 hermes `_short_bundle`：找第一个「取操作数」的字母，
+ *  其值若粘在本词剩余部分（attached）则无下一个词（返回 null），否则值在下一个词。 */
+function _wrapperOptionKind(base: string, word: string): "str" | "num" | "query" | null {
+  const strSet = _WRAPPER_STR_OPERAND[base];
+  const numSet = _WRAPPER_NUM_OPERAND[base];
+  const querySet = _WRAPPER_QUERY_OPTIONS[base];
+  const bare = word.split("=", 1)[0];
+  if (base === "screen" && _SCREEN_LIST_RE.test(bare)) return "query";
+  if (word.startsWith("--")) {
+    // 长 option：去掉 `=value` 尾巴再查（`=value` 属自含操作数，由调用方先跳）
+    if (querySet?.has(bare)) return "query";
+    if (strSet?.has(bare)) return "str";
+    if (numSet?.has(bare)) return "num";
+    return null;
+  }
+  // 短 option 簇
+  const letters = word.slice(1);
+  for (let idx = 0; idx < letters.length; idx++) {
+    const single = "-" + letters[idx];
+    if (querySet?.has(single)) return "query";
+    const ownsValue = strSet?.has(single) || numSet?.has(single);
+    if (ownsValue) {
+      const attached = letters.slice(idx + 1);
+      if (attached) return null; // 值粘在本词（`-o0`、`-ul`）→ 无下一个词
+      return numSet?.has(single) ? "num" : "str"; // 值在下一个词
+    }
+  }
+  return null;
+}
+
+/** 取 shell 家族 `-c` / `-lc` / `--command` 的命令字符串（getopt 重排，payload 可能在用户名之后）。
+ *  返回值已按 shell 词法去引号（`sh -c "reboot"` → `reboot`）。 */
+function _shellCPayload(args: string[]): string | null {
+  let foundC = false;
+  let inlinePayload: string | null = null;
+  let i = 0;
+  while (i < args.length) {
+    const token = args[i];
+    if (token === "--") { i += 1; break; }
+    if (!token.startsWith("-") && !token.startsWith("+")) break;
+    if (token.startsWith("--")) {
+      const eq = token.indexOf("=");
+      if (eq >= 0 && token.slice(0, eq) === "--command") {
+        foundC = true;
+        inlinePayload = _dequotePayload(token.slice(eq + 1));
+        break;
+      }
+      i += 1;
+      continue;
+    }
+    // 短 option（含 `+` 簇）；bash -o / -O / -u 取下一个词为值
+    const letters = token.slice(1);
+    if (letters.includes("c")) foundC = true;
+    const consumesArg = letters.includes("o") || letters.includes("O") || letters.includes("u");
+    i += 1 + (consumesArg ? 1 : 0);
+  }
+  if (!foundC) return null;
+  if (inlinePayload !== null) return inlinePayload;
+  return i < args.length ? _dequotePayload(args[i]) : null;
+}
+
+/** 取 `env -S '…'` / `--split-string '…'` 的载荷：split string 与后续 argv 合为一条命令。
+ *  `env -S 'echo hi' reboot` 的 `hi reboot` 都是命令的一部分（hermes 同款：
+ *  split string 自带前导 argv）。返回值已去引号。 */
+function _envSplitPayload(args: string[]): string | null {
+  const withArg = new Set(["-u", "-C", "-a"]); // 取值的 env 短 option（-S 单独处理）
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i];
+    if (token === "--") break;
+    const bare = token.split("=", 1)[0];
+    if (token.startsWith("--")) {
+      if (bare === "--split-string") {
+        const eq = token.indexOf("=");
+        const parts: string[] = [];
+        if (eq >= 0) parts.push(token.slice(eq + 1));
+        else i++;
+        for (let j = i + 1; j < args.length; j++) parts.push(args[j]);
+        return _dequotePayload(parts.join(" ")) || null;
+      }
+      continue;
+    }
+    const letters = token.slice(1);
+    for (let k = 0; k < letters.length; k++) {
+      const single = "-" + letters[k];
+      if (single === "-S") {
+        const parts: string[] = [];
+        const attached = letters.slice(k + 1);
+        if (attached) parts.push(attached); // attached 值（`-Sfoo` 的 foo 是 split 内容）
+        else {
+          i++; // -S 的 split string 在下一个词——它本身就是命令文本
+          if (i >= args.length) break;
+          parts.push(args[i]);
+        }
+        for (let j = i + 1; j < args.length; j++) parts.push(args[j]);
+        return _dequotePayload(parts.join(" ")) || null;
+      }
+      if (withArg.has(single)) { i += 1; break; }
+    }
+  }
+  return null;
+}
+
+/** 取 `su|runuser -c "…"` 的载荷（`-c` 可跟在用户名之后）。返回值已去引号。 */
+function _suCommandPayload(args: string[]): string | null {
+  const valueShort = new Set(["s", "g", "G", "w", "u"]); // su 取下一个词为值的短 option
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i];
+    if (token === "--") return null;
+    const bare = token.split("=", 1)[0];
+    if (token.startsWith("--")) {
+      if (bare === "--command" || bare === "--session-command") {
+        const eq = token.indexOf("=");
+        return eq >= 0 ? _dequotePayload(token.slice(eq + 1)) : (i + 1 < args.length ? _dequotePayload(args[i + 1]) : null);
+      }
+      i += 1;
+      continue;
+    }
+    if (!token.startsWith("-")) continue;
+    const letters = token.slice(1);
+    for (let k = 0; k < letters.length; k++) {
+      const ch = letters[k];
+      if (ch === "c") {
+        const attached = letters.slice(k + 1);
+        return attached ? _dequotePayload(attached) : (i + 1 < args.length ? _dequotePayload(args[i + 1]) : null);
+      }
+      if (valueShort.has(ch)) { i += 1; break; }
+    }
+  }
+  return null;
+}
+
+/** 按 shell 词法把一个（可能带引号的）命令串去引号：`"reboot"` → `reboot`。 */
+function _dequotePayload(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  let i = 0;
+  const out: string[] = [];
+  while (i < trimmed.length) {
+    while (i < trimmed.length && /\s/.test(trimmed[i])) i++;
+    if (i >= trimmed.length) break;
+    const [, end, word] = _readShellWord(trimmed, i);
+    out.push(_deobfuscateShellWord(word));
+    i = end;
+  }
+  return out.join(" ").trim() || null;
+}
+
+/** 抽离 shell 载体的字面载荷，作为独立命令再扫一遍。
+ *  端口 hermes `_carried_payloads` 的最小忠实子集：
+ *   - `sh|bash|zsh|dash|ksh -c "…"` / `--command "…"` / `-lc`
+ *   - `env -S '…'` / `--split-string '…'`
+ *   - `su|runuser -c "…"`
+ *   - `eval "…"`（eval 的 argv 整体交给 shell 执行）
+ *   - `busybox|toybox <applet> …`（applet 是 argv[1]）
+ *  只取**字面**字符串载荷，计算型载荷（`sh -c "$(...)"`）与 `find -exec` 等
+ *  argv 语法超出静态扫描可达范围（hermes 同款边界）。 */
+function _carrierPayloads(command: string): string[] {
+  const payloads: string[] = [];
+  const seen = new Set<string>();
+  const add = (p: string | null): void => { if (p && !seen.has(p)) { seen.add(p); payloads.push(p); } };
+  for (const pos of _iterShellCommandStarts(command)) {
+    const [ws, we, word] = _readShellWord(command, pos);
+    if (ws === we) continue;
+    const base = _baseProgramName(word);
+    const args = _shellSegmentTokens(command, we); // 该命令自身的 argv
+    if (!args) continue;
+    switch (base) {
+      case "sh": case "bash": case "zsh": case "dash": case "ksh":
+        add(_shellCPayload(args));
+        break;
+      case "env":
+        add(_envSplitPayload(args));
+        break;
+      case "su": case "runuser":
+        add(_suCommandPayload(args));
+        break;
+      case "eval": {
+        // eval 无 option：`--` 除外，argv 整体就是 shell 代码
+        const body = args[0] === "--" ? args.slice(1) : args;
+        add(_dequotePayload(body.join(" ")));
+        break;
+      }
+      case "busybox": case "toybox":
+        if (args.length > 1 && !args[1].startsWith("-")) add(_dequotePayload(args.slice(1).join(" ")));
+        break;
+    }
+  }
+  return payloads;
+}
+
+/** 读一段命令（从 *from* 到下一个未引用分隔符）的 argv token（shlex 风格，最小忠实子集）。 */
+function _shellSegmentTokens(command: string, from: number): string[] | null {
+  const seg = _shellCommandSegment(command, from);
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < seg.length) {
+    while (i < seg.length && /\s/.test(seg[i])) i++;
+    if (i >= seg.length) break;
+    const [, end, word] = _readShellWord(seg, i);
+    if (end <= i) { i++; continue; } // 零长词（重定向操作符、孤立的引号等）：跳一字符，防死循环
+    tokens.push(word);
+    i = end;
+  }
+  return tokens;
+}
+
+/** 从 *start* 取一段命令（到未引用的 `;`/`&`/`|`/换行/`` ` ``/`)` 止），保留引号内字节。 */
+function _shellCommandSegment(command: string, start: number): string {
+  let i = start;
+  let inSingle = false;
+  let inDouble = false;
+  while (i < command.length) {
+    const c = command[i];
+    if (inSingle) { if (c === "'") inSingle = false; }
+    else if (inDouble) { if (c === '"') inDouble = false; else if (c === "\\" && i + 1 < command.length) i++; }
+    else {
+      if (c === "'") inSingle = true;
+      else if (c === '"') inDouble = true;
+      else if (c === ";" || c === "&" || c === "|" || c === "\n" || c === "`" || c === ")") break;
+    }
+    i++;
+  }
+  return command.slice(start, i).trim();
+}
+
+/** 命令起始偏移集合：行首 + 未引用的 `;`/`&`/`|`/换行/子 shell 开头之后（对齐 hermes `_iter_shell_command_starts` 的净效果）。 */
+function* _iterShellCommandStarts(command: string): Generator<number> {
+  yield 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (inSingle) { if (c === "'") inSingle = false; continue; }
+    if (inDouble) {
+      if (c === '"') inDouble = false;
+      else if (c === "\\") i++;
+      continue;
+    }
+    if (c === "'") inSingle = true;
+    else if (c === '"') inDouble = true;
+    else if (c === ";" || c === "&" || c === "|" || c === "\n") yield i + 1;
+    else if (c === "$" && command[i + 1] === "(") yield i + 2;
+    else if (c === "`") yield i + 1;
+  }
+}
+
+/**
+ * 抽离引号包裹的路径操作数：`rm -rf "/"` → `rm -rf /`（对齐 hermes `dequote_rm_operands` 的最小集）。
+ * 只对「整词引号包裹、内容不含空白与 shell 操作符」的片段去引号，
+ * 所以 `echo "rm -rf / is bad"`（含空格）仍是数据。 */
+function _dequoteQuotedWords(command: string): string {
+  return command.replace(/(["'])((?:\/|~|\$HOME|[A-Za-z]:)[^"'\s;&|<>`)]*)\1/g, (_m, _q: string, body: string) => body);
+}
+
+/**
+ * 生成「地板变体」命令：把 wrapper 前缀剥掉、重定向空白化、载体抽离、
+ * 引号路径去引号后的若干投影。返回**唯一**变体列表（含原文）。
+ *
+ * 对齐 hermes `hardline_detection_variants` 的最小忠实子集：
+ * 原文 + 前导重定向空白化 + 各包装器剥离 + 各载体载荷（递归 `_MAX_CARRIER_DEPTH` 层）。
+ * 调用方对**锚定规则**跑这些变体，等价于 hermes 把投影后的动词放回 `_CMDPOS` 锚点。
+ */
+export function hardlineFloorVariants(command: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const add = (v: string): void => { if (v && !seen.has(v)) { seen.add(v); out.push(v); } };
+
+  const raw = command;
+  add(raw);
+
+  // 1. 前导重定向空白化（`2>/dev/null reboot` → ` reboot`）
+  const redirBlanked = _blankLeadingRedirects(raw);
+  add(redirBlanked);
+
+  // 2. 包装器剥离：对每个命令起始偏移解析包装器链，把前缀空白化
+  const peeled = _blankWrapperPrefixes(raw);
+  add(peeled);
+  add(_blankLeadingRedirects(peeled));
+
+  // 3. 引号路径去引号（对原文与剥离后的变体）
+  add(_dequoteQuotedWords(raw));
+  add(_dequoteQuotedWords(peeled));
+
+  // 4. 载体载荷（递归有界深度）
+  let frontier = [raw];
+  for (let depth = 0; depth < _MAX_CARRIER_DEPTH; depth++) {
+    const next: string[] = [];
+    for (const source of frontier) {
+      for (const payload of _carrierPayloads(source)) {
+        add(payload);
+        add(_blankWrapperPrefixes(payload));
+        add(_blankLeadingRedirects(payload));
+        add(_dequoteQuotedWords(payload));
+        next.push(payload);
+      }
+    }
+    if (next.length === 0) break;
+    frontier = next;
+  }
+
+  return out;
+}
+
+/** 把每个命令起始处的前导 exec 包装器链空白化，使系统动词落回锚点。 */
+function _blankWrapperPrefixes(command: string): string {
+  const edits: Array<[number, number]> = [];
+  let lastEnd = -1;
+  for (const start of _iterShellCommandStarts(command)) {
+    const end = _wrapperPrefixEnd(command, start);
+    if (end > start) {
+      edits.push([start, end]);
+      lastEnd = end;
+    }
+  }
+  edits.sort((a, b) => a[0] - b[0]);
+  let result = command;
+  for (const [s, e] of edits.reverse()) {
+    if (e > s) result = result.slice(0, s) + " " + result.slice(e);
+    void lastEnd;
+  }
+  return result;
+}
 
 // ── Dangerous Patterns (Require Approval) ─────────────────
 
@@ -309,13 +921,41 @@ export interface HardlineCheckResult {
  * ```
  */
 export function checkHardline(command: string): HardlineCheckResult {
-  return checkHardlineNormalized(normalizeCommand(command).toLowerCase());
+  return checkHardlineCore(command, command);
 }
 
-function checkHardlineNormalized(normalized: string): HardlineCheckResult {
-  for (const { pattern, reason } of HARDLINE_PATTERNS) {
-    if (pattern.test(normalized)) {
-      return { blocked: true, reason, normalizedCommand: normalized };
+/**
+ * `checkHardline` 的变体感知核心。
+ *
+ * `command`：被检测的命令（通常已做引号数据掩码 + 归一化，见 shell-command-risk）。
+ * `original`：原始命令文本。地板投影（wrapper 剥离 / 重定向空白化 / 载体抽离）
+ * 必须读**原文**：引号载体的载荷（`sh -c "reboot"`）在掩码后已变成数据，
+ * 只有原文里才看得见 shell 真正会执行的字符串。各投影变体仍各自走一遍
+ * 混淆剥离（ANSI/null/NFKC/反斜杠/空字面量）再匹配。
+ */
+export function checkHardlineCore(command: string, original: string): HardlineCheckResult {
+  const normalized = normalizeCommand(command).toLowerCase();
+
+  // 原文先全量匹配（非锚定 + 锚定规则都在原文上成立）
+  for (const entry of HARDLINE_PATTERNS) {
+    if (entry.pattern.test(normalized)) {
+      return { blocked: true, reason: entry.reason, normalizedCommand: normalized };
+    }
+  }
+
+  // 锚定规则（系统动词族）：原文之外，再对地板投影变体逐个匹配。
+  // 使 `flock /lock shutdown`、`2>/dev/null reboot`、`sh -c "reboot"`
+  // 落回 `_CMDPOS` 锚点。投影是命令位置的检测投影（hermes 同款定位），
+  // 不是安全边界；非锚定规则不参与变体匹配（它们在任何前缀后都会命中，
+  // 只对变体跑锚定规则避免把散文误投影成命中）。
+  const anchored = HARDLINE_PATTERNS.filter((p) => p.anchored);
+  for (const variant of hardlineFloorVariants(original)) {
+    const variantNormalized = normalizeCommand(variant).toLowerCase();
+    if (variantNormalized === normalized) continue; // 原文已在上面全量匹配过
+    for (const entry of anchored) {
+      if (entry.pattern.test(variantNormalized)) {
+        return { blocked: true, reason: entry.reason, normalizedCommand: variantNormalized };
+      }
     }
   }
 
@@ -402,8 +1042,8 @@ export function checkAllCommandGuards(
   const normalized = normalizeCommand(command);
   const normalizedLower = normalized.toLowerCase();
 
-  // 1. Hardline 检查（无条件阻止）
-  const hardline = checkHardlineNormalized(normalizedLower);
+  // 1. Hardline 检查（无条件阻止；锚定规则叠加地板投影变体）
+  const hardline = checkHardlineCore(normalizedLower, command);
   if (hardline.blocked) {
     return {
       action: "block",
