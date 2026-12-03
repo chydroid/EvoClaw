@@ -272,6 +272,15 @@ export class TokenUsageTracker {
     return { input, output, reasoning, total: input + output + reasoning };
   }
 
+  /**
+   * ★ 2026-12 R16（hermes empty_response_guard `_estimate_attempt_cost` 对位）：
+   * 估算「输入 N tokens」的当前成本（USD），供空响应成本感知重试预算收缩。
+   * 无单价配置且无 cache 报价时返回 0（未知价格 → 调用方保持满预算，fail-open）。
+   */
+  estimateInputCostUsd(provider: string, model: string, inputTokens: number): number {
+    return this.calculateCost(provider, model, inputTokens, 0).input;
+  }
+
   /** 获取最近records */
   getRecent(limit = 100, filter?: { sessionId?: string; userId?: string; channel?: string; provider?: string; model?: string }): UsageRecord[] {
     let result = this.records;

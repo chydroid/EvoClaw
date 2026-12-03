@@ -5148,6 +5148,11 @@ export async function tryCallLLM(
   //   此处常量仅供日志展示，判定权威在 checkTruncation）
   const MAX_LENGTH_CONTINUE_RETRIES = 4;
 
+  // ★ 2026-12 R16（hermes empty_response_guard `DEFAULT_COST_THRESHOLD_USD` 同值）：
+  // 单次空响应尝试的估算输入成本超过此阈值（$0.25）时，post_tool_empty nudge
+  // 重试从满预算（StreamingRecoveryManager maxPostToolEmptyRetries）压到 1 次。
+  const EMPTY_RETRY_COST_THRESHOLD_USD = 0.25;
+
   // ── 交付物契约（从用户原始任务文本抽取必交文件）──
   // 只在任务含明确交付意图时启用；对回合结束前做存在性核验，
   // 避免「模型压根没提这些产物就宣称全部完成」的漏交（v14 diff 实证）。
@@ -7328,11 +7333,30 @@ if (deps.contextPruningManager && !prunerNoop) {
           // 追加一条 nudge 消息重试，而非直接以空回复结束。
           if (!assistantMsg.content && successfulToolCalls > 0 && round < roundLimit - 1) {
             const recovery = getStreamingRecoveryManager();
+            let maxEmptyRetries = recovery.getConfig().maxPostToolEmptyRetries;
+            // ★ 2026-12 R16（hermes empty_response_guard `empty_retry_budget` 对位）：
+            // 空响应重试每次都全量重计费输入。单次估算输入成本超阈值（$0.25）时
+            // 把剩余重试压到 1 次；无单价/无 usage → 0，保持满预算（fail-open）。
+            if (deps.tokenUsageTracker && result.promptTokens > 0) {
+              try {
+                const attemptCostUsd = deps.tokenUsageTracker.estimateInputCostUsd(
+                  provider.provider || provider.name,
+                  provider.model || "unknown",
+                  result.promptTokens,
+                );
+                if (attemptCostUsd > EMPTY_RETRY_COST_THRESHOLD_USD) {
+                  maxEmptyRetries = 1;
+                  process.stderr.write(
+                    `[AgentModelExecutor] Empty-response attempt cost ~$${attemptCostUsd.toFixed(4)} > $${EMPTY_RETRY_COST_THRESHOLD_USD} — reducing empty-retry budget to 1 (hermes cost-aware empty guard)\n`,
+                  );
+                }
+              } catch { /* 成本估算失败 → 保持满预算 */ }
+            }
             const retryCount = recovery.getRetryCount("post_tool_empty");
-            if (retryCount < recovery.getConfig().maxPostToolEmptyRetries) {
+            if (retryCount < maxEmptyRetries) {
               process.stderr.write(
                 `[AgentModelExecutor] Empty response after ${successfulToolCalls} tool calls; ` +
-                `nudge retry ${retryCount + 1}/${recovery.getConfig().maxPostToolEmptyRetries}\n`,
+                `nudge retry ${retryCount + 1}/${maxEmptyRetries}\n`,
               );
               // 标记重试（递增计数器）
               recovery.recover({
@@ -9081,7 +9105,7 @@ if (deps.contextPruningManager && !prunerNoop) {
           let toolLoopHaltMessage = "";
           let toolLoopHaltDetection = "";
           try {
-            const loopResult = toolLoopDetector.check(toolName, args, !toolErrored, toolResult);
+            const loopResult = toolLoopDetector.check(toolName, args, !toolErrored, toolResult, tc.id);
             if (loopResult.action === "halt") {
               process.stderr.write(`[AgentModelExecutor] Tool loop detected: ${loopResult.message}\n`);
               onProgress?.({
@@ -9121,6 +9145,17 @@ if (deps.contextPruningManager && !prunerNoop) {
             }
           } catch (loopErr) {
             process.stderr.write(`[AgentModelExecutor] Tool loop detector error: ${loopErr instanceof Error ? loopErr.message : String(loopErr)}\n`);
+          }
+
+          // ── 同参同果结果去重 stub（★ 2026-12 R16，hermes result reference stub）──
+          // 第 2 次起字节级相同结果不再全文重复进上下文：替换为引用 stub（200 字符
+          // 预览 + 参数 + 可选持久化路径）。工具照常执行、轮询语义保留，只省 token。
+          // 在循环检测之后、持久化之前：stub 替代的恰是 would-be 大结果本身。
+          if (!toolErrored) {
+            const stub = toolLoopDetector.resultReferenceStub(toolName, args);
+            if (stub) {
+              toolResult = stub;
+            }
           }
 
           // 工具循环阻断：通过标记跳出外部 for 循环
@@ -9216,6 +9251,8 @@ if (deps.contextPruningManager && !prunerNoop) {
               const persisted = persistence.maybePersistToolResult(toolResult, toolName, tc.id);
               if (persisted.persisted) {
                 toolResult = persisted.content;
+                // ★ R16：登记持久化路径，同参同果 stub 引用首调时附回读入口（防悬空）
+                try { toolLoopDetector.recordPersistedResult(tc.id, persisted.filePath!); } catch { /* best-effort */ }
               }
             } catch (persistErr) {
               process.stderr.write(

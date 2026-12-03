@@ -243,3 +243,75 @@ describe("ToolCallLoopDetector — R14 hermes #96247：identical-call steer + be
     expect(d.check("x", { a: 1 }, false, "fail").action).toBe("warn");
   });
 });
+
+describe("ToolCallLoopDetector — ★ R16 同参同果 stub + 轮询器豁免（hermes tool_guardrails 对位）", () => {
+  const big = "X".repeat(500); // > 200 字符阈值，stub 才有收益
+
+  it("第 2 次同参同果起返回引用 stub；首调返回 null", () => {
+    const d = new ToolCallLoopDetector();
+    d.check("process_manage", { action: "poll" }, true, big, "tc-1");
+    expect(d.resultReferenceStub("process_manage", { action: "poll" })).toBeNull();
+    d.check("process_manage", { action: "poll" }, true, big, "tc-2");
+    const stub = d.resultReferenceStub("process_manage", { action: "poll" });
+    expect(stub).not.toBeNull();
+    expect(stub!).toContain("结果未变化");
+    expect(stub!).toContain("第 3 次调用");
+    // stub 本身远小于原文
+    expect(stub!.length).toBeLessThan(big.length);
+  });
+
+  it("结果变短于 200 字符时不去重（stub 本身比原文长）", () => {
+    const d = new ToolCallLoopDetector();
+    d.check("t", {}, true, "ok", "a");
+    d.check("t", {}, true, "ok", "b");
+    expect(d.resultReferenceStub("t", {})).toBeNull();
+  });
+
+  it("结果已变化时 streak 重置，不再出 stub", () => {
+    const d = new ToolCallLoopDetector();
+    d.check("t", {}, true, big, "a");
+    d.check("t", {}, true, big, "b");
+    d.check("t", {}, true, "Y".repeat(500), "c");
+    expect(d.resultReferenceStub("t", {})).toBeNull();
+  });
+
+  it("持久化路径登记后 stub 附回读入口（防悬空）", () => {
+    const d = new ToolCallLoopDetector();
+    d.check("t", {}, true, big, "tc-first");
+    d.recordPersistedResult("tc-first", "/tmp/evoclaw-results/tc-first.txt");
+    d.check("t", {}, true, big, "tc-2");
+    const stub = d.resultReferenceStub("t", {});
+    expect(stub).toContain("/tmp/evoclaw-results/tc-first.txt");
+  });
+
+  it("轮询器（process_manage / *_get_result / *_poll）豁免 no_progress 告警", () => {
+    const d = new ToolCallLoopDetector();
+    const results = [
+      d.check("process_manage", {}, true, "still running"),
+      d.check("process_manage", {}, true, "still running"),
+      d.check("process_manage", {}, true, "still running"),
+      d.check("subagent_get_result", {}, true, "same"),
+      d.check("subagent_get_result", {}, true, "same"),
+      d.check("subagent_get_result", {}, true, "same"),
+      d.check("queue_poll", {}, true, "empty"),
+      d.check("queue_poll", {}, true, "empty"),
+      d.check("queue_poll", {}, true, "empty"),
+    ];
+    // 全部保持 none：轮询同参同果是合法语义
+    expect(results.every((r) => r.detection === "none")).toBe(true);
+    // 非轮询工具同参同果连续 3 次达到 warnAfter=2 判 no_progress
+    // （选 read_file——shell_exec 成功走 PROGRESS_RESET 会清零计数）
+    const other = new ToolCallLoopDetector();
+    other.check("read_file", {}, true, "out");
+    other.check("read_file", {}, true, "out");
+    expect(other.check("read_file", {}, true, "out").detection).toBe("no_progress");
+  });
+
+  it("resetTurn 清零 streak 与持久化台账", () => {
+    const d = new ToolCallLoopDetector();
+    d.check("t", {}, true, big, "a");
+    d.check("t", {}, true, big, "b");
+    d.resetTurn();
+    expect(d.resultReferenceStub("t", {})).toBeNull();
+  });
+});

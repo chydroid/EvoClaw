@@ -108,3 +108,29 @@ describe("TokenUsageTracker — 成本仅来自 LLM 配置的每 M 单价", () =
     expect(t.getRecent(1)[0].totalCost).toBeCloseTo(18, 6);
   });
 });
+
+describe("TokenUsageTracker — estimateInputCostUsd（★ R16 hermes empty_response_guard 对位）", () => {
+  let tmpDir: string;
+
+  beforeAll(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "evoclaw-tu-cost-aware-"));
+  });
+
+  afterAll(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("未配置单价时返回 0（未知价格 → 调用方 fail-open 保持满预算）", () => {
+    const t = new TokenUsageTracker({ storeDir: path.join(tmpDir, "a") });
+    expect(t.estimateInputCostUsd("openai", "gpt-4", 1_000_000)).toBe(0);
+  });
+
+  it("配置单价后返回输入成本估算", () => {
+    const t = new TokenUsageTracker({ storeDir: path.join(tmpDir, "b") });
+    t.setModelPricing({ "openai/gpt-4": { inputCostPerMillion: 2.5, outputCostPerMillion: 10 } });
+    // 200k 输入 ≈ $0.5 > $0.25 阈值 → 触发预算收缩
+    expect(t.estimateInputCostUsd("openai", "gpt-4", 200_000)).toBeCloseTo(0.5, 6);
+    // 40k 输入 ≈ $0.1 < 阈值
+    expect(t.estimateInputCostUsd("openai", "gpt-4", 40_000)).toBeCloseTo(0.1, 6);
+  });
+});

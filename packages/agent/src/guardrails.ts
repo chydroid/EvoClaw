@@ -1091,6 +1091,20 @@ export const MUTATING_TOOL_NAMES = new Set([
 ]);
 
 /**
+ * ★ 2026-12 R16（hermes tool_guardrails `STALL_GUARD_REPEATABLE_TOOLS` 对位）：
+ * 轮询类工具——同参反复调用且结果不变是**合法语义**（等进程结束、取子代理结果）。
+ * no_progress 的 warn/steer 永不触发；结果去重 stub 不豁免（重复结果正是 stub 收益最大的场景）。
+ */
+export const REPEATABLE_TOOL_NAMES = new Set(["process_manage"]);
+/** 生成/MCP 轮询器命名约定后缀（hermes `_STALL_GUARD_REPEATABLE_SUFFIXES`）。 */
+const REPEATABLE_TOOL_SUFFIXES = ["_get_result", "_poll"];
+
+export function isRepeatableTool(toolName: string): boolean {
+  if (REPEATABLE_TOOL_NAMES.has(toolName)) return true;
+  return REPEATABLE_TOOL_SUFFIXES.some((s) => toolName.endsWith(s));
+}
+
+/**
  * 工具调用签名。用 SHA-256 hash args 做去标识比较，
  * 避免 args 中包含 timestamp 等动态字段导致签名不同。
  */
@@ -1240,6 +1254,17 @@ export class ToolCallLoopDetector {
   /** 上一次结果 hash（用于检测连续相同） */
   private lastResultHash: string | null = null;
   private consecutiveSameResults = 0;
+  /**
+   * ★ 2026-12 R16（hermes `ToolGuardrailDetector` 同参同果 streak）：
+   * 连续 (工具, argsHash, 结果hash) 三元组相同的调用计数 + 该 streak 首调的
+   * tool_call_id（stub 引用目标）+ 首调结果原文（stub 预览源）。
+   */
+  private identicalStreakSig: string | null = null;
+  private identicalStreakCount = 0;
+  private identicalStreakFirstCallId = "";
+  private identicalStreakFirstResult = "";
+  /** 已持久化的 tool_call_id → spill 路径（stub 引用悬空防护，hermes record_persisted_result） */
+  private persistedResultPaths = new Map<string, string>();
   /** 调用历史（hermes identical-cycle：(签名, 结果hash) 序列，窗口 64） */
   private callHistory: Array<{ toolName: string; argsHash: string; resultHash: string }> = [];
   /** 每 turn web_search 类工具调用计数 */
@@ -1247,6 +1272,41 @@ export class ToolCallLoopDetector {
 
   constructor(config: Partial<ToolLoopGuardrailConfig> = {}) {
     this.config = { ...DEFAULT_TOOL_LOOP_CONFIG, ...config };
+  }
+
+  /**
+   * ★ 2026-12 R16（hermes `record_persisted_result`）：登记一次调用的结果
+   * 被持久化到哪个 spill 文件，供引用 stub 防悬空（stub 指向的原文若已
+   * 落盘，附上路径让模型可分页读回，而不是只剩 200 字符预览）。
+   */
+  recordPersistedResult(toolCallId: string, filePath: string): void {
+    if (toolCallId && filePath) this.persistedResultPaths.set(toolCallId, filePath);
+  }
+
+  /**
+   * ★ 2026-12 R16（hermes `_build_result_reference_stub`）：第 2 次起字节级
+   * 相同的 (工具, 参数, 结果) 调用，把**本次**返回给模型的结果替换为引用 stub——
+   * 轮询语义保留（工具照跑），但上下文不再重复携带整份结果。
+   * 返回 null 表示本次不处于可去重 streak（首调 / 结果已变 / 结果太短不值得 stub）。
+   */
+  resultReferenceStub(toolName: string, args: Record<string, unknown>): string | null {
+    if (this.identicalStreakCount < 2) return null;
+    // 原文太短（<200 字符）时 stub 本身比原文还长，不值得去重
+    if (this.identicalStreakFirstResult.length < 200) return null;
+    const preview = this.identicalStreakFirstResult.slice(0, 200);
+    const argsPreview = JSON.stringify(this.normalizeArgs(args));
+    const argsStr = argsPreview.length > 120 ? argsPreview.slice(0, 120) + "…" : argsPreview;
+    let stub =
+      `[与第 1 次结果完全相同（${toolName}，第 ${this.identicalStreakCount + 1} 次调用），结果未变化，不再重复返回。` +
+      `前 200 字符预览：${preview}\n参数：${argsStr}`;
+    if (this.identicalStreakFirstCallId) {
+      const spill = this.persistedResultPaths.get(this.identicalStreakFirstCallId);
+      if (spill) {
+        stub += `\n完整结果已持久化到 ${spill} —— 需要全文时用 file_read 分页读取。`;
+      }
+    }
+    stub += "]";
+    return stub;
   }
 
   /**
@@ -1268,6 +1328,7 @@ export class ToolCallLoopDetector {
    * @param args 工具参数
    * @param success 是否成功
    * @param resultContent 结果内容（用于 no_progress 检测）
+   * @param toolCallId 本次调用的 tool_call_id（stub 引用目标；可选）
    * @returns 检测结果
    */
   check(
@@ -1275,6 +1336,7 @@ export class ToolCallLoopDetector {
     args: Record<string, unknown>,
     success: boolean,
     resultContent: string,
+    toolCallId?: string,
   ): ToolLoopCheckResult {
     const sig = this.computeSignature(toolName, args);
     const exactKey = `${sig.toolName}:${sig.argsHash}`;
@@ -1304,12 +1366,26 @@ export class ToolCallLoopDetector {
       }
     }
 
-    // ── no_progress 检测 ──
-    if (resultHash === this.lastResultHash) {
-      this.consecutiveSameResults++;
+    // ── 同参同果 streak（★ 2026-12 R16，hermes identical_call_streak）──
+    // 三元组 (工具, argsHash, 结果hash) 连续相同：从第 2 次起结果可去重为 stub。
+    const streakKey = `${toolName}:${sig.argsHash}:${resultHash}`;
+    if (streakKey === this.identicalStreakSig) {
+      this.identicalStreakCount++;
     } else {
-      this.consecutiveSameResults = 0;
-      this.lastResultHash = resultHash;
+      this.identicalStreakSig = streakKey;
+      this.identicalStreakCount = 1;
+      this.identicalStreakFirstCallId = toolCallId ?? "";
+      this.identicalStreakFirstResult = resultContent;
+    }
+
+    // ── no_progress 检测（★ 轮询类工具豁免——同参同果是合法语义）──
+    if (!isRepeatableTool(toolName)) {
+      if (resultHash === this.lastResultHash) {
+        this.consecutiveSameResults++;
+      } else {
+        this.consecutiveSameResults = 0;
+        this.lastResultHash = resultHash;
+      }
     }
 
     // ── 记录调用历史（供 identical-cycle 检测，窗口 64） ──
@@ -1479,6 +1555,12 @@ export class ToolCallLoopDetector {
     this.consecutiveSameResults = 0;
     this.callHistory = [];
     this.webSearchCount = 0;
+    // ★ R16：同参同果 streak 与持久化路径台账一并清零
+    this.identicalStreakSig = null;
+    this.identicalStreakCount = 0;
+    this.identicalStreakFirstCallId = "";
+    this.identicalStreakFirstResult = "";
+    this.persistedResultPaths.clear();
   }
 
   /**
