@@ -45,6 +45,46 @@ export interface SSRFCheckResult {
   resolvedIP?: string;
 }
 
+/**
+ * 从代码/脚本字面量里提取 http(s) URL（hermes `browser_use_cli._URL_RE` 对位）。
+ * 截止符：空白、引号、反斜杠、`)`/`]`/`>`、以及 URL 后紧跟的字符串定界引号；
+ * 允许 `http://[::1]:8080/` 的括号 IPv6 主机段整体读入。
+ */
+export const CODE_URL_LITERAL_RE = /https?:\/\/[^\s'"`\)\]<>\\]+/g;
+
+/**
+ * 对一段代码里的 URL 字面量做静态预扫（hermes `_code_url_verdict` 最小面）：
+ * 逐个走既有 checkURL（IP 字面量直接走 checkIP 地板；主机名做 DNS + rebinding
+ * 复查，与其余 browser_* 工具同一谓词），返回首个不安全字面量与拒绝理由。
+ * 无可提取字面量时返回 null（不改变调用行为）。
+ */
+export async function prescanCodeUrls(
+  code: string,
+  protection: Pick<SSRFProtection, "checkURL">,
+): Promise<{ blocked: string; reason: string } | null> {
+  const literals = code.match(CODE_URL_LITERAL_RE) ?? [];
+  for (const raw of literals) {
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      continue; // 畸形字面量交给运行时行为判定
+    }
+    if (isBlockedHostSuffix(parsed.hostname.toLowerCase())) {
+      return { blocked: raw, reason: `Local host suffix blocked: ${parsed.hostname}` };
+    }
+    const result = await protection.checkURL(raw);
+    if (!result.allowed) return { blocked: raw, reason: result.reason ?? "Blocked" };
+  }
+  return null;
+}
+
+/** 主机名是否以本地专用后缀结尾（大小写归一后比较）。 */
+export function isBlockedHostSuffix(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return BLOCKED_HOST_SUFFIXES.some((s) => h === s.slice(1) || h.endsWith(s));
+}
+
 // ─── Defaults ─────────────────────────────────────────────────────────────────
 
 const DEFAULT_CONFIG: SSRFConfig = {
@@ -74,6 +114,20 @@ const LOOPBACK_RANGES = [
 const LINK_LOCAL_RANGE = [
   { start: ipToInt("169.254.0.0"), end: ipToInt("169.254.255.255") },
 ];
+
+/**
+ * CGNAT 共享地址空间（RFC 6598，hermes utils/url_safety `_CGNAT` 对位）：
+ * 运营商/NAT 网关段——不在传统私网三族里，但同样不该被 agent 侧出站访问。
+ */
+const CGNAT_RANGE = [
+  { start: ipToInt("100.64.0.0"), end: ipToInt("100.127.255.255") },
+];
+
+/**
+ * 本地专用主机后缀（hermes `_PRIVATE_HOST_SUFFIXES` 对位）：
+ * .localhost/.local（mDNS）/.lan/.internal 永远不应是「可解析到公网」的安全主机。
+ */
+const BLOCKED_HOST_SUFFIXES = [".localhost", ".local", ".lan", ".internal"];
 
 const METADATA_ENDPOINTS = [
   "169.254.169.254",  // AWS / GCP / Azure metadata
@@ -206,7 +260,7 @@ export class SSRFProtection {
 
     // Check private/reserved IP ranges
     if (this.config.blockPrivateIPs) {
-      for (const range of PRIVATE_IP_RANGES) {
+      for (const range of [...PRIVATE_IP_RANGES, ...CGNAT_RANGE]) {
         if (ipInt >= range.start! && ipInt <= range.end!) {
           return { allowed: false, reason: `Private IP blocked: ${ip}` };
         }
@@ -391,8 +445,8 @@ export function isPrivateIP(ip: string): boolean {
   const ipInt = ipToInt(ip);
   if (ipInt === null) return false;
 
-  // Check private ranges
-  for (const range of PRIVATE_IP_RANGES) {
+  // Check private ranges（含 CGNAT：isPrivateIP 与 checkIP 同口径）
+  for (const range of [...PRIVATE_IP_RANGES, ...CGNAT_RANGE]) {
     if (ipInt >= range.start! && ipInt <= range.end!) return true;
   }
 

@@ -31,6 +31,7 @@ import type { AgentModelExecutor } from "@evoclaw/agent";
 import { getWorkspaceDir, type ServiceRegistry, type EventBus } from "@evoclaw/core";
 import type { PlaywrightBrowser } from "@evoclaw/infrastructure";
 import { BrowserVault, VaultError, normalizeOrigin, totpNow } from "@evoclaw/agent";
+import { prescanCodeUrls } from "@evoclaw/security";
 
 export interface BrowserCompletionToolDeps {
   executor: AgentModelExecutor;
@@ -527,6 +528,27 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
       }
       const timeoutRaw = Number(params.timeout_s ?? 300);
       const timeout = Number.isFinite(timeoutRaw) ? Math.max(1, Math.min(Math.floor(timeoutRaw), 900)) : 300;
+
+      // ★ 2026-12 hermes 对齐（browser_use_cli._code_url_verdict 最小面）：
+      // 代码里的 URL 字面量 spawn 前静态预扫——goto/fetch 指向私网/CGNAT/元数据
+      // 端点会绕过 browser_* 工具自带的 checkURL 复查（那些工具逐跳过 SSRF，
+      // exec 代码路径没有）。命中即拒绝，不启动 CLI。
+      try {
+        const ssrfProtection = registry.resolveService<import("@evoclaw/security").SSRFProtection>("ssrfProtection");
+        if (ssrfProtection) {
+          const verdict = await prescanCodeUrls(code, ssrfProtection);
+          if (verdict) {
+            return {
+              success: false,
+              error: `browser_exec blocked: code navigates to ${verdict.blocked} — ${verdict.reason}. ` +
+                `Private/internal targets are not reachable from the browser harness; use the public URL instead.`,
+            };
+          }
+        }
+      } catch (err) {
+        // 预扫自身故障 fail-closed（服务在但预扫异常，按不安全处理）
+        return { success: false, error: `browser_exec pre-scan failed (fail-closed): ${err instanceof Error ? err.message : String(err)}` };
+      }
 
       const env: NodeJS.ProcessEnv = { ...process.env };
       if (session) env.BU_NAME = session;

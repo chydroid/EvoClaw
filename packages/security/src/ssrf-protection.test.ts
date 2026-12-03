@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { SSRFProtection, isPrivateIP, isMetadataEndpoint } from "./ssrf-protection";
+import { SSRFProtection, isPrivateIP, isMetadataEndpoint, CODE_URL_LITERAL_RE, isBlockedHostSuffix, prescanCodeUrls } from "./ssrf-protection";
 
 describe("SSRFProtection", () => {
   let ssrf: SSRFProtection;
@@ -200,5 +200,63 @@ describe("SSRFProtection", () => {
       expect(isMetadataEndpoint("metadata.google.internal")).toBe(true);
       expect(isMetadataEndpoint("example.com")).toBe(false);
     });
+  });
+});
+describe("CGNAT + 本地主机后缀 + 代码 URL 预扫（★ 2026-12 R16 hermes 对齐）", () => {
+  let ssrf: SSRFProtection;
+
+  beforeEach(() => {
+    ssrf = new SSRFProtection();
+  });
+
+  it("blocks CGNAT range 100.64.0.0/10", () => {
+    expect(ssrf.checkIP("100.64.0.1").allowed).toBe(false);
+    expect(ssrf.checkIP("100.127.255.255").allowed).toBe(false);
+    expect(isPrivateIP("100.64.0.1")).toBe(true);
+  });
+
+  it("keeps CGNAT boundary: 100.63.255.255 and 100.128.0.0 stay public", () => {
+    expect(ssrf.checkIP("100.63.255.255").allowed).toBe(true);
+    expect(ssrf.checkIP("100.128.0.0").allowed).toBe(true);
+  });
+
+  it("isBlockedHostSuffix detects local-only host suffixes", () => {
+    expect(isBlockedHostSuffix("host.local")).toBe(true);
+    expect(isBlockedHostSuffix("api.internal")).toBe(true);
+    expect(isBlockedHostSuffix("router.lan")).toBe(true);
+    expect(isBlockedHostSuffix("svc.localhost")).toBe(true);
+    expect(isBlockedHostSuffix("example.com")).toBe(false);
+    // 前缀相似后缀不命中（local.example.com 不是 .local）
+    expect(isBlockedHostSuffix("local.example.com")).toBe(false);
+  });
+
+  it("prescanCodeUrls blocks private/CGNAT/loopback literals", async () => {
+    const v1 = await prescanCodeUrls(`page.goto("http://127.0.0.1:8080/x")`, ssrf);
+    expect(v1?.blocked).toContain("127.0.0.1");
+    const v2 = await prescanCodeUrls(`fetch("http://100.64.0.2:3128/")`, ssrf);
+    expect(v2).not.toBeNull();
+    const v3 = await prescanCodeUrls(`open("http://192.168.1.1")`, ssrf);
+    expect(v3?.blocked).toContain("192.168.1.1");
+  });
+
+  it("prescanCodeUrls blocks local-suffix hosts without DNS", async () => {
+    const v = await prescanCodeUrls(`navigate("http://printer.local/setup")`, ssrf);
+    expect(v).not.toBeNull();
+    expect(v!.reason).toContain("Local host suffix");
+  });
+
+  it("prescanCodeUrls passes public IP literals", async () => {
+    const v = await prescanCodeUrls(`goto("https://93.184.215.14")`, ssrf);
+    expect(v).toBeNull();
+  });
+
+  it("prescanCodeUrls returns null when code has no URL literals", async () => {
+    expect(await prescanCodeUrls("print('hello')\npage.click(selector)", ssrf)).toBeNull();
+  });
+
+  it("CODE_URL_LITERAL_RE extracts quoted/paren-terminated literals", () => {
+    expect("goto('http://a.com/x')".match(CODE_URL_LITERAL_RE!)[0]).toBe("http://a.com/x");
+    expect("url = \"https://b.co/p\" # c".match(CODE_URL_LITERAL_RE!)[0]).toBe("https://b.co/p");
+    expect("f('http://x')".match(CODE_URL_LITERAL_RE!)[0]).toBe("http://x");
   });
 });

@@ -24,7 +24,7 @@ export { PermissionRelay } from "./permission-relay";
 export type { PermissionDecision, PermissionRelayConfig } from "./permission-relay";
 export { ContentGuard } from "./content-guard";
 export type { ContentCheckResult, SafetyLevel, PIIMatch, ContentGuardConfig } from "./content-guard";
-export { SSRFProtection, isPrivateIP, isMetadataEndpoint } from "./ssrf-protection";
+export { SSRFProtection, isPrivateIP, isMetadataEndpoint, CODE_URL_LITERAL_RE, isBlockedHostSuffix, prescanCodeUrls } from "./ssrf-protection";
 export type { SSRFConfig, SSRFCheckResult } from "./ssrf-protection";
 export { NetPolicy } from "./net-policy";
 export type { NetPolicyConfig, NetPolicyResult } from "./net-policy";
