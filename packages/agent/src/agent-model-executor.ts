@@ -56,7 +56,7 @@ import { classifySkillError, isEmptySkillOutput, formatSkillReply, sanitizeSkill
 import { ToolResultCache, type CacheStats } from "./tool-result-cache";
 import { TokenBudgetOptimizer, type BudgetReport } from "./token-budget";
 import * as crypto from "crypto";
-import { DurableTaskRunner, getDurableTaskRunner, type DurableTask } from "./durable-task-runner";
+import { DurableTaskRunner, getDurableTaskRunner, type DurableTask, hasUnfinishedOutcome } from "./durable-task-runner";
 import { SessionArchiveStore, computeKeepFromIndex, DEFAULT_WINDOW_ROUNDS } from "./session-archive";
 import { ReadTracker } from "./read-tracker";
 import { resolveContextWindow } from "./model-context-window";
@@ -5166,11 +5166,24 @@ export class AgentModelExecutor {
           if (detail) this.durableRunner.appendProgress(task.id, String(detail));
         },
       );
-      // 续跑正常结束：仅当任务仍处 running（未被新消息 parked / 取消）时才标记完成；
+      // 续跑正常结束：仅当任务仍处 running（未被新消息 parked / 取消）时才推进状态；
       // 若已被接管，则保持 parked 态交由用户 /resume。
       const current = this.durableRunner.get(task.id);
       if (current && current.status === "running" && !this.durablePauseRequested.get(task.sessionId)) {
-        this.durableRunner.complete(task.id, result.reply);
+        // 完成判定 fail-closed（v40 T2）：末轮回复若带「任务验收未全部满足」footer 或
+        // 自述未完成（hasUnfinishedOutcome），不能标 completed——那是假完成态。保持可
+        // 恢复（parked）而非硬失败：任务仍可 /resume、或下次启动 resumeAll → runner.resume
+        // 的有界续跑循环去补齐，与「超时不再是失败」的 durable 设计一致；宁可如实 parked，
+        // 也不交付假完成。与 runner.resume 复用同一判据（hasUnfinishedOutcome）避免分叉。
+        if (hasUnfinishedOutcome(result.reply)) {
+          this.durableRunner.appendProgress(
+            task.id,
+            "末轮回复自述仍有剩余工作或验收未达标，任务保持可恢复态（可 /resume 继续补齐）",
+          );
+          this.durableRunner.pause(task.id);
+        } else {
+          this.durableRunner.complete(task.id, result.reply);
+        }
       }
     } catch (err) {
       this.durableRunner.fail(

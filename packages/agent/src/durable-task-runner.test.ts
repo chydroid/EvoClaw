@@ -148,6 +148,46 @@ describe("DurableTaskRunner — 持久化与状态机", () => {
     expect(calls).toBe(MAX_INCOMPLETE_RESUME_ATTEMPTS);
   });
 
+  it("★ v40：末轮回复带「验收未全部满足」footer → 不标 completed，自动重新续跑", async () => {
+    const runner = new DurableTaskRunner(dir);
+    let calls = 0;
+    runner.setDeliver((_sid, _ev) => { /* 静默 */ });
+    runner.setResumeDriver(async () => {
+      calls++;
+      // 第一遍：交付物缺失，系统 footer 如实列出（与 acceptance-notice buildAcceptanceFooter 同措辞）
+      if (calls === 1) {
+        return "已完成 43 次工具调用。\n\n---\n\n**⚠️ 任务验收未全部满足**：以下为任务明写的硬指标，当前状态未达标：\n- `/w/summary.json`：任务要求交付，磁盘上不存在";
+      }
+      return "全部完成";
+    });
+    const t = runner.create("长任务", "sess-1", "web-ui");
+    await runner.resume(t.id);
+    expect(calls).toBe(1);
+    expect(runner.get(t.id)?.status).toBe("paused"); // footer → 判未完成 → 重新入队
+
+    for (let i = 0; i < 100 && runner.get(t.id)?.status !== "completed"; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(runner.get(t.id)?.status).toBe("completed");
+    expect(runner.get(t.id)?.finalReply).toBe("全部完成");
+    expect(calls).toBe(2);
+  });
+
+  it("★ v40：始终带验收 footer → 用尽续跑次数后 failed（不交付假完成态）", async () => {
+    const runner = new DurableTaskRunner(dir);
+    runner.setResumeDriver(async () =>
+      "**⚠️ 任务验收未全部满足**：summary.json 仍不存在");
+    const t = runner.create("永远缺交付物", "sess-1", "web-ui");
+    await runner.resume(t.id);
+    for (let i = 0; i < 200; i++) {
+      const st = runner.get(t.id)?.status;
+      if (st === "failed" || st === "completed") break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(runner.get(t.id)?.status).toBe("failed");
+    expect(runner.get(t.id)?.error).toContain("验收未达标");
+  });
+
   it("cancel 取消任务并投递 durable_task_cancelled（终态不可再续跑）", async () => {
     const runner = new DurableTaskRunner(dir);
     const events: string[] = [];

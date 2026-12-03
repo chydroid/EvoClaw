@@ -91,6 +91,13 @@ export function buildAcceptanceCorrection(summary: AcceptanceSummary): string {
   return parts.join("");
 }
 
+/**
+ * 验收 footer 首行标记。单独导出，供 durable 完成判定（durable-task-runner /
+ * agent-model-executor）识别「末轮仍有未达标硬指标」的回复——带此标记即不能标
+ * completed。单一真相源，避免各消费方各自硬编码同一串文案导致漂移。
+ */
+export const ACCEPTANCE_FOOTER_MARKER = "任务验收未全部满足";
+
 /** 回合末 footer：给用户的事实陈述，不要求模型继续（回合已结束） */
 export function buildAcceptanceFooter(summary: AcceptanceSummary): string | undefined {
   if (!hasAcceptanceViolations(summary)) return undefined;
@@ -105,7 +112,7 @@ export function buildAcceptanceFooter(summary: AcceptanceSummary): string | unde
     ),
   ];
   return (
-    "\n\n---\n\n**⚠️ 任务验收未全部满足**：以下为任务明写的硬指标，当前状态未达标：\n" +
+    "\n\n---\n\n**⚠️ " + ACCEPTANCE_FOOTER_MARKER + "**：以下为任务明写的硬指标，当前状态未达标：\n" +
     lines.join("\n") +
     "\n\n以上按实际文件状态核验得出，请勿据此认为任务已全部完成。"
   );

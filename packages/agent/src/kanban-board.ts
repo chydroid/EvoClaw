@@ -16,6 +16,8 @@
  *   - 乐观锁领取（UPDATE ... WHERE status='ready' AND assigned_agent IS NULL）
  *   - crypto.randomUUID 生成任务 ID
  *   - Dispatcher 定时器 unref()，不阻止进程退出
+ *   - 新任务初始状态对齐 hermes initial_task_state：依赖已满足 → 直接 ready（可领取），
+ *     否则 pending（等 completeTask/reopen 推进，dispatch cycle 兜底）
  */
 
 import { randomUUID } from "node:crypto";
@@ -292,9 +294,27 @@ export class KanbanBoard {
     }
     const id = randomUUID();
     const deps = task.dependencies ?? [];
+    // 依赖校验（对齐 hermes kanban_db_graph「validate parents so links never dangle」）：
+    // 未知依赖 id 是悬空链接——任务将永远 pending，promoteDependents 找不到它。
+    // 立即报错并指明正确用法（依赖必须传 add_task 返回的 task id，不是任务标题），
+    // 避免调用方（agent）拿到一个「永远无法推进」的任务还以为正常。
+    {
+      const depStmt = db.prepare(`SELECT 1 FROM kanban_tasks WHERE id = ?`);
+      const missing = deps.filter((depId) => !depStmt.get(depId));
+      if (missing.length > 0) {
+        throw new Error(
+          `Unknown dependency task(s): ${missing.join(", ")} — dependencies must be task ids returned by add_task, ` +
+          `not task titles. The task would be stuck in pending forever.`,
+        );
+      }
+    }
     const priority: TaskPriority = task.priority ?? "medium";
     const ts = nowIso();
-    // 新任务始终从 pending 开始；dispatch cycle 负责推进到 ready
+    // 新任务先以 pending 落盘，随后按依赖是否已满足决定初始状态（对齐 hermes
+    // initial_task_state）：无依赖、或依赖全部 done → 直接 ready（可立即领取）；
+    // 否则保持 pending，等待 completeTask → promoteDependents 推进。
+    // 此前无依赖任务也停在 pending，而生产中 dispatcher 从未启动、也没有其它路径
+    // 把它推到 ready，导致 claim_task（乐观锁要求 ready）永远失败——v40 T2 根因。
     db.prepare(
       `INSERT INTO kanban_tasks
         (id, board_id, title, description, status, priority, assigned_agent,
@@ -311,9 +331,19 @@ export class KanbanBoard {
       ts,
       task.tenant ?? null,
     );
+    // 依赖已在上文校验存在；depsSatisfied 此处即「依赖是否全部 done」：
+    // 全部 done（或无依赖）→ 直接 ready（可立即领取）；任一未 done → 保持 pending，
+    // 等 completeTask(dep) 触发 promoteDependents 推进。
+    const row = db.prepare(`SELECT * FROM kanban_tasks WHERE id = ?`).get(id) as TaskRow | undefined;
+    if (!row) {
+      throw new Error(`Failed to insert task "${id}"`);
+    }
+    if (this.depsSatisfied(row)) {
+      db.prepare(`UPDATE kanban_tasks SET status = 'ready', updated_at = ? WHERE id = ?`).run(nowIso(), id);
+    }
     const inserted = this.getTask(id);
     if (!inserted) {
-      throw new Error(`Failed to insert task "${id}"`);
+      throw new Error(`Task "${id}" disappeared after insert`);
     }
     await this.eventBus.publish("kanban.task_added", { taskId: id, boardId, title: task.title }, "kanban");
     return inserted;

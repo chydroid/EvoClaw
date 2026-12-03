@@ -76,16 +76,33 @@ describe("KanbanBoard", () => {
   });
 
   // ── 2. 添加任务 ─────────────────────────────────────────
+  // 初始状态对齐 hermes initial_task_state：无依赖（或依赖已 done）→ 直接 ready
+  // （可立即领取，不必等 dispatcher tick）；依赖未满足 → pending。
 
-  itOrSkip("添加任务后初始状态为 pending", async () => {
+  itOrSkip("添加无依赖任务：初始状态为 ready（可立即领取）", async () => {
     const task = await board.addTask("board-1", makeTask({ title: "Setup", description: "init project" }));
     expect(task.id).toBeTruthy();
-    expect(task.status).toBe("pending");
+    // 无依赖任务落盘即 ready（此前停在 pending，生产 dispatcher 从未启动 → 永远无法 claim，v40 T2 根因）
+    expect(task.status).toBe("ready");
     expect(task.priority).toBe("medium");
     expect(task.dependencies).toEqual([]);
     expect(task.assignedAgent).toBeNull();
     const fetched = board.getTask(task.id);
     expect(fetched?.title).toBe("Setup");
+  });
+
+  itOrSkip("添加带未满足依赖的任务：初始状态保持 pending", async () => {
+    const dep = await board.addTask("board-1", makeTask({ title: "Dep" }));
+    expect(dep.status).toBe("ready"); // 无依赖 → ready
+    const child = await board.addTask("board-1", makeTask({ title: "Child", dependencies: [dep.id] }));
+    // 依赖未 done → 保持 pending，等 completeTask(dep) 触发 promote
+    expect(child.status).toBe("pending");
+  });
+
+  itOrSkip("添加任务时未知依赖 id（悬空链接）应报错（v40 T2：依赖传任务标题而非 id）", async () => {
+    await expect(
+      board.addTask("board-1", makeTask({ title: "Bad", dependencies: ["任务A"] })),
+    ).rejects.toThrow(/Unknown dependency task/);
   });
 
   itOrSkip("向不存在的 board 添加任务应抛错", async () => {
@@ -96,16 +113,11 @@ describe("KanbanBoard", () => {
 
   // ── 3. 任务状态流转 pending → ready → claimed → in_progress → done ──
 
-  itOrSkip("完整状态流转：pending → ready → claimed → in_progress → done", async () => {
+  itOrSkip("完整状态流转：ready → claimed → in_progress → done", async () => {
     const task = await board.addTask("board-1", makeTask({ title: "Flow" }));
-    expect(task.status).toBe("pending");
+    // 无依赖任务落盘即 ready，可直接被乐观锁领取
+    expect(task.status).toBe("ready");
 
-    // pending → ready（dispatch cycle 推进，无依赖）
-    const cycle1 = await board.runDispatchCycle({ staleTimeoutMs: 60_000 });
-    expect(cycle1.promoted).toContain(task.id);
-    expect(board.getTask(task.id)?.status).toBe("ready");
-
-    // ready → claimed（乐观锁领取）
     const claimed = await board.claimTask("agent-A", task.id);
     expect(claimed.status).toBe("claimed");
     expect(claimed.assignedAgent).toBe("agent-A");
@@ -301,7 +313,8 @@ describe("KanbanBoard", () => {
   itOrSkip("Dispatcher start/stop 触发 dispatch cycle", async () => {
     vi.useFakeTimers();
     const task = await board.addTask("board-1", makeTask({ title: "Disp" }));
-    expect(board.getTask(task.id)?.status).toBe("pending");
+    // 无依赖任务落盘即 ready；dispatch cycle 兜底回收 stale claim
+    expect(board.getTask(task.id)?.status).toBe("ready");
 
     board.startDispatcher(100, 60_000);
     // 推进 fake timer 触发定时器回调 + 微任务
@@ -341,7 +354,9 @@ describe("KanbanBoard", () => {
 
     expect(board.listTasks("board-1").map((t) => t.title)).toEqual(["A1"]);
     expect(board.listTasks("board-2").map((t) => t.title)).toEqual(["B1"]);
-    expect(board.listReadyTasks("board-1")).toHaveLength(0);
+    // 无依赖任务落盘即 ready（v40 T2 修复）：board-1 的 A1 应恰好 1 个 ready，
+    // 且只归属 board-1（B1 不会跨板出现在此）。
+    expect(board.listReadyTasks("board-1").map((t) => t.title)).toEqual(["A1"]);
   });
 
   itOrSkip("Board 隔离：B board 的 dispatch 不影响 A board 任务", async () => {

@@ -22,6 +22,20 @@ import * as fs from "fs";
 import * as path from "path";
 import * as crypto from "crypto";
 import { hasExplicitUnfinishedWork } from "./unfinished-work";
+import { ACCEPTANCE_FOOTER_MARKER } from "./acceptance-notice";
+
+/**
+ * 回复是否表明仍有未完成工作：模型自述（hasExplicitUnfinishedWork），或系统末轮
+ * 验收 footer 列出未达标硬指标（ACCEPTANCE_FOOTER_MARKER，来自 acceptance-notice
+ * 单一真相源）。两者任一命中都不能把任务标记 completed：
+ * footer 表示「任务明写的硬指标未全部达标」，是系统核验结论而非模型自述，
+ * 但完成判定必须同样尊重它——带着 footer 标 completed = 假完成态（v40 T2 实证：
+ * 模型 43 次工具调用后 summary.json 仍缺，footer 如实列出，runner 却照常 complete()）。
+ */
+export function hasUnfinishedOutcome(reply: string | null | undefined): boolean {
+  if (!reply) return false;
+  return hasExplicitUnfinishedWork(reply) || reply.includes(ACCEPTANCE_FOOTER_MARKER);
+}
 
 export type DurableTaskStatus =
   | "running" // 续跑进行中
@@ -255,18 +269,19 @@ export class DurableTaskRunner {
     this.bumpResumeCount(id);
     try {
       const reply = await this.resumeDriver(task);
-      // 完成判定 fail-closed：模型自己说「尚未创建 / 还没做 / 仍在进行」，就不能把
-      // 任务标记 completed。未用尽续跑次数时重新入队（新一轮有独立轮次与预算），
-      // 用尽后才 fail——宁可如实失败，也不能交付假完成态。
-      if (hasExplicitUnfinishedWork(reply)) {
+      // 完成判定 fail-closed：模型自己说「尚未创建 / 还没做 / 仍在进行」，或末轮
+      // 验收 footer 列出未达标硬指标，都不能把任务标记 completed。未用尽续跑次数时
+      // 重新入队（新一轮有独立轮次与预算），用尽后才 fail——宁可如实失败，
+      // 也不能交付假完成态（v40 T2：footer 已说明缺交付物却仍标 completed）。
+      if (hasUnfinishedOutcome(reply)) {
         if ((task.resumeCount ?? 0) < MAX_INCOMPLETE_RESUME_ATTEMPTS) {
-          this.appendProgress(id, "最终回复自述仍有剩余工作，自动重新续跑");
+          this.appendProgress(id, "最终回复自述仍有剩余工作或验收未达标，自动重新续跑");
           this.pause(id);
           // resume() 的 finally 会先清理 activeResume，延迟到下一拍再续跑
           setTimeout(() => { void this.resume(id); }, 50);
           return;
         }
-        this.fail(id, "任务未完成：模型最终回复自述仍有剩余工作（已用尽自动续跑次数）");
+        this.fail(id, "任务未完成：模型最终回复自述仍有剩余工作或验收未达标（已用尽自动续跑次数）");
         return;
       }
       this.complete(id, reply);
