@@ -230,6 +230,23 @@ function finishSummary(response: string): string {
 }
 
 /**
+ * 摘要回调的结果形态。
+ *
+ * ★ R15（hermes trajectory_compressor finish_reason 守卫，L436-441）：
+ * 调用方可以返回 `{ text, truncated }`——`truncated=true` 表示
+ * finish_reason==="length"（max_tokens 截断）。截断摘要入库会静默劣化
+ * 恢复上下文，必须视同失败（重试 → 规则回退），与 hermes 同纪律。
+ * 返回纯 string 的旧形态保持兼容（无截断信号）。
+ */
+export type SummaryCallResult = string | { text: string; truncated?: boolean };
+
+/** 归一化摘要回调结果（string → {text}；对象形态原样）。 */
+function normalizeSummaryResult(response: SummaryCallResult): { text: string; truncated: boolean } {
+  if (typeof response === "string") return { text: response, truncated: false };
+  return { text: response?.text ?? "", truncated: response?.truncated === true };
+}
+
+/**
  * TrajectoryCompressor — in-place 轨迹压缩器。
  */
 export class TrajectoryCompressor {
@@ -253,7 +270,7 @@ export class TrajectoryCompressor {
    */
   async compress(
     trajectory: LLMMessage[],
-    llmSummarizer: (prompt: string) => Promise<string>
+    llmSummarizer: (prompt: string) => Promise<SummaryCallResult>
   ): Promise<{ trajectory: LLMMessage[]; metrics: TrajectoryCompressionMetrics }> {
     const metrics: TrajectoryCompressionMetrics = {
       originalTokens: 0,
@@ -332,8 +349,22 @@ export class TrajectoryCompressor {
     for (let attempt = 0; attempt < this.config.maxRetries; attempt++) {
       try {
         metrics.summarizationApiCalls++;
-        const response = await llmSummarizer(prompt);
-        summary = finishSummary(response);
+        const response = normalizeSummaryResult(await llmSummarizer(prompt));
+        // ★ R15（hermes finish_reason 守卫）：finish_reason==="length"（max_tokens
+        //   截断）→ 摘要被中途切断，入库会静默劣化恢复上下文。视同失败：重试，
+        //   重试耗尽则 SUMMARY_FALLBACK（与 hermes "truncated summary never
+        //   silently stored" 同纪律）。此前只认 catch，length 截断完全不进恢复路径。
+        if (response.truncated) {
+          metrics.summarizationErrors++;
+          if (attempt >= this.config.maxRetries - 1) {
+            summary = SUMMARY_FALLBACK;
+            break;
+          }
+          const delay = this.config.retryDelay * Math.pow(2, attempt);
+          await new Promise((r) => setTimeout(r, delay * 1000));
+          continue;
+        }
+        summary = finishSummary(response.text);
         break;
       } catch (err) {
         metrics.summarizationErrors++;

@@ -50,6 +50,12 @@ export interface PruningStats {
   argsTruncated: number;
   originalChars: number;
   prunedChars: number;
+  /**
+   * ★ R15（hermes #101889 no-op lockout 诊断）：本轮**有**可裁剪产出但被
+   * minReclaimChars 门挡下（返回输入原对象 + 零 stats）——调用方据此按会话
+   * 去重发「回收量不足门槛」警告（上下文可能继续膨胀直到过门/压缩接管）。
+   */
+  belowGate?: boolean;
 }
 
 /**
@@ -60,6 +66,38 @@ export type PruneArchive = (content: string, toolName: string) => string | null;
 
 export interface PruneOptions {
   archive?: PruneArchive;
+  /**
+   * ★ R15（hermes context_compressor_prune._keep_running_turn）：当前运行轮
+   * （in-progress turn）的 user 行在 messages 中的下标；该下标起的一切消息
+   * 受保护，不被 3-pass 裁剪/摘要/stub。
+   *
+   * 此前保护只有 keepRecentN 纯计数尾部：中断恢复的会话里，上一轮遗留的
+   * 「未消化」工具结果（模型尚未基于它们做过推理）可能落在计数尾部之外，
+   * 被 stub 后 P0-5 写回使其**永久**驻留 history → 模型重跑或盲答。
+   *
+   * hermes fail-closed 语义（_keep_running_turn 返回 None 的分支）：
+   * 该下标不是 user 行（越界/无 user 行）→ **整轮跳过**，不退回计数尾部。
+   * EvoClaw 调用方传 -1 表示「本 messages 无运行轮」（纯 history 裁剪场景）
+   * → 回退 keepRecentN 计数保护。
+   *
+   * 边界对齐（hermes _align_boundary_backward）：保护尾部**不得劈开一个
+   * assistant 步骤的并行 tool 结果组**——turnStart 落在连续 tool 行中间时，
+   * 向前对齐到该组前的非 tool 行（该 assistant 步骤的 tool_calls 行），
+   * 整组同进同出。
+   */
+  turnStart?: number;
+  /**
+   * ★ R15（hermes proactive_prune_min_reclaim / _COLD_CACHE_MIN_RECLAIM_TOKENS 简化对位）：
+   * 本次裁剪省下的字符数低于此门时**不产出改动**（返回原 messages + 零 stats，
+   * 调用方据此跳过写回与请求体改写）——省 300 字符也击穿前缀缓存毫无意义，
+   * 缓存击穿应保持偶发（P0-7 纯追加布局下每次 commit 是唯一合法改写点）。
+   * 0/未设置 = 关闭（保持旧行为）。调用方按冷/热缓存选门（hermes 同参数）：
+   *   - 冷缓存（空闲 ≥5min 恢复，provider 前缀已过期）：16K tokens ≈ 64_000 chars
+   *   - 热缓存：4K tokens ≈ 16_000 chars
+   * 门控只抑制**本轮**产出：被挡的轮次对未裁剪内容重裁剪产生相同结果
+   * （P0-5 字节稳定不变量不受影响；回收量随内容单调增长，过门即一次性提交）。
+   */
+  minReclaimChars?: number;
 }
 
 export interface ToolOutputPrunerConfig {
@@ -89,6 +127,80 @@ export const DEFAULT_PRUNER_CONFIG: ToolOutputPrunerConfig = {
   keepRecentN: 3,
 };
 
+// ── 保护边界计算（★ R15，hermes context_compressor_prune）────────────────
+
+/**
+ * hermes `_align_boundary_backward`：保护尾边界落在**并行 tool 结果组**的
+ * 中间时（边界行是 tool 行），向前对齐到该组父步骤——组的最后一个非 tool
+ * 行若为带 tool_calls 的 assistant，边界移到该 assistant 之前（整组同进
+ * 同出，不劈开一个并行步骤的结果）；否则保持原边界。
+ */
+function alignProtectionBoundary(messages: ToolMessage[], boundaryIdx: number): number {
+  if (boundaryIdx <= 0 || boundaryIdx >= messages.length) return boundaryIdx;
+  if (messages[boundaryIdx].role !== "tool") return boundaryIdx;
+  // 向前找 tool 连续段的上一行
+  let check = -1;
+  for (let i = boundaryIdx - 1; i >= 0; i--) {
+    if (messages[i].role !== "tool") {
+      check = i;
+      break;
+    }
+  }
+  if (check >= 0) {
+    const row = messages[check];
+    if (row.role === "assistant" && Array.isArray(row.tool_calls) && row.tool_calls.length > 0) {
+      return check; // 保护边界前移到父 assistant 步骤
+    }
+  }
+  return boundaryIdx;
+}
+
+/**
+ * 计算受保护的行起点（protectFrom）：
+ * - 计数尾：最新 keepRecentN 条 tool 行起点（比 hermes 的「最新 N 行」更保守，
+ *   保留既有语义），经 alignProtectionBoundary 不劈并行批次；
+ * - ★ R15 运行轮保护（hermes _keep_running_turn）：turnStart（本 messages 的
+ *   user 行下标；-1/undefined = 无运行轮）有效时，protectFrom = min(两来源)——
+ *   运行轮及其之后的 tool 行一律不裁剪（模型尚未消化的调用不能被 stub）。
+ *
+ * @returns protectFrom 行下标；或 skippedReason（fail-closed：turnStart 指向
+ *   非 user 行——无法确定运行轮起点，整轮跳过，不退回计数尾——hermes
+ *   `prune:running_turn_unknown` 同语义）。
+ */
+function computeProtection(
+  messages: ToolMessage[],
+  keepRecentN: number,
+  turnStart?: number,
+): { protectFrom: number; skippedReason?: "running_turn_unknown" } {
+  let protectFrom = 0;
+  if (turnStart !== undefined && turnStart >= 0) {
+    const row = messages[turnStart];
+    if (!row || row.role !== "user") {
+      return { protectFrom: 0, skippedReason: "running_turn_unknown" };
+    }
+  }
+  // 计数尾：tool 行升序下标，最新 keepRecentN 条的起点
+  // （keepRecentN<=0 = 计数尾不保护任何行；tool 行不足 N 条 = 全保护）
+  let countTailFrom = 0;
+  if (keepRecentN > 0) {
+    const toolIndices: number[] = [];
+    for (let i = 0; i < messages.length; i++) {
+      if (messages[i].role === "tool") toolIndices.push(i);
+    }
+    if (toolIndices.length > keepRecentN) {
+      countTailFrom = alignProtectionBoundary(messages, toolIndices[toolIndices.length - keepRecentN]);
+    }
+  } else if (keepRecentN === 0) {
+    countTailFrom = messages.length;
+  }
+  protectFrom = countTailFrom;
+  if (turnStart !== undefined && turnStart >= 0) {
+    // user 行不是 tool 行，align 为恒等；直接取 min（运行轮保护优先）
+    protectFrom = Math.min(protectFrom, turnStart);
+  }
+  return { protectFrom };
+}
+
 // ── Pass 1: 去重 ────────────────────────────────────────────────────────────
 
 /**
@@ -106,13 +218,19 @@ function md5Hash(text: string): string {
  *   - 用 Set 跟踪已见哈希
  *   - 重复的旧消息替换为占位符
  *
+ * 保护下界（行下标）：≥ protectFrom 的行（运行轮 + 计数尾）不被占位符
+ * 替换——hermes pass 1 是 tail-agnostic 的（去重无损，最新一份始终全文），
+ * 但 EvoClaw 的占位符替换会写回 history（P0-5），运行轮里的重复调用
+ * 占位后模型看不到结果 → 重跑。故 EvoClaw 比 hermes 更保守：受保护行
+ * 不做占位替换（其哈希仍登记，供更早的重复项识别）。
+ *
  * @param messages 消息列表
- * @param keepRecentN 保留最近 N 条不裁剪
+ * @param protectFrom 受保护行起点（行下标）
  * @returns 去重后的消息列表 + 去重计数
  */
 function dedupToolOutputs(
   messages: ToolMessage[],
-  keepRecentN: number,
+  protectFrom: number,
 ): { messages: ToolMessage[]; deduplicated: number } {
   const seenHashes = new Set<string>();
   let deduplicated = 0;
@@ -126,18 +244,15 @@ function dedupToolOutputs(
     }
   }
 
-  // 保留最近 N 条工具消息不裁剪
-  const protectedIndices = new Set(toolIndices.slice(0, keepRecentN));
-
   for (const idx of toolIndices) {
-    if (protectedIndices.has(idx)) {
-      // 仍要记录哈希，避免后续重复
-      const content = result[idx].content as string;
+    const content = result[idx].content as string;
+    const protectedRow = idx >= protectFrom;
+    if (protectedRow) {
+      // 仍要记录哈希，避免更早的重复项误判（保护行自身不被替换）
       seenHashes.add(md5Hash(content));
       continue;
     }
 
-    const content = result[idx].content as string;
     // 幂等守卫（Hermes）：带「头尾截断 + spill 全文路径」标记的结果是
     // 模型重读全文的唯一入口（file_read/code_search full_output_path），
     // 不能被去重占位符替换——否则丢失重读通道。
@@ -347,20 +462,14 @@ function applySummaryPass(
   messages: ToolMessage[],
   config: ToolOutputPrunerConfig,
   archive?: PruneArchive,
+  protectFrom = 0,
 ): { messages: ToolMessage[]; summarized: number } {
   let summarized = 0;
-  // 保留最近 N 条不摘要
-  const toolIndices: number[] = [];
-  for (let i = 0; i < messages.length; i++) {
-    if (messages[i].role === "tool" && typeof messages[i].content === "string") {
-      toolIndices.push(i);
-    }
-  }
-  const protectedSet = new Set(toolIndices.slice(-config.keepRecentN));
-
+  // ★ R15：保护下界（行下标）取代纯计数尾部——运行轮（turnStart 起）与
+  // 批次对齐后的计数尾都不摘要（见 computeProtection）。
   const result = messages.map((msg, idx) => {
     if (msg.role !== "tool" || typeof msg.content !== "string") return msg;
-    if (protectedSet.has(idx)) return msg;
+    if (idx >= protectFrom) return msg;
     if (msg.content.length < config.summaryThreshold) return msg;
     // 跳过已是被裁剪的占位符
     if (msg.content.startsWith("[duplicate tool output removed")) return msg;
@@ -374,12 +483,15 @@ function applySummaryPass(
     const toolName = msg.name || "";
     const summarized_content = summarizeToolOutput(toolName, msg.content, config.summaryThreshold);
     if (summarized_content.length < msg.content.length) {
+      // ★ R15（hermes keep-whole / write-fail 语义）：摘要前先归档原文；
+      // 归档失败 → **保留原文不摘要**（fail-closed）——旧实现摘要即销毁，
+      // writeToolSpill 返回 null 时原文无回读路径、摘要又永久改写，双输。
+      const archivedPath = archive ? archive(msg.content, toolName) : null;
+      if (archive && !archivedPath) {
+        return msg;
+      }
       summarized++;
-      // ★ R12（hermes compression archive）：摘要前把原文归档到磁盘，摘要末尾
-      //   附回读路径。旧实现摘要即销毁——长任务后面需要早期测试输出/搜索
-      //   结果时只能重跑命令，而重跑常因环境变化得到不同结果。
       let content = summarized_content;
-      const archivedPath = archive?.(msg.content, toolName);
       if (archivedPath) {
         content += `\n\n[Full output archived at: ${archivedPath} — use file_read or code_search to inspect it]`;
       }
@@ -559,15 +671,21 @@ function truncateByBoundary(jsonStr: string, headChars: number): string {
 
 /**
  * Pass 3: 截断 tool_calls 中的 args JSON。
+ *
+ * ★ R15：保护下界（行下标）——idx >= protectFrom 的 assistant 消息
+ * （运行轮内模型刚发出的「canonical execution record」）不截断 args；
+ * 更早的历史 args 照常截断。
  */
 function truncateToolCallArgs(
   messages: ToolMessage[],
   config: ToolOutputPrunerConfig,
+  protectFrom = 0,
 ): { messages: ToolMessage[]; argsTruncated: number } {
   let argsTruncated = 0;
 
-  const result = messages.map((msg) => {
+  const result = messages.map((msg, idx) => {
     if (!msg.tool_calls || !Array.isArray(msg.tool_calls)) return msg;
+    if (idx >= protectFrom) return msg; // 运行轮内：保留模型自己的入参全文
 
     let modified = false;
     const newToolCalls = msg.tool_calls.map((tc) => {
@@ -614,11 +732,11 @@ export class ToolOutputPruner {
    * 执行 3-pass 裁剪。
    *
    * @param messages 消息列表
+   * @param options 归档回调 + ★ R15 保护/门控选项（turnStart / minReclaimChars）
    * @returns 裁剪后的消息列表 + 统计
    */
   prune(messages: ToolMessage[], options: PruneOptions = {}): { messages: ToolMessage[]; stats: PruningStats } {
     const originalChars = this.countChars(messages);
-    let current = messages;
     const stats: PruningStats = {
       deduplicated: 0,
       summarized: 0,
@@ -627,28 +745,74 @@ export class ToolOutputPruner {
       prunedChars: 0,
     };
 
+    // ★ R15：计算保护下界（行下标）——计数尾（批次对齐）与运行轮（turnStart）
+    //   取 min。运行轮 fail-closed：turnStart 指向非 user 行 → 整轮跳过。
+    const { protectFrom, skippedReason } = computeProtection(
+      messages,
+      this.config.keepRecentN,
+      options.turnStart,
+    );
+    if (skippedReason) {
+      stats.belowGate = true; // 复用诊断位：本轮未裁剪（原因不同，仅记「未产出」）
+      return { messages, stats };
+    }
+
+    let current = messages;
+    let changed = false;
+
     // Pass 1: 去重
     if (this.config.enableDedup) {
-      const result = dedupToolOutputs(current, this.config.keepRecentN);
-      current = result.messages;
-      stats.deduplicated = result.deduplicated;
+      const result = dedupToolOutputs(current, protectFrom);
+      if (result.deduplicated > 0) {
+        current = result.messages;
+        stats.deduplicated = result.deduplicated;
+        changed = true;
+      }
     }
 
     // Pass 2: 摘要
     if (this.config.enableSummary) {
-      const result = applySummaryPass(current, this.config, options.archive);
-      current = result.messages;
-      stats.summarized = result.summarized;
+      const result = applySummaryPass(current, this.config, options.archive, protectFrom);
+      if (result.summarized > 0) {
+        current = result.messages;
+        stats.summarized = result.summarized;
+        changed = true;
+      }
     }
 
-    // Pass 3: args 截断
+    // Pass 3: args 截断（assistant.tool_calls；同样受运行轮保护——运行轮内
+    // 的参数是模型刚发出的「canonical execution record」，截断会让模型丢失
+    // 自己上一步的入参。保护下界之外的旧 args 照常截断。）
     if (this.config.enableArgsTruncation) {
-      const result = truncateToolCallArgs(current, this.config);
-      current = result.messages;
-      stats.argsTruncated = result.argsTruncated;
+      const result = truncateToolCallArgs(current, this.config, protectFrom);
+      if (result.argsTruncated > 0) {
+        current = result.messages;
+        stats.argsTruncated = result.argsTruncated;
+        changed = true;
+      }
+    }
+
+    if (!changed) {
+      // 无产出：返回输入原对象（调用方据此短路下游 ContextPruningManager）
+      return { messages, stats };
     }
 
     stats.prunedChars = originalChars - this.countChars(current);
+
+    // ★ R15：min-reclaim 门（hermes warm/cold min-reclaim 简化对位）——
+    // 省下字符数低于门 → 不产出（返回原对象 + 零 stats + belowGate 诊断位），
+    // 避免为微小回收击穿前缀缓存。被挡的轮次下轮重裁剪同内容得同结果，
+    // P0-5 字节稳定不变量不受影响。
+    if (typeof options.minReclaimChars === "number" && options.minReclaimChars > 0
+        && stats.prunedChars < options.minReclaimChars) {
+      stats.belowGate = true;
+      stats.deduplicated = 0;
+      stats.summarized = 0;
+      stats.argsTruncated = 0;
+      stats.prunedChars = 0;
+      return { messages, stats };
+    }
+
     return { messages: current, stats };
   }
 

@@ -39,6 +39,76 @@ const usageAnchors = new Map<string, UsageAnchor>();
  */
 const persistFailureCounts = new Map<string, number>();
 
+/**
+ * ★ R15：per-session 压缩单飞（hermes _acquire_compression_lease 的最小对位）。
+ * idle 压缩与 overflow 压缩可交叠（compactConversationHistory 是 async）；
+ * 在飞 promise 登记于此，后到者等待同一次结果，绝不双跑摘要。
+ * 进程级 Map，重启自然清空（与 usage anchor 同生命周期）。
+ */
+const compactionInflight = new Map<string, Promise<void>>();
+
+/** R15：超阈值但被跳过门（冷却/反抖）挡住时，按 (会话, 原因) 去重的阻塞警告。 */
+const blockedWarnKeys = new Set<string>();
+
+/** R15：压缩 LLM 调用独立时间预算（ms）。超时/截断 → 规则摘要回退（hermes idle watchdog 语义）。 */
+const COMPACTION_SUMMARY_BUDGET_MS = 120_000;
+
+/**
+ * R15（hermes `_warn_context_overflow_blocked` 去重语义）：超阈值但压缩被
+ * 跳过门（失败冷却 / 连续无效反抖）挡住时，按会话去重警告——阻塞期每会话
+ * 只报一次，避免逐轮刷日志；压缩成功（或会话重置）后清 key，下次阻塞再报。
+ */
+export function warnBlockedOverThreshold(sessionId: string): void {
+  if (blockedWarnKeys.has(sessionId)) return;
+  blockedWarnKeys.add(sessionId);
+  process.stderr.write(
+    `[SessionPersistence] Session "${sessionId}" is over the compaction threshold but compaction is currently blocked ` +
+    `(summary-failure cooldown or repeated ineffective compaction). Context will keep growing; ` +
+    `start a new session or fix the summarizer/provider path to unblock auto-compaction.\n`,
+  );
+}
+
+/** 压缩成功 → 清除该会话的阻塞警告去重 key（hermes：回落窗口下 re-arm）。 */
+export function clearCompactionBlockedWarning(sessionId: string): void {
+  blockedWarnKeys.delete(sessionId);
+}
+
+/**
+ * R15：压缩摘要 LLM 调用的统一执行（时间预算 + 截断/失败结果归一）。
+ * 优先用 `llmSummarizerOutcome`（携带 finish_reason），否则回退 `llmSummarizer`。
+ * `Promise.race` 超时不取消底层调用（JS 无 AbortController 透传契约），
+ * 但结果已不再被采用——语义对齐 hermes「超时即放弃该摘要，走确定性回退」。
+ */
+async function runLlmSummaryWithBudget(
+  deps: SessionPersistenceDeps,
+  prompt: string,
+): Promise<{ text: string; truncated?: boolean; failed?: boolean; error?: string }> {
+  const invoke: (p: string) => Promise<{ text: string; truncated?: boolean }> =
+    deps.llmSummarizerOutcome ??
+    (async (p: string) => {
+      const text = await deps.llmSummarizer!(p);
+      return { text };
+    });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = await Promise.race([
+      invoke(prompt),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`compaction summary budget exceeded (${COMPACTION_SUMMARY_BUDGET_MS}ms)`)),
+          COMPACTION_SUMMARY_BUDGET_MS,
+        );
+      }),
+    ]);
+    return { text: result.text ?? "", truncated: result.truncated === true };
+  } catch (err) {
+    return { text: "", failed: true, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+
 function recordPersistFailure(sessionId: string): void {
   persistFailureCounts.set(sessionId, (persistFailureCounts.get(sessionId) ?? 0) + 1);
 }
@@ -94,6 +164,15 @@ export interface SessionPersistenceDeps {
    * compactionManager 可用时优先使用 LLM 摘要，失败则回退规则提取。
    */
   llmSummarizer?: (prompt: string) => Promise<string>;
+  /**
+   * ★ R15（hermes `5a501e5` finish_reason 守卫 + compression_deadline）：
+   * 摘要 LLM 调用的**完整结果**生成器（可选，优先级高于 llmSummarizer）。
+   * 返回 `{ text, truncated }`：`truncated=true` 表示 finish_reason==="length"
+   * （max_tokens 截断）——截断摘要入库会静默劣化恢复上下文（hermes 将其视为
+   * 硬失败），调用方据此走规则摘要回退 + 失败记账。
+   * 由 agent-model-executor 构造（读 callLLMOnce 的 truncatedByLength）。
+   */
+  llmSummarizerOutcome?: (prompt: string) => Promise<{ text: string; truncated?: boolean }>;
   /**
    * 空闲触发压缩阈值（秒）。0/未设置 = 关闭（默认）。
    * 对标 hermes `compression.idle_compact_after_seconds` 的 opt-in 语义。
@@ -415,6 +494,80 @@ export async function compactConversationHistory(
   const history = deps.conversationHistory.get(sessionId);
   if (!history || history.length <= keepRecentTurns * 2) return;
 
+  // ★ R15（hermes _acquire_compression_lease 最小对位）：per-session 单飞。
+  // idle 压缩（maybeIdleCompact）与 overflow 压缩（fix-1 恢复路径）可交叠
+  // （compactConversationHistory 是 async，无 in-flight 标记）→ 双跑摘要。
+  // 在飞时等待同一次结果（对齐 prepared-compaction 的单飞模式）；绝不双跑。
+  {
+    const inflight = compactionInflight.get(sessionId);
+    if (inflight) {
+      await inflight.catch(() => { /* 前次结果已定（成/败都不影响本次判定依据：history） */ });
+      return; // 前次刚压缩完或仍在跑 → 本轮不重复；下轮再判
+    }
+  }
+
+  // ── R15（hermes #101889 + D2 去重警告）：跳过门 ──
+  // 连续无效压缩（<10%×2）或摘要失败冷却期内 → 不再重烧 LLM 摘要；
+  // 超阈值但被挡时按会话去重警告（阻塞期只报一次），运维可看到「卡在哪」。
+  // 此前自动路径零记账零跳过门——坏摘要 provider/坏 transcript 时逐轮重烧 LLM 摘要。
+  if (deps.compactionManager?.shouldSkipCompaction()) {
+    warnBlockedOverThreshold(sessionId);
+    return;
+  }
+
+  // 单飞登记：本次压缩的 promise 挂到会话上（等待方共享同一次结果）。
+  const compactionPromise = (async () => {
+    await runCompactionBody(deps, sessionId, keepRecentTurns);
+  })();
+  compactionInflight.set(sessionId, compactionPromise);
+  try {
+    await compactionPromise;
+  } finally {
+    compactionInflight.delete(sessionId);
+  }
+}
+
+/**
+ * R15（hermes conversation_compression_telemetry 最小对位）：每次压缩**尝试**
+ * 一行内容无关 JSON 遥测（outcome/method/tokens 前后值——不含摘要正文，
+ * 与 hermes "refused candidates strip effect fields / 无敏感内容" 同纪律）。
+ * 用途：阈值调优、证明压缩确实回收了 token（P0 缓存审计同款取证需求）、
+ * 定位「超阈值但反复被挡」的会话。单行 stdout，便于 `grep` 与离线聚合。
+ */
+export function emitCompactionAttemptRecord(record: {
+  sessionId: string;
+  trigger: string;
+  outcome: "committed" | "refused_would_grow" | "skipped_blocked" | "failed";
+  method: "prepared" | "llm" | "rule" | string;
+  tokensBefore?: number;
+  tokensAfter?: number;
+  durationMs?: number;
+}): void {
+  const line = {
+    event: "compaction_attempt",
+    sessionId: record.sessionId,
+    trigger: record.trigger,
+    outcome: record.outcome,
+    method: record.method,
+    ...(typeof record.tokensBefore === "number" ? { tokens_before: record.tokensBefore } : {}),
+    ...(typeof record.tokensAfter === "number" ? { tokens_after: record.tokensAfter } : {}),
+    ...(typeof record.durationMs === "number" ? { duration_ms: record.durationMs } : {}),
+    ts: new Date().toISOString(),
+  };
+  process.stdout.write(JSON.stringify(line) + "\n");
+}
+
+/**
+ * R15：压缩主体（原 compactConversationHistory 的正文，供单飞包装调用）。
+ */
+async function runCompactionBody(
+  deps: SessionPersistenceDeps,
+  sessionId: string,
+  keepRecentTurns: number,
+): Promise<void> {
+  const history = deps.conversationHistory.get(sessionId) || [];
+  if (history.length <= keepRecentTurns * 2) return;
+
   // ── R11 GAP-4：压缩前 fail-closed 门（对标 hermes conversation_compression_checkpoint）──
   // 持久层静默失败未恢复（会话有落盘失败记录且此后无一次成功落盘）→ 拒绝压缩：
   // 压缩重写内存 history，未归档进 JSONL 的上下文会真丢。宁可不压缩（下轮重试
@@ -449,6 +602,8 @@ export async function compactConversationHistory(
   // Use CompactionManager if available for richer summary with successor transcripts
   let summary = "";
   let successorId = sessionId;
+  /** R15 遥测：本次摘要方法（prepared 命中 / llm 成功 / rule 回退）。 */
+  let summaryMethod: "prepared" | "llm" | "rule" = "rule";
   // ── R11 GAP-2：取用预压缩摘要（若窗口仍一致）。命中 → 跳过同步 LLM 摘要
   // 调用（首 token 延迟的来源）；失配/无候选 → 照旧内联（fail-closed）。
   const prepared = takePreparedSummary(sessionId, history);
@@ -459,6 +614,14 @@ export async function compactConversationHistory(
     // 对标 Hermes ContextCompressor._generate_summary：用辅助 LLM 生成结构化摘要。
     // buildLLMSummaryPrompt 此前是死代码（定义但从未调用），现接入活路径。
     // LLM 调用失败时回退规则提取（buildSummary），保证不中断压缩流程。
+    // ★ R15（hermes compression_deadline + record_timeout_failure + finish_reason 守卫）：
+    //   1. 压缩 LLM 调用带独立时间预算（默认 120s，可配）——压缩自身不能挂死用户
+    //      回合（hermes idle watchdog 语义的最小对位；超时 → 规则摘要回退）。
+    //   2. finish_reason==="length"（截断摘要）视为失败：截断入库会静默劣化恢复
+    //      上下文（hermes _summary 的 length 硬失败语义），走同样的回退。
+    //   3. 失败/截断均 recordSummaryFailure("transient") 记账——此前自动路径
+    //      零记账（只有 idle 路径调用），坏 transcript/坏摘要 provider 时逐轮
+    //      重烧 LLM 摘要（hermes #101889 成本放大器）。
     let compaction = deps.compactionManager.buildSummary(sessionId, olderTurnData);
     if (prepared) {
       // GAP-2：预压缩摘要直接替换（后台 pass 已用同一 buildLLMSummaryPrompt 生成）
@@ -466,20 +629,28 @@ export async function compactConversationHistory(
         ...compaction,
         summary: prepared,
       };
+      summaryMethod = "prepared";
       process.stdout.write(`[SessionPersistence] Used prepared compaction summary for session "${sessionId}" (spliced, no inline LLM call)\n`);
-    } else if (deps.llmSummarizer) {
-      try {
-        const llmPrompt = deps.compactionManager.buildLLMSummaryPrompt(olderTurnData);
-        const llmSummaryText = await deps.llmSummarizer(llmPrompt);
-        if (llmSummaryText && llmSummaryText.trim()) {
-          // 用 LLM 摘要替换规则摘要的 summary 字段
-          compaction = {
-            ...compaction,
-            summary: llmSummaryText.trim(),
-          };
-        }
-      } catch (err) {
-        process.stderr.write(`[SessionPersistence] LLM summarizer failed, falling back to rule-based: ${err}\n`);
+    } else if (deps.llmSummarizerOutcome || deps.llmSummarizer) {
+      const llmPrompt = deps.compactionManager.buildLLMSummaryPrompt(olderTurnData);
+      const outcome = await runLlmSummaryWithBudget(deps, llmPrompt);
+      if (outcome.truncated) {
+        // ★ R15：max_tokens 截断的摘要不入库（质量骤降且用户无感知）。
+        deps.compactionManager.recordSummaryFailure("transient");
+        process.stderr.write(`[SessionPersistence] LLM summary truncated (finish_reason=length) — falling back to rule-based, 30s cooldown armed\n`);
+      } else if (outcome.failed) {
+        deps.compactionManager.recordSummaryFailure("transient");
+        process.stderr.write(`[SessionPersistence] LLM summarizer failed (${outcome.error ?? "timeout"}), falling back to rule-based: cooldown armed\n`);
+      } else if (outcome.text && outcome.text.trim()) {
+        compaction = {
+          ...compaction,
+          summary: outcome.text.trim(),
+        };
+        summaryMethod = "llm";
+      } else {
+        // 空摘要视同失败（hermes：空结果不提交）
+        deps.compactionManager.recordSummaryFailure("transient");
+        process.stderr.write(`[SessionPersistence] LLM summarizer returned empty — falling back to rule-based: cooldown armed\n`);
       }
     }
 
@@ -519,6 +690,7 @@ export async function compactConversationHistory(
     if (prepared) {
       // GAP-2：预压缩摘要命中（无 compactionManager 的路径）
       summary = prepared;
+      summaryMethod = "prepared";
       process.stdout.write(`[SessionPersistence] Used prepared compaction summary for session "${sessionId}" (spliced, no inline LLM call)\n`);
     } else {
       const userMessages = olderEntries
@@ -544,6 +716,34 @@ export async function compactConversationHistory(
     { role: "system", content: summary || "[Previous conversation has been compacted.]" },
     ...recentEntries,
   ];
+
+  // ── R15（hermes _ensure_compressed_keeps_last_assistant_reply / reply_anchor #118900）──
+  // 用户刚读到的那条 assistant 回复若被折进摘要区（keepRecentTurns 配小 /
+  // 尾部全 scaffolding 时），按时间序拉回（摘要之后、recent 段之前）——
+  // 纯移动不重写正文。此前 CompactionManager.ensureLastAssistantMessageInTail
+  // 全仓零调用（死码；语义取 hermes reply_anchor 的最小对位：EvoClaw 压缩是
+  // 摘要式 + P0-9 整轮布局，无 tool_call_id 复用歧义，无需 hermes 的
+  // twin/neighbor 扫描；带 tool_calls 的行不拉回——孤儿 tool_calls 会 400）。
+  if (deps.compactionManager && olderEntries.length > 0) {
+    const lastVisibleAssistant = [...olderEntries]
+      .reverse()
+      .find(
+        (e) =>
+          e.role === "assistant" &&
+          typeof e.content === "string" &&
+          e.content.trim().length > 0 &&
+          !("tool_calls" in e && (e as { tool_calls?: unknown }).tool_calls),
+      );
+    if (lastVisibleAssistant) {
+      const alreadyInTail = compacted.some(
+        (m) => m.role === "assistant" && m.content === lastVisibleAssistant.content,
+      );
+      if (!alreadyInTail) {
+        compacted.splice(1, 0, { role: "assistant", content: lastVisibleAssistant.content });
+        process.stdout.write(`[SessionPersistence] Re-anchored last assistant reply into compaction tail for session "${sessionId}"\n`);
+      }
+    }
+  }
 
   // ── fix-5: 确保压缩后的历史以 user turn 结束（对齐 hermes _ensure_compressed_has_user_turn） ──
   // 如果压缩后历史末尾不是 user 消息，LLM 可能没有明确的"用户请求"可响应，
@@ -580,6 +780,56 @@ export async function compactConversationHistory(
       // 快照注入失败不阻断压缩（模型仍有摘要可用）
       process.stderr.write(`[SessionPersistence] Todo snapshot injection failed: ${err instanceof Error ? err.message : String(err)}\n`);
     }
+  }
+
+  // ── R15（hermes _salvage_or_refuse_grown_transcript #88568）：提交点防膨胀守卫 ──
+  // 摘要+保留量 > 原文（rough 对比，与 needsCompaction 同口径）时：
+  //   1. 一次机械 salvage——把摘要文本截到预算内（摘要通常比被压区短不了多少，
+  //      截 500 词 LLM 摘要到预算内即可转正）；
+  //   2. 仍膨胀 → 拒绝提交，history 原文不动，recordSummaryFailure 计入无效 strike
+  //      （让 shouldSkipCompaction 反抖断路器 latch，不再每轮重试同一失败摘要）。
+  // 此前压缩前不看 token 对比——LLM 摘要比被压区还长也照提交（净增 context，
+  // 且下一轮 needsCompaction 仍为真 → 逐轮重压缩，成本与延迟双放大）。
+  //
+  // 休眠条件（EvoClaw 差异，写明）：被压区 < 4096 tokens 时守卫不激活——
+  // 小会话的压缩帧开销（SUMMARY_PREFIX + 合成 user 行 + 回复锚定 ≈ 百 token 级
+  // 常数）会让「整体压缩后 > 原文」成为小会话的正常形态，若激活会永久拒绝
+  // 小会话压缩（R11 直接调用路径的行为回归）。生产中压缩只在超阈值（被压区
+  // 远大于 4096）时触发，守卫恒激活，语义与 hermes 一致。
+  {
+    const regionTokens = estimateMessagesTokens(olderEntries.map((h) => ({ role: h.role, content: h.content })));
+    const guardActive = regionTokens >= 4096;
+    const tokensBefore = estimateMessagesTokens(history.map((h) => ({ role: h.role, content: h.content })));
+    let tokensAfter = estimateMessagesTokens(compacted.map((m) => ({ role: m.role, content: m.content })));
+    if (guardActive && tokensAfter > tokensBefore) {
+      // salvage：摘要（compacted[0]）截到预算内。char 预算按 0.25 token/char 反算。
+      const summaryMsg = compacted[0];
+      if (summaryMsg && typeof summaryMsg.content === "string") {
+        const othersChars = compacted.slice(1).reduce((n, m) => n + (typeof m.content === "string" ? m.content.length : 0), 0);
+        const summaryBudgetChars = Math.max(0, Math.floor((tokensBefore * 4 - othersChars) * 0.95));
+        const cutLen = Math.min(summaryMsg.content.length, summaryBudgetChars);
+        if (cutLen < summaryMsg.content.length) {
+          const truncated = summaryMsg.content.slice(0, cutLen);
+          compacted[0] = { role: summaryMsg.role, content: truncated + "\n[summary salvaged to fit]" };
+          tokensAfter = estimateMessagesTokens(compacted.map((m) => ({ role: m.role, content: m.content })));
+          process.stdout.write(`[SessionPersistence] Compaction grew the transcript — salvaged summary ${summaryMsg.content.length}→${cutLen} chars for session "${sessionId}"\n`);
+        }
+      }
+    }
+    if (guardActive && tokensAfter > tokensBefore) {
+      // 仍膨胀（保留的 recent 段本身就超预算）→ 拒绝提交。
+      process.stderr.write(
+        `[SessionPersistence] Compaction REFUSED for session "${sessionId}": compacted ${tokensAfter} > original ${tokensBefore} tokens after salvage. ` +
+        `Keeping the original transcript; ineffective-compaction strike recorded (further compaction attempts blocked until state resets).\n`,
+      );
+      deps.compactionManager?.recordSummaryFailure("transient");
+      emitCompactionAttemptRecord({ sessionId, trigger: deps.compactionReason ?? "auto", outcome: "refused_would_grow", method: summaryMethod, tokensBefore, tokensAfter });
+      return;
+    }
+    // 提交成功 → 记录压缩效果（有效压缩重置反抖计数；<10% 节省计 strike）+ 清阻塞警告去重。
+    deps.compactionManager?.recordCompressionEffect(tokensBefore, tokensAfter);
+    clearCompactionBlockedWarning(sessionId);
+    emitCompactionAttemptRecord({ sessionId, trigger: deps.compactionReason ?? "auto", outcome: "committed", method: summaryMethod, tokensBefore, tokensAfter });
   }
 
   deps.conversationHistory.set(sessionId, compacted);
@@ -725,10 +975,11 @@ export async function maybeIdleCompact(
   await compactConversationHistory(deps, sessionId);
 
   const tokensAfter = estimateRequestTokens(deps, sessionId, systemPrompt);
+  // 抬高下次 idle floor（#97239 不变量）。
+  // ★ R15：反抖记账（recordCompressionEffect）已移到 compactConversationHistory
+  //   提交点（auto/idle 统一口径）——此处不再重复记录，否则一次 <10% 节省的
+  //   压缩会被计两次 strike，提前触顶 INEFFECTIVE_LIMIT。
   tracker.recordCompaction(sessionId, tokensAfter, now);
-  // 让 CompactionManager 的反抖动计数器生效（此前 recordCompressionEffect 是死代码）：
-  // 连续两次无效压缩会让后续空闲压缩在冷却内被拒绝，避免反复白跑全量摘要。
-  deps.compactionManager?.recordCompressionEffect(tokensBefore, tokensAfter);
 
   return { triggered: true, idleGapSeconds, tokensBefore, tokensAfter };
 }

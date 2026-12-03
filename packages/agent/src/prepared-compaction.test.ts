@@ -190,6 +190,10 @@ describe("R11 GAP-2: compactConversationHistory 取用预压缩摘要", () => {
         buildLLMSummaryPrompt: () => "内联 prompt",
         buildSuccessorPrompt: (c: { summary: string }) => c.summary,
         buildMemoryEntry: () => ({ content: "", type: "system", metadata: { source: "compaction", tags: [], importance: 0 } }),
+        // ★ R15：compaction-manager 新接口（压缩门控族）——桩补齐最小面
+        shouldSkipCompaction: () => false,
+        recordSummaryFailure: () => {},
+        recordCompressionEffect: () => {},
       } as unknown as SessionPersistenceDeps["compactionManager"],
     }, sid);
     expect(maybePrepareCompaction(deps, sid, 95_000)).toBe(true);
@@ -219,6 +223,10 @@ describe("R11 GAP-2: compactConversationHistory 取用预压缩摘要", () => {
         buildLLMSummaryPrompt: () => "内联 prompt",
         buildSuccessorPrompt: (c: { summary: string }) => c.summary,
         buildMemoryEntry: () => ({ content: "", type: "system", metadata: { source: "compaction", tags: [], importance: 0 } }),
+        // ★ R15：compaction-manager 新接口（压缩门控族）——桩补齐最小面
+        shouldSkipCompaction: () => false,
+        recordSummaryFailure: () => {},
+        recordCompressionEffect: () => {},
       } as unknown as SessionPersistenceDeps["compactionManager"],
     }, sid);
     expect(maybePrepareCompaction(deps, sid, 95_000)).toBe(true);

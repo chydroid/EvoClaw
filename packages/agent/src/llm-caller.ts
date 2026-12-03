@@ -1609,6 +1609,15 @@ export function parseMimeTypeFromDataUri(dataUri: string): string {
 //   WeakMap 键为数组引用，数组被替换时自动失效，安全无内存泄漏。
 const _lastIndexCache = new WeakMap<Array<{ role: string; content?: unknown }>, Map<string, number>>();
 
+/**
+ * ★ R15（hermes #101889 / _warn_reclamation_no_op 去重）：pruner below-gate
+ * 锁死的 per-session 去重标记。会话超阈值但裁剪回收量反复不达 min-reclaim
+ * 门时，按会话只警告一次（pruner 产出实际裁剪时解除），避免逐轮刷日志。
+ * 模块级 Set（与 idle tracker 同生命周期），会话结束无需显式清理（上限
+ * 受会话总数约束，条目为短字符串）。
+ */
+const pruneBelowGateWarned = new Set<string>();
+
 function lastIndexOfRole(
   messages: Array<{ role: string; content?: unknown }>,
   role: string,
@@ -5688,12 +5697,42 @@ export async function tryCallLLM(
           tool_calls: m.tool_calls as typeof toolMessages[0]["tool_calls"],
           name: m.name,
         }));
+        // ★ R15（hermes context_compressor_prune 门控族）：
+        // 1. turnStart（运行轮保护）：CE 路径末行 = 当前 user 行——其后一切受保护
+        //    （hermes _keep_running_turn 最小对位：模型尚未消化的行不被 stub；
+        //    fallback 路径当前 user 行尚未 push → -1，回退 keepRecentN 计数尾 +
+        //    批次边界对齐——计数尾落在并行 tool 结果组中间时对齐到父 assistant 步骤）。
+        // 2. minReclaimChars（min-reclaim 门）：省下的字符低于门时不产出改动
+        //    （返回原对象 + 零 stats → 写回与请求体改写都跳过）——省 300 字符
+        //    击穿前缀缓存无意义，缓存击穿应保持偶发（hermes 同参数：冷 16K tokens
+        //    ≈ 64K chars / 热 4K tokens ≈ 16K chars；按空闲间隔 ≥5min 判冷）。
+        const trackerGap = deps.idleCompactionTracker?.getIdleGapSeconds(sessionId);
+        const coldCache = (trackerGap ?? 0) >= 300;
+        const minReclaimChars = coldCache ? 64_000 : 16_000;
+        const turnStart = deps.contextEngineResult ? messages.length - 1 : -1;
         pruneResult = pruner.prune(toolMessages, {
           // R12：被摘要的旧工具输出先归档（脱敏 + 长行切分），摘要末尾带回读路径。
           // 长任务后续需要早期测试输出时可直接 file_read，不必重跑命令。
+          // ★ R15：归档失败 keep-whole——pruner 内部 fail-closed（原文保留不摘要）。
           archive: (content, toolName) =>
             writeToolSpill(deps.workspacePath, `pruned-${toolName || "tool"}`, content)?.path ?? null,
+          turnStart,
+          minReclaimChars,
         });
+        if (pruneResult.stats.deduplicated > 0 || pruneResult.stats.summarized > 0 || pruneResult.stats.argsTruncated > 0) {
+          // 有实际裁剪产出 → 解除该会话的 below-gate 去重标记（hermes：
+          // 「Reclamation just ran: let a future lockout warn again」）。
+          pruneBelowGateWarned.delete(sessionId);
+        } else if (pruneResult.stats.belowGate) {
+          // ★ R15（hermes #101889 回收 no-op 锁死诊断，_warn_reclamation_no_op 去重）：
+          // 本轮有可裁剪候选但回收量不达 min-reclaim 门 → 跳过提交。上下文在膨胀
+          // 而裁剪反复被挡的失效模式此前完全静默——按会话去重警告一次
+          // （有实际产出时解除，再锁死再报），提示压缩是接管路径。
+          if (!pruneBelowGateWarned.has(sessionId)) {
+            pruneBelowGateWarned.add(sessionId);
+            asyncLog(`[AgentModelExecutor] ToolOutputPruner below-gate: reclaim < ${minReclaimChars} chars (cold=${coldCache}) for session "${sessionId}" — skipping commit; context may keep growing until auto-compaction takes over (warned once per session)\n`);
+          }
+        }
         if (pruneResult.stats.deduplicated > 0 || pruneResult.stats.summarized > 0 || pruneResult.stats.argsTruncated > 0) {
           asyncLog(`[AgentModelExecutor] ToolOutputPruner: ${pruneResult.stats.deduplicated} deduped, ${pruneResult.stats.summarized} summarized, ${pruneResult.stats.argsTruncated} args truncated, saved ~${pruneResult.stats.prunedChars} chars\n`);
           // Apply pruned content back to messages

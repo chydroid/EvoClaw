@@ -1225,6 +1225,40 @@ export class AgentModelExecutor {
   }
 
   /**
+   * ★ R15（hermes _compute_threshold_tokens #14690 / #43547 对齐）：
+   * 压缩阈值的**有效值** = min(显式阈值, 75%×(真实窗口 − 输出保留))。
+   *
+   * 100K 硬编码（DEFAULT）的问题：32K 窗口本地模型要等 context **溢出**
+   * （provider 413/400 循环）才触发压缩；1M 窗口模型又过早压缩（摘要浪费）。
+   * hermes 同语义取最小对位：可用输入预算 = 有效窗口 − max_tokens（provider
+   * 与 provider 共享同一窗口），触发点 = 预算的 75%（hermes 小窗口
+   * effective threshold percent 下限 0.75）。**只降不升**：大窗口模型或
+   * 显式调高的阈值保持现值。
+   *
+   * 在 deps 构建点调用（而非 chat() 内突变实例字段）：P0-1 的 LLMCallerDeps
+   * 缓存冻结构建时快照，突变无法穿透缓存；构建时重算保证每份 deps 携带
+   * 当前窗口解析结果（窗口解析每次走 resolveContextWindow，成本 O(catalog)）。
+   * 异常/解析失败 → 回退显式阈值（保守：不改变既有行为）。
+   */
+  effectiveCompactionTokenThreshold(): number {
+    const explicit = this.compactionTokenThreshold;
+    try {
+      const window = resolveContextWindow({
+        model: this.getActiveModelName(),
+        userOverride: this.readConfiguredContextWindow(),
+      });
+      const outputReservation = Number.isFinite(this.config?.maxTokens) ? this.config.maxTokens : 0;
+      const inputBudget = Math.max(0, window.limit - outputReservation);
+      if (inputBudget <= 0) return explicit;
+      const windowBound = Math.floor(inputBudget * 0.75);
+      if (windowBound < explicit) return windowBound;
+      return explicit;
+    } catch {
+      return explicit;
+    }
+  }
+
+  /**
    * 设置空闲触发压缩阈值（秒）。<=0 关闭（默认）。
    * 对标 hermes `compression.idle_compact_after_seconds`。
    */
@@ -1369,7 +1403,7 @@ export class AgentModelExecutor {
       sessionDataDir: this.sessionDataDir,
       sessionPersistenceEnabled: this.sessionPersistenceEnabled,
       autoCompactionEnabled: this.autoCompactionEnabled,
-      compactionTokenThreshold: this.compactionTokenThreshold,
+      compactionTokenThreshold: this.effectiveCompactionTokenThreshold(),
       idleCompactAfterSeconds: this.idleCompactAfterSeconds,
       idleCompactionTracker: this.idleCompactionTracker,
       // R11 GAP-23：todo 压缩后重注入（见 setTodoSnapshotProvider）
@@ -1385,20 +1419,41 @@ export class AgentModelExecutor {
       // LLM 摘要生成器：调用 callLLMOnce 用第一个 provider 生成摘要。
       // 对标 Hermes ContextCompressor 的辅助 LLM 调用。
       llmSummarizer: async (prompt: string): Promise<string> => {
-        const provider = this.providers[0];
-        if (!provider) return "";
-        const result = await callLLMOnceFn(
-          provider,
-          [{ role: "user", content: prompt }],
-          [],
-          "none",
-          undefined,
-          this.getLLMCallerDeps(),
-        );
-        if (result?.message?.content) return result.message.content;
-        return "";
+        const outcome = await this.invokeSummaryLLM(prompt);
+        return outcome.text;
       },
+      // ★ R15（hermes finish_reason 守卫 + compression_deadline）：携带
+      // finish_reason 的摘要结果生成器——截断摘要（max_tokens 切断）在
+      // session-persistence 侧视同失败（回退规则摘要 + 失败记账），不再静默入库。
+      llmSummarizerOutcome: (prompt: string) => this.invokeSummaryLLM(prompt),
     };
+  }
+
+  /**
+   * R15：摘要 LLM 调用（llmSummarizer / llmSummarizerOutcome 的共享实现）。
+   * 返回 `{ text, truncated }`：`truncated` 透传 callLLMOnce 的 truncatedByLength
+   * （finish_reason==="length"，llm-caller.ts:4386 已计算但此前零消费方）。
+   */
+  private async invokeSummaryLLM(prompt: string): Promise<{ text: string; truncated: boolean }> {
+    const provider = this.providers[0];
+    if (!provider) return { text: "", truncated: false };
+    try {
+      const result = await callLLMOnceFn(
+        provider,
+        [{ role: "user", content: prompt }],
+        [],
+        "none",
+        undefined,
+        this.getLLMCallerDeps(),
+      );
+      return {
+        text: result?.message?.content ?? "",
+        truncated: result?.truncatedByLength === true,
+      };
+    } catch (err) {
+      // 与旧 llmSummarizer 同语义：调用失败抛给上层 try/catch（回退规则摘要）。
+      throw err;
+    }
   }
 
   /** Build the deps object for LLM caller module */
@@ -1427,7 +1482,7 @@ export class AgentModelExecutor {
       workspacePath: this.workspacePath,
       sessionPersistenceEnabled: this.sessionPersistenceEnabled,
       autoCompactionEnabled: this.autoCompactionEnabled,
-      compactionTokenThreshold: this.compactionTokenThreshold,
+      compactionTokenThreshold: this.effectiveCompactionTokenThreshold(),
       idleCompactAfterSeconds: this.idleCompactAfterSeconds,
       idleCompactionTracker: this.idleCompactionTracker,
       // R11 GAP-23：todo 压缩后重注入（见 setTodoSnapshotProvider）

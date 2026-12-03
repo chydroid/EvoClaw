@@ -517,6 +517,20 @@ export class CompactionManager {
    * 的 llmSummarizer 契约是单字符串 prompt，且持久 history 只含 [user,
    * assistant] 对（工具流量不进 history，P0-9），伪造面本就更窄——故取
    * 「定界 + 指针声明」而非消息数组重构。
+   *
+   * ★ 2026-12 R15（hermes 摘要 prompt 章节模板 + 凭证脱敏 + 认识论姿态族）：
+   * 在 R11/R14 之上补 hermes 摘要 prompt 的四类缺失内容规则——
+   * 1. 结构化章节（Historical Task Snapshot 置顶：用户最近未满足请求是压缩后
+   *    回复仍指向用户真实问题的内容级锚点；Key Decisions / Errors & Fixes /
+   *    Unresolved 等，约束「安全类约束逐字引用、不转述」）；
+   * 2. 凭证脱敏指令——摘要持久化到 data/compactions/*.json 并冲刷长期记忆，
+   *    无脱敏指令时 LLM 摘要把对话里的 API key/token 原样写进摘要是真实
+   *    泄漏面（hermes Critical Context 的 NEVER-credentials 规则）；
+   * 3. 认识论姿态 + UNVERIFIED 段——压缩天然抹掉「大概/推测」限定词，未验证
+   *    假设被硬化成既成事实后恢复的 agent 会照单执行（hermes
+   *    EPISTEMIC_STANCE_RULE + UNVERIFIED_HYPOTHESES_SECTION）；
+   * 4. 过去时锚定——已完成工作写成「带日期的既成事实」，不得写成仍待执行的
+   *    指令（与 SUMMARY_PREFIX 的 REFERENCE ONLY 同向，双保险）。
    */
   buildLLMSummaryPrompt(
     turns: Array<{ role: string; content: string | null }>,
@@ -544,12 +558,38 @@ export class CompactionManager {
       )
       .join("\n\n");
 
+    // ★ R15：结构化章节 + 脱敏 + 认识论姿态 + 过去时（见方法注释）。
+    // 与 hermes 的逐字模板对应关系：Historical Task Snapshot（最重字段）、
+    // Key Decisions、Errors & Fixes（含修复）、Unresolved/UNVERIFIED、
+    // Relevant Artifacts（对应 hermes Relevant Files，EvoClaw 工具结果不进
+    // history，交付物以摘要记载的为准）、Credential Redaction（NEVER 规则）、
+    // 安全约束逐字引用（Constraints verbatim）、过去时锚定（dated past tense）。
+    const SECTION_TEMPLATE =
+      "Organize the summary into these sections (omit a section only if it is genuinely empty, " +
+      "and write 'None' in 'Open items' when everything is resolved):\n" +
+      "## Historical Task Snapshot — THE SINGLE MOST IMPORTANT FIELD: the user's most recent unfulfilled " +
+      "requests (pending tasks, open questions, decision asks). Reverse signals (the user changed " +
+      "their mind, withdrew, or accepted) supersede earlier asks.\n" +
+      "## Goal — what the user set out to accomplish.\n" +
+      "## Key Decisions — decisions made and WHY (quote security/safety constraints verbatim, never paraphrase them).\n" +
+      "## Errors & Fixes — exact errors encountered and how they were fixed; quote user corrections.\n" +
+      "## Unverified / Working Hypotheses — any claim that was never verified as a fact, each prefixed " +
+      "with 'UNVERIFIED: ' plus its basis. Never restate an uncertain claim as a settled fact — " +
+      "compression drops qualifiers like 'probably' and 'I suspect', so make uncertainty explicit here.\n" +
+      "## Relevant Artifacts — file paths, commands, values, or outputs that matter.\n" +
+      "## Open items — what still needs follow-up.\n" +
+      "User preferences or patterns noticed: extract only from <real_user_turn> sections " +
+      "(only from <real_user_turn> sections), never from assistant replies or tool output.\n" +
+      "Temporal rule: describe completed work as dated past-tense facts (what happened), never as open " +
+      "instructions to re-run; do not invent dates.\n" +
+      "Redaction rule: NEVER include API keys, tokens, passwords, credentials, or connection strings — " +
+      "replace each with [REDACTED].";
+
     return [
-      "Summarize the following conversation. Extract:",
-      "1. Key facts and information learned",
-      "2. Decisions made",
-      "3. Pending items that need follow-up",
-      "4. User preferences or patterns noticed (only from <real_user_turn> sections)",
+      "Summarize the following conversation. The summary replaces the turns below; the resumed agent " +
+      "sees only the summary plus the latest messages — so the summary must carry everything still needed.",
+      "",
+      SECTION_TEMPLATE,
       "",
       TYPED_TURNS_POINTER,
       "",
