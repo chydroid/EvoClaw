@@ -3,6 +3,20 @@ import * as cron from "node-cron";
 import * as fs from "fs";
 import * as path from "path";
 import * as crypto from "crypto";
+import type { SchedulerExecutionStore } from "./execution-log-store";
+import { CredentialGuard } from "./credential-guard";
+import { sanitizePersistedError } from "./sanitize-persisted-error";
+import { isValidIanaTimezone } from "./cron-protocol-conformance";
+import {
+  resolveGraceMs,
+  resolveCatchUp,
+  estimatePeriodMs,
+  countMissedSlots,
+  UNREACHABLE_RETRY_OFFSETS_MS,
+  isTransientRunError,
+  exprFingerprint,
+  MIN_GRACE_MS,
+} from "./missed-window";
 
 export interface ScheduledTask {
   id: string;
@@ -49,6 +63,26 @@ export interface ScheduledTask {
   };
   /** P7：每任务时区（IANA）；未配置时回落全局 EVOCLAW_TIMEZONE */
   timezone?: string;
+  /**
+   * ③（对标 hermes catch_up 三态）：停机错过的发生时刻是否补跑一次。
+   * true = 折叠补跑；false = 跳过过期槽位（记账 missed ×N 不执行）；
+   * undefined = 继承全局 defaultCatchUp（缺省 true）。graceMinutes===0 隐含 false。
+   */
+  catchUp?: boolean;
+  /**
+   * ③（对标 hermes grace_minutes）：补跑宽限窗口覆盖（分钟）。
+   * 缺省 = 半周期 clamp [120s, 2h]；0 = 永不补跑（真值，非 unset）。
+   */
+  graceMinutes?: number;
+  /**
+   * ③（对标 hermes unreachable_retry）：瞬态网络失败的阶梯重试（仅 recurring、仅零副作用的
+   * 瞬态错误）。存下次重试时刻（ISO）+ 剩余步数；表达式指纹变化即失效。
+   */
+  unreachableRetry?: {
+    nextRetryAt: string;
+    attemptsLeft: number;
+    exprFingerprint: string;
+  };
 }
 
 /** P7：pendingSlot 超过该时长即视为过期（owner 可能假活/停滞） */
@@ -75,22 +109,57 @@ export class ScheduleManager {
   private tasks: Map<string, ScheduledTask> = new Map();
   private cronJobs: Map<string, cron.ScheduledTask> = new Map();
   private runHistory: TaskRunResult[] = [];
-  private handlers: Map<string, (task: ScheduledTask) => Promise<void>> = new Map();
+  private handlers: Map<string, (task: ScheduledTask) => Promise<unknown>> = new Map();
   private runningTasks: Set<string> = new Set();
   private dataDir: string;
   private started = false;
   private failureNudgeThreshold: number;
+  /** 批次①：创建/更新路径的凭据泄露门禁（对标 hermes cron base_url 凭据阻断） */
+  private credentialGuard: CredentialGuard;
+  /** ③：全局 catch_up 缺省（任务级 catchUp/graceMinutes 优先，缺省回落此值） */
+  private defaultCatchUp: boolean;
   /** P7：loadTasks 恢复的待补跑任务（start() 时执行一次） */
   private recoveredTaskIds = new Set<string>();
+  /** ③：reconcileMissedOccurrences 新排入的 catch-up 补跑任务（与 P7 recoveredTaskIds 区分，防双跑） */
+  private catchUpTaskIds = new Set<string>();
+  /**
+   * 投递闭环：SQLite 执行台账。注入后 recordResult 把每次运行终态落盘，
+   * getExecutionHistory 优先走台账（跨重启可审计）；未注入则行为与历史一致。
+   */
+  private executionStore?: SchedulerExecutionStore;
 
   constructor(
     private registry: ServiceRegistry,
     private eventBus: EventBus,
-    options?: { dataDir?: string; failureNudgeThreshold?: number }
+    options?: { dataDir?: string; failureNudgeThreshold?: number; executionStore?: SchedulerExecutionStore; defaultCatchUp?: boolean }
   ) {
     this.dataDir = options?.dataDir || path.join(process.cwd(), "data", "scheduler");
     // 2026-10-25 P2：连续失败审查阈值（对标 hermes cron.failure_nudge_threshold，默认 3）
     this.failureNudgeThreshold = options?.failureNudgeThreshold ?? 3;
+    // ③：全局 catch_up 缺省（对标 hermes cron.catch_up_missed，默认 true）；
+    // 任务级 catchUp/graceMinutes 优先，缺省回落此值。
+    this.defaultCatchUp = options?.defaultCatchUp ?? true;
+    this.credentialGuard = new CredentialGuard();
+    if (options?.executionStore) {
+      this.executionStore = options.executionStore;
+      try {
+        this.executionStore.init();
+      } catch (err) {
+        process.stderr.write(`[ScheduleManager] executionStore init failed: ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+    }
+  }
+
+  /** 供外部（server）注入 SQLite 执行台账（幂等：init 已在构造/setter 内做）。 */
+  setExecutionStore(store: SchedulerExecutionStore | undefined): void {
+    this.executionStore = store;
+    if (store) {
+      try {
+        store.init();
+      } catch (err) {
+        process.stderr.write(`[ScheduleManager] executionStore init failed: ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+    }
   }
 
   async initialize(): Promise<void> {
@@ -102,9 +171,36 @@ export class ScheduleManager {
 
   registerHandler(
     handlerType: ScheduledTask["handlerType"],
-    handler: (task: ScheduledTask) => Promise<void>
+    handler: (task: ScheduledTask) => Promise<void | unknown>
   ): void {
     this.handlers.set(handlerType, handler);
+  }
+
+  /**
+   * 批次①：凭据泄露门禁（对标 hermes cron base_url 凭据阻断）。
+   * handlerConfig 里若含明文 token/URL 内嵌凭据/已知 API key，按等级处置：
+   * critical/high 阻断创建；medium/low 放行但发告警事件（不静默落盘）。
+   */
+  private assertCredentialsClean(name: string, handlerConfig: Record<string, unknown>): void {
+    const scan = this.credentialGuard.scan({ name, handlerConfig });
+    if (!scan.hasRisks) return;
+    if (scan.maxRiskLevel === "critical" || scan.maxRiskLevel === "high") {
+      const top = scan.warnings.find((w) => w.level === scan.maxRiskLevel);
+      throw new Error(
+        `任务配置含凭据泄露风险（${scan.maxRiskLevel}）：${top?.description ?? scan.warnings[0]?.description}。${top?.remediation ?? ""}`,
+      );
+    }
+    // medium/low：放行但发告警，避免凭据静默落盘无人知晓
+    this.eventBus.publish(
+      "scheduler.credential_warning",
+      {
+        taskName: name,
+        riskCount: scan.riskCount,
+        maxRiskLevel: scan.maxRiskLevel,
+        warnings: scan.warnings.map((w) => ({ level: w.level, type: w.type, fieldPath: w.fieldPath })),
+      },
+      "schedule-manager",
+    );
   }
 
   createTask(options: {
@@ -120,10 +216,23 @@ export class ScheduleManager {
     timezone?: string;
     /** P7：每任务运行配额 */
     quota?: ScheduledTask["quota"];
+    /** ③：停机错过是否补跑（三态；缺省继承全局 defaultCatchUp） */
+    catchUp?: boolean;
+    /** ③：补跑宽限窗口覆盖（分钟）；0 = 永不补跑（真值，非 unset） */
+    graceMinutes?: number;
   }): ScheduledTask {
     if (!cron.validate(options.cronExpression)) {
       throw new Error(`Invalid cron expression: ${options.cronExpression}`);
     }
+
+    // 批次①：IANA 时区校验（此前死码 cron-protocol-conformance 的 isValidIanaTimezone
+    // 首次接入生产路径）。非法时区会让 node-cron 静默回退，任务在错误墙上钟触发。
+    if (options.timezone !== undefined && !isValidIanaTimezone(options.timezone)) {
+      throw new Error(`Invalid IANA timezone: "${options.timezone}"（node-cron 会回退默认时区，任务将按错误墙上钟触发）`);
+    }
+
+    // 批次①：凭据门禁（阻断 critical/high）
+    this.assertCredentialsClean(options.name, options.handlerConfig ?? {});
 
     const id = `task-${crypto.randomUUID()}`;
     const nextDate = this.calculateNextRun(options.cronExpression);
@@ -146,6 +255,8 @@ export class ScheduleManager {
       updatedAt: new Date(),
       ...(options.timezone ? { timezone: options.timezone } : {}),
       ...(options.quota ? { quota: options.quota } : {}),
+      ...(options.catchUp !== undefined ? { catchUp: options.catchUp } : {}),
+      ...(options.graceMinutes !== undefined ? { graceMinutes: options.graceMinutes } : {}),
     };
 
     this.tasks.set(id, task);
@@ -166,7 +277,7 @@ export class ScheduleManager {
 
   updateTask(
     taskId: string,
-    updates: Partial<Pick<ScheduledTask, "name" | "cronExpression" | "description" | "handlerType" | "handlerConfig" | "enabled" | "maxRetries" | "retryDelayMs" | "timezone" | "quota">>
+    updates: Partial<Pick<ScheduledTask, "name" | "cronExpression" | "description" | "handlerType" | "handlerConfig" | "enabled" | "maxRetries" | "retryDelayMs" | "timezone" | "quota" | "catchUp" | "graceMinutes">>
   ): ScheduledTask | null {
     const task = this.tasks.get(taskId);
     if (!task) return null;
@@ -180,10 +291,19 @@ export class ScheduleManager {
       }
     }
 
+    // 批次①：IANA 时区校验（与 createTask 双门同验，防 update 旁路静默平移）
+    if (updates.timezone !== undefined && !isValidIanaTimezone(updates.timezone)) {
+      throw new Error(`Invalid IANA timezone: "${updates.timezone}"`);
+    }
+
     // 过滤危险键防止原型污染
     const safeUpdates = Object.fromEntries(
       Object.entries(updates).filter(([k]) => k !== "__proto__" && k !== "constructor" && k !== "prototype")
     );
+    // 批次①：凭据门禁——handlerConfig 变更时同 createTask 双门同验（防 update 旁路）
+    if (updates.handlerConfig) {
+      this.assertCredentialsClean(task.name, updates.handlerConfig);
+    }
     Object.assign(task, safeUpdates, { updatedAt: new Date() });
 
     if (this.started) {
@@ -249,6 +369,84 @@ export class ScheduleManager {
     return history.slice(-limit);
   }
 
+  /**
+   * 投递闭环：持久执行历史（SQLite 台账）。
+   * 与 getRunHistory（内存，重启即丢）互补——本方法重启后仍可读。
+   * 未注入 executionStore 时回退到内存历史（向后兼容）。
+   * @returns 新近记录在前
+   */
+  getExecutionHistory(
+    taskId?: string,
+    limit = 100,
+  ): Array<{ taskId: string; runAt: Date; completedAt?: Date; status: "completed" | "failed" | "missed"; durationMs?: number; error?: string; outputSummary?: string; missedCount?: number }> {
+    if (this.executionStore) {
+      try {
+        return this.executionStore.query({ taskId, limit });
+      } catch (err) {
+        process.stderr.write(`[ScheduleManager] executionStore query failed, falling back to memory: ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+    }
+    // 回退：从内存 runHistory 映射
+    let history = this.runHistory;
+    if (taskId) history = history.filter((r) => r.taskId === taskId);
+    return history
+      .slice(-Math.max(0, limit))
+      .map((r) => ({
+        taskId: r.taskId,
+        runAt: r.runAt,
+        completedAt: r.runAt,
+        status: r.success ? ("completed" as const) : ("failed" as const),
+        durationMs: r.duration,
+        error: r.error,
+        outputSummary: r.output != null ? String(r.output).slice(0, 1024) : undefined,
+      }));
+  }
+
+  /** 持久执行台账统计（未注入时返回全 0）。 */
+  getExecutionStats(): { total: number; completed: number; failed: number; failureRate: number } {
+    if (!this.executionStore) return { total: 0, completed: 0, failed: 0, failureRate: 0 };
+    try {
+      return this.executionStore.stats();
+    } catch (err) {
+      process.stderr.write(`[ScheduleManager] executionStore stats failed: ${err instanceof Error ? err.message : String(err)}\n`);
+      return { total: 0, completed: 0, failed: 0, failureRate: 0 };
+    }
+  }
+
+  /** 清理过期执行记录（默认 30 天）。 */
+  pruneExecutions(olderThanMs = 30 * 24 * 60 * 60 * 1000): number {
+    if (!this.executionStore) return 0;
+    try {
+      return this.executionStore.prune(olderThanMs);
+    } catch (err) {
+      process.stderr.write(`[ScheduleManager] executionStore prune failed: ${err instanceof Error ? err.message : String(err)}\n`);
+      return 0;
+    }
+  }
+
+  /** 投递闭环：把一次运行终态写入 SQLite 台账（best-effort，缺 store 或写失败均不阻断）。 */
+  private recordExecution(taskId: string, result: TaskRunResult): void {
+    if (!this.executionStore) return;
+    try {
+      this.executionStore.recordExecution({
+        taskId,
+        runAt: result.runAt,
+        completedAt: new Date(),
+        status: result.success ? "completed" : "failed",
+        durationMs: result.duration,
+        error: result.error,
+        outputSummary:
+          result.output == null
+            ? undefined
+            : typeof result.output === "string"
+              ? result.output
+              : JSON.stringify(result.output),
+      });
+    } catch (err) {
+      process.stderr.write(`[ScheduleManager] executionStore recordExecution failed for "${taskId}": ${err instanceof Error ? err.message : String(err)}\n`);
+    }
+  }
+
   async executeTask(taskId: string): Promise<TaskRunResult> {
     const task = this.tasks.get(taskId);
     if (!task) {
@@ -261,34 +459,254 @@ export class ScheduleManager {
       };
     }
 
-    return this.runTask(task);
+    // 批次①（对标 hermes extra_fire）：手动 run-now 是 EXTRA fire——不耗配额、不占
+    // pendingSlot/认领窗口、不动排程 nextRun；但仍记录执行台账与内存历史（用户可见）。
+    // 原实现让手动执行也过 consumeQuota 门（P7 计划允许的「统一过 quota」），与 hermes
+    // 语义相悖：测试触发一个带配额的任务会白白烧掉窗口内的一次预算。
+    return this.runTask(task, "manual");
+  }
+
+  /**
+   * 批次①：按「调度触发」语义运行一次（配额门 + pendingSlot 认领窗口），即 node-cron tick
+   * 走到任务时调用的路径。暴露为公共 seam 供测试确定性驱动调度分支（手动 executeTask
+   * 走 extra_fire 不耗配额，两者语义自此分离，对齐 hermes extra_fire 与调度 tick 的区分）。
+   */
+  async triggerScheduled(taskId: string): Promise<TaskRunResult> {
+    const task = this.tasks.get(taskId);
+    if (!task) {
+      return {
+        taskId,
+        runAt: new Date(),
+        success: false,
+        duration: 0,
+        error: "Task not found",
+      };
+    }
+    return this.runTask(task, "scheduled");
   }
 
   start(): void {
     if (this.started) return;
     this.started = true;
 
+    // P7：崩溃恢复 —— loadTasks→recoverPendingSlots 把 owner 死亡的 pendingSlot 任务
+    // 认领进 recoveredTaskIds；先补跑它们（runningTasks 守卫防与后续 tick 双跑）。
+    const recovered = [...this.recoveredTaskIds];
+    this.recoveredTaskIds.clear();
+    for (const taskId of recovered) {
+      const task = this.tasks.get(taskId);
+      if (!task || !task.enabled) continue;
+      void this.runTask(task, "scheduled");
+    }
+
+    // ③：停机窗口错过账本（必须在 startTask 重算 nextRun 之前——锚点是磁盘 nextRun）。
+    // 错过账本 + 可选 catch-up；P7 已重锚 nextRun 的任务（elapsed≈0）在此自动跳过，无双跑。
+    this.reconcileMissedOccurrences();
+    const catchup = [...this.catchUpTaskIds];
+    this.catchUpTaskIds.clear();
+    for (const taskId of catchup) {
+      const task = this.tasks.get(taskId);
+      if (!task || !task.enabled) continue;
+      void this.runTask(task, "scheduled");
+    }
+
+    // 挂 cron（重算 nextRun 到下个未来发生时刻，阻止重复触发已错过的槽位）
     for (const task of this.tasks.values()) {
       if (task.enabled) {
         this.startTask(task);
       }
     }
 
-    // P7：崩溃/停机恢复 —— 每个 pendingSlot 只补跑一次。
-    // runningTasks 守卫保证与刚触发的 cron tick 不会双跑。
-    const recovered = [...this.recoveredTaskIds];
-    this.recoveredTaskIds.clear();
-    for (const taskId of recovered) {
-      const task = this.tasks.get(taskId);
-      if (!task || !task.enabled) continue;
-      void this.runTask(task);
-    }
+    // ③：排程到期的阶梯重试（停机前留下的瞬态失败 5/15/30min 阶梯）。
+    this.scheduleUnreachableRetries();
 
     this.eventBus.publish(
       "scheduler.started",
       { activeTaskCount: [...this.tasks.values()].filter((t) => t.enabled).length },
       "schedule-manager"
     );
+  }
+
+  /**
+   * ③：停机窗口错过账本。对每个启用任务，以 nextRun（上次派发/完成时推进的计划时刻）为锚，
+   * 统计 (锚, now] 内错过的发生时刻数；超过宽限窗口（半周期 clamp [120s,2h]，或
+   * graceMinutes===0 = 永不补跑）则：
+   *  - catch_up 开：折叠补跑一次（P7 pendingSlot 恢复语义），其余槽位记账 missed ×(N-1)
+   *  - catch_up 关：全部槽位记账 missed ×N（skipped, catch-up off）
+   * 台账未注入时仅 stderr 记账，行为与历史一致（向后兼容）。
+   */
+  private reconcileMissedOccurrences(): void {
+    const now = Date.now();
+    let changed = false;
+    for (const task of this.tasks.values()) {
+      if (!task.enabled || !task.nextRun) continue;
+      const anchorMs = task.nextRun.getTime();
+      if (anchorMs >= now) continue; // 未过期（锚在将来/刚过），不是停机错过
+      const elapsedMs = now - anchorMs;
+
+      const periodMs = estimatePeriodMs(task.cronExpression, task.nextRun);
+      const graceMs = task.graceMinutes === 0
+        ? 0
+        : task.graceMinutes !== undefined
+          ? Math.max(task.graceMinutes * 60_000, MIN_GRACE_MS)
+          : resolveGraceMs(periodMs);
+      if (graceMs === 0) {
+        // graceMinutes===0：显式永不补跑——槽位全部记账 missed（skipped, never catch-up）
+        const missed = countMissedSlots(task.cronExpression, anchorMs, now);
+        if (missed.count > 0) {
+          this.bookMissed(task, missed.count, "skipped, grace_minutes=0 (never catch up)", now);
+          task.nextRun = new Date(now);
+          changed = true;
+        }
+        continue;
+      }
+      if (elapsedMs <= graceMs) continue; // 宽限窗口内（正常 tick 容差），不记账
+
+      const catchUp = resolveCatchUp(task.catchUp, task.graceMinutes, this.defaultCatchUp);
+      const missed = countMissedSlots(task.cronExpression, anchorMs, now);
+
+      if (catchUp) {
+        // 折叠补跑：补跑最新一次，其余 (count-1) 槽位记账 missed ×N（collapsed）
+        if (missed.count > 1) {
+          this.bookMissed(task, missed.count - 1, "collapsed into one catch-up run", now);
+        }
+        task.pendingSlot = {
+          scheduledAt: new Date(missed.lastMissedAt ?? anchorMs).toISOString(),
+          stampedAt: new Date(now).toISOString(),
+          owner: process.pid,
+          recovered: true,
+        };
+        task.nextRun = new Date(now);
+        this.catchUpTaskIds.add(task.id);
+        changed = true;
+        process.stderr.write(
+          `[ScheduleManager] Task "${task.name}" (${task.id}) missed ${missed.count} occurrence(s) ` +
+          `(window ${elapsedMs}ms > grace ${graceMs}ms); running one catch-up, booking ${Math.max(0, missed.count - 1)} missed\n`,
+        );
+      } else {
+        // catch_up 关：跳过全部过期槽位，记账 missed ×N（skipped, catch-up off）
+        if (missed.count > 0) {
+          this.bookMissed(task, missed.count, "skipped, catch-up off", now);
+        }
+        task.nextRun = new Date(now);
+        changed = true;
+        process.stderr.write(
+          `[ScheduleManager] Task "${task.name}" (${task.id}) missed ${missed.count} occurrence(s); ` +
+          `catch-up off, next run re-anchored to now\n`,
+        );
+      }
+    }
+    if (changed) this.saveTasksSync();
+  }
+
+  /** ③：记账一行 missed ×N（无台账时 stderr 兜底；best-effort）。 */
+  private bookMissed(
+    task: ScheduledTask,
+    count: number,
+    detail: string,
+    nowMs: number,
+  ): void {
+    if (this.executionStore) {
+      this.executionStore.recordExecution({
+        taskId: task.id,
+        runAt: new Date(nowMs),
+        status: "missed",
+        missedCount: count,
+        outputSummary: `missed ×${count} (capped): ${detail}`,
+      });
+    } else {
+      process.stderr.write(`[ScheduleManager] Task "${task.name}" (${task.id}) missed ×${count}: ${detail}\n`);
+    }
+  }
+
+  /**
+   * ③：阶梯重试排程。停机前留下的 unreachableRetry（瞬态失败 5/15/30min 阶梯）在此到期检查；
+   * 到点且指纹匹配 → 立即补跑一次（重试不计 repeat，hermes is_retry_run 语义）；
+   * 指纹变化（用户改了 cron 表达式）→ 阶梯失效清除；步数耗尽 → 清除并记账一次 skipped。
+   */
+  private scheduleUnreachableRetries(): void {
+    const now = Date.now();
+    let changed = false;
+    for (const task of this.tasks.values()) {
+      const r = task.unreachableRetry;
+      if (!r) continue;
+      if (!task.enabled) {
+        task.unreachableRetry = undefined;
+        changed = true;
+        continue;
+      }
+      const fp = exprFingerprint(task.cronExpression);
+      if (r.exprFingerprint !== fp) {
+        // 表达式变更：旧阶梯不得继承（hermes expr 指纹不变量）
+        task.unreachableRetry = undefined;
+        changed = true;
+        process.stderr.write(`[ScheduleManager] Task "${task.name}" retry ladder invalidated (expression changed)\n`);
+        continue;
+      }
+      if (Date.parse(r.nextRetryAt) > now) {
+        // 未到期：挂一次性 timer（unref，不阻止退出）
+        const delay = Date.parse(r.nextRetryAt) - now;
+        const remaining = r.attemptsLeft;
+        const timer = setTimeout(() => {
+          void this.runUnreachableRetry(task.id, remaining).catch((err) => {
+            process.stderr.write(`[ScheduleManager] unreachable retry failed for "${task.id}": ${err}\n`);
+          });
+        }, Math.max(delay, 0));
+        timer.unref?.();
+        continue;
+      }
+      // 到期：立即补跑（先取剩余步数再清 ladder）
+      const remaining = r.attemptsLeft;
+      task.unreachableRetry = undefined;
+      changed = true;
+      void this.runUnreachableRetry(task.id, remaining);
+    }
+    if (changed) this.saveTasksSync();
+  }
+
+  /** ③：执行一次阶梯重试（不计配额/不写 pendingSlot——同 extra_fire，hermes is_retry_run 不占 repeat 预算）。
+   *  `remaining` 为执行本次重试前的剩余步数；失败后若仍有后续步，按步序取偏移排下一步。 */
+  private async runUnreachableRetry(taskId: string, remaining: number): Promise<void> {
+    const task = this.tasks.get(taskId);
+    if (!task || !task.enabled) return;
+    const result = await this.runTask(task, "manual");
+    if (!result.success && isTransientRunError(result.error)) {
+      const newRemaining = remaining - 1;
+      // 步序：第 k 步用 OFFSETS[k-1]。执行完第 (total-remaining+1) 步后，下一步是第
+      // (total-newRemaining+1) 步 → idx = total - newRemaining。
+      if (newRemaining >= 1) {
+        const total = UNREACHABLE_RETRY_OFFSETS_MS.length;
+        const idx = total - newRemaining;
+        const offset = UNREACHABLE_RETRY_OFFSETS_MS[idx] ?? UNREACHABLE_RETRY_OFFSETS_MS[total - 1];
+        task.unreachableRetry = {
+          nextRetryAt: new Date(Date.now() + offset).toISOString(),
+          attemptsLeft: newRemaining,
+          exprFingerprint: exprFingerprint(task.cronExpression),
+        };
+        this.saveTasksSync();
+      }
+    }
+  }
+
+  /**
+   * ③：登记瞬态失败的阶梯重试（由 recordResult 的失败路径调用）。
+   * 仅 recurring（有 nextRun 锚）+ 仅零副作用的瞬态网络错误（isTransientRunError 判据，
+   * hermes "session_api_calls==0" 的单用户退化）才进入阶梯；否则直接清除。
+   */
+  private armUnreachableRetry(task: ScheduledTask, errorMessage: string | undefined): void {
+    if (!isTransientRunError(errorMessage)) {
+      task.unreachableRetry = undefined;
+      this.saveTasksSync();
+      return;
+    }
+    const [first] = UNREACHABLE_RETRY_OFFSETS_MS;
+    task.unreachableRetry = {
+      nextRetryAt: new Date(Date.now() + first).toISOString(),
+      attemptsLeft: UNREACHABLE_RETRY_OFFSETS_MS.length, // 5/15/30min 共三步
+      exprFingerprint: exprFingerprint(task.cronExpression),
+    };
+    // 持久化——阶梯需跨重启存活（停机前 arm，下次 start() 的 scheduleUnreachableRetries 检查）
+    this.saveTasksSync();
   }
 
   async stop(): Promise<void> {
@@ -345,15 +763,16 @@ export class ScheduleManager {
     }
   }
 
-  private async runTask(task: ScheduledTask): Promise<TaskRunResult> {
+  private async runTask(task: ScheduledTask, trigger: "scheduled" | "manual" = "scheduled"): Promise<TaskRunResult> {
     // 防止同一任务并发执行（cron tick 可能在前一次运行未完成时再次触发）
     if (this.runningTasks.has(task.id)) {
       process.stderr.write(`[ScheduleManager] Task "${task.name}" (${task.id}) already running, skipping this tick\n`);
       return { taskId: task.id, runAt: new Date(), success: false, duration: 0, error: "Already running" };
     }
 
-    // P7：配额门（手动 executeTask 同样经过此门；配置见 ScheduledTask.quota）
-    if (!this.consumeQuota(task)) {
+    // P7：配额门——仅调度触发消耗配额；手动 run-now 是 EXTRA fire（批次①，对标 hermes
+    // extra_fire.py）：不耗配额、不占 pendingSlot 认领窗口。
+    if (trigger === "scheduled" && !this.consumeQuota(task)) {
       const result: TaskRunResult = {
         taskId: task.id,
         runAt: new Date(),
@@ -373,16 +792,20 @@ export class ScheduleManager {
     this.runningTasks.add(task.id);
 
     // P7：派发前持久认领窗口（at-most-once）。同步落盘，崩溃后可据此恢复一次。
-    const scheduledAt = (task.nextRun ?? new Date()).toISOString();
-    task.pendingSlot = {
-      scheduledAt,
-      stampedAt: new Date().toISOString(),
-      owner: process.pid,
-    };
-    this.saveTasksSync();
+    // 手动 run-now 不写认领窗口——它不代表一个「计划发生时刻」，写了会让重启误补跑。
+    if (trigger === "scheduled") {
+      const scheduledAt = (task.nextRun ?? new Date()).toISOString();
+      task.pendingSlot = {
+        scheduledAt,
+        stampedAt: new Date().toISOString(),
+        owner: process.pid,
+      };
+      this.saveTasksSync();
+    }
 
+    let result: TaskRunResult;
     try {
-      return await this.runTaskInner(task);
+      result = await this.runTaskInner(task);
     } finally {
       this.runningTasks.delete(task.id);
       // 正常路径 recordResult 已清除；异常路径在此兜底，避免窗口永久悬挂
@@ -391,6 +814,14 @@ export class ScheduleManager {
         this.saveTasksSync();
       }
     }
+
+    // ③（对标 hermes unreachable_retry）：调度触发（recurring）撞上瞬态网络失败 →
+    // arm 5/15/30min 阶梯重试。manual extra_fire 不 arm（测试触发失败不该在后台反复重放）。
+    if (trigger === "scheduled" && !result.success && isTransientRunError(result.error)) {
+      this.armUnreachableRetry(task, result.error);
+    }
+
+    return result;
   }
 
   private async runTaskInner(task: ScheduledTask): Promise<TaskRunResult> {
@@ -418,13 +849,14 @@ export class ScheduleManager {
           await this.sleep(task.retryDelayMs);
         }
 
-        await handler(task);
+        const output = await handler(task);
 
         const result: TaskRunResult = {
           taskId: task.id,
           runAt,
           success: true,
           duration: Date.now() - startTime,
+          output: output ?? undefined,
         };
 
         this.recordResult(task, result);
@@ -506,9 +938,15 @@ export class ScheduleManager {
     task.nextRun = this.calculateNextRun(task.cronExpression);
     task.updatedAt = new Date();
 
+    // 投递闭环：运行终态落 SQLite 执行台账（best-effort，失败不阻断主流程）。
+    // 内存 runHistory 重启即丢；台账跨重启可审计（对标 hermes executions 台账）。
+    this.recordExecution(task.id, result);
+
     if (!result.success) {
       task.errorCount++;
-      task.lastError = result.error;
+      // 批次①：持久化前脱敏+截断（对标 hermes jobs_error_text）——lastError 随 tasks.json
+      // 落盘，handler 报错常含 env 展开后的 Bearer/API key/DB URL，不能原文写盘。
+      task.lastError = sanitizePersistedError(result.error);
       // 2026-10-25 P2：连续失败计数（对标 hermes _failure_streak_nudge）
       task.failureStreak++;
       if (this.failureNudgeThreshold > 0 && task.failureStreak >= this.failureNudgeThreshold) {

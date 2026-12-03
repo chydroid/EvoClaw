@@ -207,6 +207,15 @@ export function registerSchedulerTools(
     } catch {
       return { success: false, error: "Invalid handlerConfig JSON" };
     }
+    // ③：可选可靠性旋钮（缺省 = 全局缺省行为，不改变存量任务）
+    const catchUp = params.catchUp === true || params.catchUp === false ? (params.catchUp as boolean) : undefined;
+    const graceMinutes =
+      params.graceMinutes !== undefined && params.graceMinutes !== ""
+        ? (() => {
+            const n = Number(params.graceMinutes);
+            return Number.isFinite(n) ? n : undefined;
+          })()
+        : undefined;
     if (!name || !cronExpression) {
       return { success: false, error: "name and cronExpression are required" };
     }
@@ -220,7 +229,11 @@ export function registerSchedulerTools(
       publish("scheduler.shell_task_created", { name, command });
     }
     try {
-      const task = sched.createTask({ name, cronExpression, description, handlerType, handlerConfig });
+      const task = sched.createTask({
+        name, cronExpression, description, handlerType, handlerConfig,
+        ...(catchUp !== undefined ? { catchUp } : {}),
+        ...(graceMinutes !== undefined ? { graceMinutes } : {}),
+      });
       return { success: true, taskId: task.id, name: task.name, nextRun: task.nextRun };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
@@ -251,6 +264,14 @@ export function registerSchedulerTools(
     }
     if (params.cronExpression) {
       updates.cronExpression = String(params.cronExpression);
+    }
+    // ③：可靠性旋钮（可选；缺省不动任务现值）
+    if (params.catchUp === true || params.catchUp === false) {
+      updates.catchUp = params.catchUp;
+    }
+    if (params.graceMinutes !== undefined && params.graceMinutes !== "") {
+      const n = Number(params.graceMinutes);
+      if (Number.isFinite(n)) updates.graceMinutes = n;
     }
     if (params.handlerConfig) {
       try {
@@ -383,6 +404,18 @@ export function registerSchedulerTools(
         handlerConfig: { type: "string", description: "JSON config for handler（create / update 用）", required: false },
         taskId: { type: "string", description: "Task ID（update / delete / execute / history / recall_runs 用）", required: false },
         enabled: { type: "string", description: "Enable (true) or disable (false)（update 用）", required: false },
+        catchUp: {
+          type: "boolean",
+          description:
+            "③ 停机错过补跑开关（create / update 用）：true=错过的发生时刻补跑一次；false=跳过过期槽位；缺省=继承全局（默认补跑）。",
+          required: false,
+        },
+        graceMinutes: {
+          type: "number",
+          description:
+            "③ 补跑宽限窗口（分钟，create / update 用）：缺省=半周期 clamp[120s,2h]；0=永不补跑（显式真值）。",
+          required: false,
+        },
         limit: { type: "number", description: "Max results (default 20)（history 用）", required: false },
         entries: { type: "array", description: "Array of DLQ entries to retry（retry_dlq 用）", required: false },
         maxConcurrency: { type: "number", description: "Max concurrent retries (default: 10)（retry_dlq 用）", required: false },

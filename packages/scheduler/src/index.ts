@@ -74,6 +74,16 @@ export type {
   SqliteDatabaseLike,
 } from "./run-log-store";
 
+// SchedulerExecutionStore — ScheduleManager（生产主力）的 SQLite 执行台账（投递闭环）
+//   对标 hermes cron/executions.py：给「任务跑过没有、结果如何」一个跨重启可审计答案
+//   ScheduleManager.getExecutionHistory 优先读它；未注入时回退内存历史
+export { SchedulerExecutionStore } from "./execution-log-store";
+export type {
+  SchedulerExecutionRecord,
+  SchedulerExecutionQuery,
+  SchedulerExecutionStats,
+} from "./execution-log-store";
+
 export {
   validateCronProtocol,
   checkCronExpression,

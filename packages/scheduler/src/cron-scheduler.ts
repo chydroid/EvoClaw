@@ -82,7 +82,7 @@ const RANGES: Record<string, [number, number]> = {
   dayOfWeek: [0, 7],
 };
 
-class CronExpression {
+export class CronExpression {
   readonly fields: CronFields;
 
   private constructor(fields: CronFields) {

@@ -49,7 +49,7 @@ import { MemoryHub, SemanticMemoryStore, MemoryHost } from "@evoclaw/memory";
 import { SecurityGovernor, AuditCenter, TenantManager, SelfHealingManager, PermissionManager, ErrorRecoveryManager, ToolPolicyManager, DMPairingManager, PermissionRelay, TranscriptRedactor, MCPToolPoisoningScanner, ApprovalTimeoutManager, DevicePairingManager, setActiveSecurityLevel } from "@evoclaw/security";
 import { MessageQueue, ProcessManager, FileSystemManager, BrowserController, PlaywrightBrowser, Logger, Crestodian, Observability, SandboxManager, CodeKernelRegistry, ShutdownForensics, createDefaultTTSProvider, TTSPlaybackRegistry, createTTSRegistry, createSttRegistry, processRegistry, ProcessCheckpointStore } from "@evoclaw/infrastructure";
 import { EmailClient } from "@evoclaw/email";
-import { ScheduleManager, CronSuggestionManager, CronScheduler, RunLogStore, listBlueprints, getBlueprint, fillBlueprint, type SqliteDatabaseLike } from "@evoclaw/scheduler";
+import { ScheduleManager, CronSuggestionManager, CronScheduler, RunLogStore, SchedulerExecutionStore, listBlueprints, getBlueprint, fillBlueprint, type SqliteDatabaseLike } from "@evoclaw/scheduler";
 import { ReportGenerator } from "@evoclaw/reporting";
 import type { ReportData, ReportSection } from "@evoclaw/reporting";
 import { TaskClassifier, SkillOrchestrator } from "@evoclaw/intelligence";
@@ -453,6 +453,39 @@ export class EvoClawServer {
       );
     });
     this.registry.registerService("cronScheduler", this.cronScheduler);
+
+    // 批次①（Hermes 对齐）：Cron 运行间学习闭环此前只挂在空转的 CronScheduler 上
+    // （生产无任何 addJob 调用方）→ recall_runs 恒空、记忆无输入。现把学习闭环接到
+    // 生产主力 ScheduleManager 的事件上：task_completed/task_failed → rememberCronRun
+    // （运行间学习）；task_failed 另广播 TASK_FAILED（EvolutionEngine 学习通道）。
+    // failure_streak_review 经 WebhookManager 默认事件表出站（批次②投递闭环）。
+    this.eventBus.subscribe("scheduler.task_completed", async (event: { data?: { taskId?: string; name?: string; duration?: number } }) => {
+      const d = event?.data ?? {};
+      void this.memoryHub
+        .rememberCronRun({
+          jobId: d.taskId ?? "",
+          jobName: d.name ?? "",
+          success: true,
+          durationMs: d.duration,
+        })
+        .catch((err) => this.logger.error("cron", `记忆沉淀失败（scheduler.task_completed, taskId=${d.taskId}）: ${err instanceof Error ? err.message : String(err)}`));
+    });
+    this.eventBus.subscribe("scheduler.task_failed", async (event: { data?: { taskId?: string; name?: string; error?: string } }) => {
+      const d = event?.data ?? {};
+      void this.memoryHub
+        .rememberCronRun({
+          jobId: d.taskId ?? "",
+          jobName: d.name ?? "",
+          success: false,
+          error: d.error,
+        })
+        .catch((err) => this.logger.error("cron", `记忆沉淀失败（scheduler.task_failed, taskId=${d.taskId}）: ${err instanceof Error ? err.message : String(err)}`));
+      void this.eventBus.publish(
+        SystemEvents.TASK_FAILED,
+        { source: "cron", taskId: d.taskId, description: `Cron 任务「${d.name}」执行失败`, error: d.error, skillId: d.taskId },
+        "server",
+      );
+    });
 
     // ── Auto-Reply Engine (OpenClaw parity) ──
     this.autoReplyEngine = new AutoReplyEngine(this.eventBus);
@@ -1007,8 +1040,25 @@ export class EvoClawServer {
     this.registry.registerService("playwrightBrowser", this.playwrightBrowser);
     this.emailClient = new EmailClient(this.registry, this.eventBus);
     this.registry.registerService("emailClient", this.emailClient);
+    // 投递闭环：ScheduleManager 生产主力接 SQLite 执行台账（对标 hermes executions）。
+    // better-sqlite3 不可用时跳过注入——ScheduleManager 无 store 即回退内存历史，不影响调度。
+    let schedulerExecutionStore: SchedulerExecutionStore | undefined;
+    try {
+      if (probeSqlitePersistence().available) {
+        const Database = require("better-sqlite3") as new (file: string, opts?: Record<string, unknown>) => SqliteDatabaseLike;
+        const dataDirSchedExec = path.resolve(__dirname, "..", "..", "..", "data");
+        fs.mkdirSync(dataDirSchedExec, { recursive: true });
+        const db = new Database(path.join(dataDirSchedExec, "scheduler-executions.db"), { fileMustExist: false });
+        schedulerExecutionStore = new SchedulerExecutionStore(db as unknown as SqliteDatabaseLike);
+      } else {
+        this.logger.warn("scheduler", "SchedulerExecutionStore 跳过：better-sqlite3 不可用，执行历史仅走内存");
+      }
+    } catch (err) {
+      this.logger.warn("scheduler", `SchedulerExecutionStore 初始化失败，执行历史仅走内存: ${err instanceof Error ? err.message : String(err)}`);
+    }
     this.scheduleManager = new ScheduleManager(this.registry, this.eventBus, {
       dataDir: path.resolve(__dirname, "..", "..", "..", "data", "scheduler"),
+      executionStore: schedulerExecutionStore,
     });
     this.registry.registerService("scheduleManager", this.scheduleManager);
     // 2026-10-25 P2：建议式定时任务系统（对标 hermes cron/suggestions.py）

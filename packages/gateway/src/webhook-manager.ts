@@ -1088,6 +1088,10 @@ export class WebhookManager {
       "task.failed",
       "task.cancelled",
       "cron.run_completed",
+      "scheduler.task_completed",
+      "scheduler.task_failed",
+      // ①：连续失败审查事件（此前全仓无订阅者——P2 failure_nudge 闭环补齐）
+      "scheduler.failure_streak_review",
       "system.error",
       "security.alert",
       "security.breach",

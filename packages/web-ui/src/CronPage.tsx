@@ -16,6 +16,18 @@ interface ScheduledTask {
   errorCount: number;
 }
 
+interface ExecutionRecord {
+  taskId: string;
+  runAt: string;
+  completedAt?: string;
+  status: "completed" | "failed" | "missed";
+  durationMs?: number;
+  error?: string;
+  outputSummary?: string;
+  /** ③：missed 行的错过发生时刻计数（missed ×N 的 N） */
+  missedCount?: number;
+}
+
 const cronStatusBadgeStyle = (enabled: boolean): React.CSSProperties => ({
   display: "inline-block", padding: "2px 10px", borderRadius: "10px", fontSize: "10px", fontWeight: "bold",
   background: enabled ? "var(--success-bg)" : "var(--bg-hover)",
@@ -112,6 +124,9 @@ export function CronPage() {
     name: "", cronExpression: "", description: "", handlerType: "system", enabled: true,
   });
   const [message, setMessage] = useState("");
+  const [executionsByTask, setExecutionsByTask] = useState<Record<string, ExecutionRecord[]>>({});
+  const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
+  const [execUnavailable, setExecUnavailable] = useState(false);
   const messageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scheduleClearMessage = () => {
     if (messageTimerRef.current) clearTimeout(messageTimerRef.current);
@@ -211,11 +226,38 @@ export function CronPage() {
       setMessage(t("cron.triggered"));
       scheduleClearMessage();
       loadTasks();
+      // 触发后刷新该任务的持久运行历史（新记录写入 SQLite 台账，稍后可见）
+      void loadExecutions(taskId);
     } catch (err) {
       console.error("Failed to run task:", err);
       setMessage(t("cron.network_error"));
       scheduleClearMessage();
     }
+  };
+
+  /** 投递闭环：拉取指定任务的持久运行历史（重启后可审计）。 */
+  const loadExecutions = useCallback(async (taskId: string) => {
+    try {
+      const res = await fetch(`/api/scheduler/executions?taskId=${encodeURIComponent(taskId)}&limit=20`);
+      if (!res.ok) {
+        if (res.status === 503) setExecUnavailable(true);
+        return;
+      }
+      const data = await res.json();
+      if (Array.isArray(data.executions)) {
+        setExecutionsByTask((prev) => ({ ...prev, [taskId]: data.executions as ExecutionRecord[] }));
+      }
+    } catch {
+      // 台账不可用时静默降级（卡片仍显示内存 lastRun/nextRun）
+    }
+  }, []);
+
+  const toggleExecutions = (taskId: string) => {
+    setExpandedTaskId((prev) => {
+      const next = prev === taskId ? null : taskId;
+      if (next) void loadExecutions(next);
+      return next;
+    });
   };
 
   const isErrorMsg = lang === "zh"
@@ -281,8 +323,60 @@ export function CronPage() {
                 {task.enabled ? t("cron.disable") : t("cron.enable")}
               </button>
               <button style={s.actionBtn} onClick={() => runTask(task.id)}>{t("cron.run_now")}</button>
+              <button style={s.actionBtn} onClick={() => toggleExecutions(task.id)}>
+                {expandedTaskId === task.id ? t("cron.run_history_hide") : t("cron.run_history_toggle")}
+              </button>
               <button style={s.dangerBtn} onClick={() => deleteTask(task.id)}>{t("cron.delete")}</button>
             </div>
+
+            {expandedTaskId === task.id && (
+              <div style={{ marginTop: "10px", padding: "10px", borderRadius: "6px", background: "var(--bg-hover)", fontSize: "11px" }}>
+                <div style={{ color: "var(--text-muted)", fontWeight: "bold", marginBottom: "6px" }}>{t("cron.run_history")}</div>
+                {execUnavailable ? (
+                  <div style={{ color: "var(--text-muted)" }}>{t("cron.run_history_unavailable")}</div>
+                ) : !executionsByTask[task.id] ? (
+                  <div style={{ color: "var(--text-muted)" }}>{t("cron.run_history_empty")}</div>
+                ) : executionsByTask[task.id].length === 0 ? (
+                  <div style={{ color: "var(--text-muted)" }}>{t("cron.run_history_empty")}</div>
+                ) : (
+                  executionsByTask[task.id].map((ex, i) => (
+                    <div key={i} style={{ padding: "5px 0", borderBottom: "1px solid var(--border-light)" }}>
+                      <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+                        <span style={{
+                          padding: "1px 8px", borderRadius: "8px", fontSize: "10px", fontWeight: "bold",
+                          background: ex.status === "completed" ? "var(--success-bg)"
+                            : ex.status === "missed" ? "var(--warning-bg, var(--bg-hover))"
+                            : "var(--error-bg)",
+                          color: ex.status === "completed" ? "var(--success)"
+                            : ex.status === "missed" ? "var(--warning, var(--text-secondary))"
+                            : "var(--error)",
+                        }}>
+                          {ex.status === "completed"
+                            ? t("cron.run_history_status_ok")
+                            : ex.status === "missed"
+                              ? `${t("cron.run_history_status_missed")}${ex.missedCount != null ? ` ×${ex.missedCount}` : ""}`
+                              : t("cron.run_history_status_fail")}
+                        </span>
+                        <span style={{ color: "var(--text-secondary)" }}>{new Date(ex.runAt).toLocaleString()}</span>
+                        <span style={{ color: "var(--text-muted)" }}>
+                          {ex.durationMs != null ? `${(ex.durationMs / 1000).toFixed(1)}s` : ""}
+                        </span>
+                      </div>
+                      {ex.error && (
+                        <div style={{ color: "var(--error)", marginTop: "3px", wordBreak: "break-word" }}>
+                          {t("cron.run_history_error")}: {ex.error}
+                        </div>
+                      )}
+                      {ex.outputSummary && (
+                        <div style={{ color: "var(--text-muted)", marginTop: "3px", wordBreak: "break-word", whiteSpace: "pre-wrap" }}>
+                          {t("cron.run_history_output")}: {ex.outputSummary}
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
           </div>
         ))
       )}

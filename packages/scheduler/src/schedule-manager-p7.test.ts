@@ -136,7 +136,7 @@ describe("ScheduleManager P7（pendingSlot/配额/恢复）", () => {
     expect(readTasks()[0].pendingSlot).toBeUndefined();
   });
 
-  it("派发前同步落盘 pendingSlot，完成后清除", async () => {
+  it("派发前同步落盘 pendingSlot，完成后清除（调度触发语义）", async () => {
     const m = await makeManager();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -150,7 +150,8 @@ describe("ScheduleManager P7（pendingSlot/配额/恢复）", () => {
       enabled: false,
     });
 
-    const running = m.executeTask(task.id);
+    // 批次①：pendingSlot 属「调度触发」分支（extra_fire 语义下手动 run-now 不写认领窗口）
+    const running = m.triggerScheduled(task.id);
     await vi.waitFor(() => expect(handler).toHaveBeenCalledTimes(1));
 
     const during = readTasks().find((t) => t.id === task.id);
@@ -168,7 +169,7 @@ describe("ScheduleManager P7（pendingSlot/配额/恢复）", () => {
     expect(after?.runCount).toBe(1);
   });
 
-  it("配额窗口：limit 用尽后跳过且不调用 handler", async () => {
+  it("配额窗口：limit 用尽后调度触发跳过且不调用 handler", async () => {
     const m = await makeManager();
     const handler = vi.fn(async () => {});
     m.registerHandler("custom", handler);
@@ -181,10 +182,11 @@ describe("ScheduleManager P7（pendingSlot/配额/恢复）", () => {
       quota: { windowMs: 60_000, limit: 1 },
     });
 
-    const first = await m.executeTask(task.id);
+    // 批次①：配额门属「调度触发」分支（对标 hermes extra_fire：手动 run-now 不耗配额）
+    const first = await m.triggerScheduled(task.id);
     expect(first.success).toBe(true);
 
-    const second = await m.executeTask(task.id);
+    const second = await m.triggerScheduled(task.id);
     expect(second.success).toBe(false);
     expect(second.error).toBe("Quota exceeded");
 
@@ -192,6 +194,14 @@ describe("ScheduleManager P7（pendingSlot/配额/恢复）", () => {
     const persisted = readTasks().find((t) => t.id === task.id);
     expect(persisted?.quota?.used).toBe(1);
     expect(persisted?.quota?.windowStart).toBeTruthy();
+
+    // 批次①新语义守护：手动 run-now 是 EXTRA fire——配额用尽仍可运行，且不烧配额
+    const manual = await m.executeTask(task.id);
+    expect(manual.success).toBe(true);
+    expect(handler).toHaveBeenCalledTimes(2);
+    const afterManual = readTasks().find((t) => t.id === task.id);
+    expect(afterManual?.quota?.used).toBe(1);
+    expect(afterManual?.pendingSlot).toBeUndefined();
   });
 
   it("配额窗口滚动后恢复可用", async () => {
@@ -216,7 +226,8 @@ describe("ScheduleManager P7（pendingSlot/配额/恢复）", () => {
     const m2 = new ScheduleManager(registry, eventBus, { dataDir: tmpDir, failureNudgeThreshold: 0 });
     await m2.initialize();
     m2.registerHandler("custom", handler);
-    const result = await m2.executeTask(task.id);
+    // 批次①：窗口滚动属「调度触发」分支语义，用 triggerScheduled 驱动（manual run-now 不过配额门）
+    const result = await m2.triggerScheduled(task.id);
 
     expect(result.success).toBe(true);
     expect(handler).toHaveBeenCalledTimes(1);

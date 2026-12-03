@@ -5821,6 +5821,30 @@ export class ProtocolAdapter {
       }
     });
 
+    // 投递闭环：持久执行台账（SQLite）。跨重启可审计；scheduleManager 未注入
+    // executionStore 时回退内存历史，端点仍可用（返回 success + source=memory）。
+    app.get("/api/scheduler/executions", (req: Request, res: Response) => {
+      try {
+        const scheduleManager = this.registry.resolveService("scheduleManager") as {
+          getExecutionHistory?: (taskId?: string, limit?: number) => Array<Record<string, unknown>>;
+          getExecutionStats?: () => Record<string, unknown>;
+        } | undefined;
+        if (!scheduleManager || typeof scheduleManager.getExecutionHistory !== "function") {
+          res.status(503).json({ error: "persistent execution history not available" });
+          return;
+        }
+        const taskId = req.query.taskId as string | undefined;
+        const limit = Math.max(1, Math.min(parseInt(String(req.query.limit ?? "50"), 10) || 50, 500));
+        const executions = scheduleManager.getExecutionHistory(taskId, limit);
+        const stats = typeof scheduleManager.getExecutionStats === "function"
+          ? scheduleManager.getExecutionStats()
+          : undefined;
+        res.json({ success: true, executions, stats });
+      } catch (err) {
+        this.handleError(err, res, "Failed to get scheduler executions");
+      }
+    });
+
     // ─── Session API routes ─────────────────────────────────────────────────
 
     app.get("/api/sessions", (_req: Request, res: Response) => {

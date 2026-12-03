@@ -269,11 +269,14 @@ describe("WebhookManager (P2-2 EventBus bridge + persistence)", () => {
     };
   }
 
-  it("subscribeToEventBus 默认桥接 P2-2 事件列表（8 个），返回取消订阅函数", () => {
+  it("subscribeToEventBus 默认桥接 P2-2 事件列表（11 个），返回取消订阅函数", () => {
     const bus = makeEventBusStub();
     const dispose = wm.subscribeToEventBus(bus);
-    expect(bus.subs).toHaveLength(8);
+    expect(bus.subs).toHaveLength(11);
     expect(bus.subs.map((s) => s.type)).toContain("task.completed");
+    expect(bus.subs.map((s) => s.type)).toContain("scheduler.task_completed");
+    expect(bus.subs.map((s) => s.type)).toContain("scheduler.task_failed");
+    expect(bus.subs.map((s) => s.type)).toContain("scheduler.failure_streak_review");
     expect(bus.subs.map((s) => s.type)).toContain("security.alert");
 
     dispose();
