@@ -99,10 +99,58 @@ export function registerSchedulerTools(
     }
   });
 
-  sched.registerHandler("custom", async (task: ScheduledTask) => {
-    publish("scheduler.custom_task", {
-      taskId: task.id, name: task.name, config: task.handlerConfig,
+  // ★ 治本（hermes 对齐 p2 遗留）：prompt 型定时任务执行器——此前 custom handler
+  //   只 publish 事件、全仓无消费者，「定时跑一个 prompt/开发任务」类意图落不了地。
+  //   起一个独立 agent 会话执行（session 名带任务 id+时间戳，天然「新建会话」），
+  //   结果截断落台账 + publish（用户可经 /api/sessions、durable 端点追溯）。
+  const runPromptTask = async (task: ScheduledTask): Promise<unknown> => {
+    const config = task.handlerConfig as { prompt?: string; model?: string; provider?: string; noAgent?: boolean };
+    const prompt = typeof config.prompt === "string" ? config.prompt.trim() : "";
+    if (!prompt || config.noAgent === true) {
+      // 无 prompt / noAgent：维持旧事件行为（存量任务零变化）
+      publish("scheduler.custom_task", {
+        taskId: task.id, name: task.name, config: task.handlerConfig,
+      });
+      return;
+    }
+    const runSessionId = `sched-${task.id}-${Date.now()}`;
+    let result: { reply: string; durableTaskId?: string };
+    try {
+      result = await executor.chat(prompt, {
+        sessionId: runSessionId,
+        agentId: "default",
+        channel: "scheduler",
+      });
+    } catch (err) {
+      // 失败必须抛出——ScheduleManager 的 retry/失败台账/failed 事件才能记账
+      publish("scheduler.agent_prompt_result", {
+        taskId: task.id, sessionId: runSessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
+    const reply = String(result.reply ?? "").slice(0, 2000);
+    publish("scheduler.agent_prompt_result", {
+      taskId: task.id, sessionId: runSessionId, reply, durableTaskId: result.durableTaskId,
     });
+    if (result.durableTaskId) {
+      // 后台续跑：会话转入 durable runner，终态经 /api/durable-tasks 可查
+      return { durableTaskId: result.durableTaskId };
+    }
+    return { reply };
+  };
+
+  sched.registerHandler("custom", async (task: ScheduledTask) => runPromptTask(task));
+
+  // ★ 治本：agent_prompt = 定时起 agent 会话执行 prompt（「20 秒后新建会话跑个开发任务」
+  //   的正路；等价 hermes blueprint no_agent=false 语义）。与 custom 共用执行器，
+  //   独立 handlerType 供工具面指名（语义更明确，不再挤在 custom 里靠 prompt 有无分流）。
+  sched.registerHandler("agent_prompt", async (task: ScheduledTask) => {
+    const config = task.handlerConfig as { prompt?: string };
+    if (typeof config.prompt !== "string" || !config.prompt.trim()) {
+      throw new Error(`agent_prompt 任务缺 handlerConfig.prompt（task "${task.name}"）`);
+    }
+    return runPromptTask(task);
   });
 
   // shell handler：执行 shell 命令（带超时和危险命令拦截）
@@ -199,6 +247,17 @@ export function registerSchedulerTools(
   const handleSchedulerCreate = async (params: Record<string, unknown>) => {
     const name = String(params.name || "");
     const cronExpression = String(params.cronExpression || "");
+    const runAt = params.runAt !== undefined && params.runAt !== "" ? String(params.runAt) : undefined;
+    // ★ 相对延迟原语（「20 秒后」正路）：delayMs/inMs 二选一，服务端算出 runAt，
+    //   模型不必手算 ISO 时间戳（此前会算错/用周期任务凑）。给了 delay 即一次性。
+    const delayRaw = params.delayMs !== undefined ? params.delayMs : params.inMs;
+    let delayMs: number | undefined;
+    if (delayRaw !== undefined && delayRaw !== "") {
+      delayMs = Number(delayRaw);
+      if (!Number.isFinite(delayMs) || delayMs < 0) {
+        return { success: false, error: `delayMs/inMs 需为非负毫秒数（「20 秒后」= 20000），收到 ${String(delayRaw)}` };
+      }
+    }
     const description = String(params.description || "");
     const handlerType = (String(params.handlerType || "custom")) as ScheduledTask["handlerType"];
     let handlerConfig: Record<string, unknown> = {};
@@ -216,13 +275,22 @@ export function registerSchedulerTools(
             return Number.isFinite(n) ? n : undefined;
           })()
         : undefined;
-    if (!name || !cronExpression) {
+    if (!name) {
+      return { success: false, error: "scheduler create 缺少必填参数：name" };
+    }
+    // ★ 相对延迟原语：delayMs/inMs → 服务端算出 runAt（模型不必手算 ISO 时间戳）。
+    // 给了 delay 即一次性，优先于 runAt/cronExpression。
+    const effectiveRunAt: string | undefined =
+      delayMs !== undefined
+        ? new Date(Date.now() + delayMs).toISOString()
+        : runAt;
+    // ★ 治本：一次性任务原语——给了 runAt 或 delayMs 即可省略 cronExpression，
+    //   到点触发一次后自动停用；「20 秒后做 X」不再被硬凑成周期任务 + sleep。
+    if (!effectiveRunAt && !cronExpression) {
       // ★ R17（v40-t5 实证）：缺参错误必须说清**缺哪个**——模型此前拿到
       // 「name and cronExpression are required」后盲猜补全，浪费一轮。
-      const missing = [!name && "name", !cronExpression && "cronExpression"].filter(Boolean).join("、");
-      const example = !cronExpression
-        ? ` 例：cronExpression="*/5 * * * *"（每 5 分钟）。handlerConfig 是 JSON **字符串**，不是对象。`
-        : "";
+      const missing = "cronExpression";
+      const example = ` 例：cronExpression="*/5 * * * *"（每 5 分钟）；一次性/相对延迟用 delayMs（「20 秒后」= 20000）或 runAt（ISO 时间戳）。handlerConfig 是 JSON **字符串**，不是对象。`;
       return { success: false, error: `scheduler create 缺少必填参数：${missing}。${example}` };
     }
     // 安全：shell 类型任务需审批告警并阻止明显危险命令（registerSchedulerTools 无 permissionManager，故仅告警+黑名单拦截）
@@ -236,11 +304,16 @@ export function registerSchedulerTools(
     }
     try {
       const task = sched.createTask({
-        name, cronExpression, description, handlerType, handlerConfig,
+        name,
+        ...(effectiveRunAt ? { runAt: effectiveRunAt } : { cronExpression }),
+        description, handlerType, handlerConfig,
         ...(catchUp !== undefined ? { catchUp } : {}),
         ...(graceMinutes !== undefined ? { graceMinutes } : {}),
       });
-      return { success: true, taskId: task.id, name: task.name, nextRun: task.nextRun };
+      return {
+        success: true, taskId: task.id, name: task.name, nextRun: task.nextRun,
+        ...(effectiveRunAt ? { runAt: task.runAt, oneShot: true } : {}),
+      };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -270,6 +343,9 @@ export function registerSchedulerTools(
     }
     if (params.cronExpression) {
       updates.cronExpression = String(params.cronExpression);
+    }
+    if (params.runAt !== undefined && params.runAt !== "") {
+      updates.runAt = String(params.runAt);
     }
     // ③：可靠性旋钮（可选；缺省不动任务现值）
     if (params.catchUp === true || params.catchUp === false) {
@@ -388,9 +464,9 @@ export function registerSchedulerTools(
       description:
         "复合定时任务工具（composite scheduler tool），通过 action 参数选择具体操作，默认 list。" +
         "actions: " +
-        "create（创建定时任务，必填 name + cronExpression；handlerType: email_check, report_generate, browser_action, system_cleanup, custom, shell；For shell handler, handlerConfig should be {\"command\":\"pnpm test\",\"cwd\":\"/path\",\"timeout\":60000}；shell 任务会做危险命令黑名单拦截与告警）； " +
+        "create（创建定时任务，必填 name；周期任务给 cronExpression；一次性/相对延迟任务给 delayMs（「20 秒后」= 20000）或 runAt（ISO 时间戳），到点触发一次后自动停用；handlerType: email_check, report_generate, browser_action, system_cleanup, custom, shell, agent_prompt；For shell handler, handlerConfig should be {\"command\":\"pnpm test\",\"cwd\":\"/path\",\"timeout\":60000}；For agent_prompt handler（定时起新 agent 会话跑自然语言任务）, handlerConfig should be {\"prompt\":\"开发一个简单的网页模板\"}；shell 任务会做危险命令黑名单拦截与告警）； " +
         "list（默认，列出所有定时任务及统计）； " +
-        "update（更新任务：enabled 开关、cronExpression、handlerConfig；shell 任务更新时重新检查危险命令）； " +
+        "update（更新任务：enabled 开关、cronExpression、runAt、handlerConfig；shell 任务更新时重新检查危险命令）； " +
         "delete（删除任务，区分任务不存在与删除成功）； " +
         "execute（立即执行指定任务）； " +
         "history（查看执行历史，可按 taskId 过滤，limit 默认 20）； " +
@@ -403,10 +479,20 @@ export function registerSchedulerTools(
           enum: ["create", "list", "update", "delete", "execute", "history", "recall_runs", "retry_dlq"],
           required: false, default: "list",
         },
-        name: { type: "string", description: "Task name（create 用）", required: false },
-        cronExpression: { type: "string", description: "Cron expression (e.g. '0 9 * * *')（create / update 用）", required: false },
+        name: { type: "string", description: "Task name（create 用，必填）", required: false },
+        cronExpression: { type: "string", description: "周期任务的 cron expression (e.g. '0 9 * * *')。一次性任务（给了 delayMs/runAt）时省略。（create / update 用）", required: false },
+        delayMs: {
+          type: "number",
+          description: "★ 相对延迟原语（create 用）：「N 毫秒后执行一次」，如「20 秒后」= 20000。服务端据此算出一次性任务触发时刻，到点触发一次后自动停用。给了 delayMs 即无需 cronExpression。",
+          required: false,
+        },
+        runAt: {
+          type: "string",
+          description: "★ 一次性任务触发时刻（create / update 用）：ISO 时间戳（绝对时刻，如 2026-12-04T12:00:00Z）。到点触发一次后自动停用。给了 runAt/delayMs 即无需 cronExpression。",
+          required: false,
+        },
         description: { type: "string", description: "Task description（create 用）", required: false },
-        handlerType: { type: "string", description: "Handler type: email_check, report_generate, browser_action, system_cleanup, custom, shell. For shell handler, handlerConfig should be {\"command\":\"pnpm test\",\"cwd\":\"/path\",\"timeout\":60000}（create 用）", required: false },
+        handlerType: { type: "string", description: "Handler type: email_check, report_generate, browser_action, system_cleanup, custom, shell, agent_prompt. shell={\"command\":...}; agent_prompt={\"prompt\":\"自然语言指令\"} 到点起独立 agent 会话执行（新建会话+跑任务的正路）（create 用）", required: false },
         handlerConfig: { type: "string", description: "JSON config for handler（create / update 用）", required: false },
         taskId: { type: "string", description: "Task ID（update / delete / execute / history / recall_runs 用）", required: false },
         enabled: { type: "string", description: "Enable (true) or disable (false)（update 用）", required: false },

@@ -40,7 +40,7 @@ export interface CronSuggestion {
     name: string;
     cronExpression: string;
     description?: string;
-    handlerType: "email_check" | "report_generate" | "browser_action" | "system_cleanup" | "custom" | "shell";
+    handlerType: "email_check" | "report_generate" | "browser_action" | "system_cleanup" | "custom" | "shell" | "agent_prompt";
     handlerConfig?: Record<string, unknown>;
   };
   createdAt: string;

@@ -23,7 +23,7 @@ export interface ScheduledTask {
   name: string;
   cronExpression: string;
   description: string;
-  handlerType: "email_check" | "report_generate" | "browser_action" | "system_cleanup" | "custom" | "shell";
+  handlerType: "email_check" | "report_generate" | "browser_action" | "system_cleanup" | "custom" | "shell" | "agent_prompt";
   handlerConfig: Record<string, unknown>;
   enabled: boolean;
   lastRun?: Date;
@@ -75,6 +75,13 @@ export interface ScheduledTask {
    */
   graceMinutes?: number;
   /**
+   * 一次性任务原语（治本「20 秒后做 X」类相对/绝对延迟需求）：
+   * ISO 时间戳。设置后该任务在 runAt 触发**一次**并自动停用（不再周期重排），
+   * 等价 hermes one_shot / 相对延迟语义。cronExpression 可留空（""）。
+   * 与周期任务互斥：同时给了 runAt 时以 runAt 为准。
+   */
+  runAt?: string;
+  /**
    * ③（对标 hermes unreachable_retry）：瞬态网络失败的阶梯重试（仅 recurring、仅零副作用的
    * 瞬态错误）。存下次重试时刻（ISO）+ 剩余步数；表达式指纹变化即失效。
    */
@@ -108,6 +115,8 @@ export interface ScheduleStats {
 export class ScheduleManager {
   private tasks: Map<string, ScheduledTask> = new Map();
   private cronJobs: Map<string, cron.ScheduledTask> = new Map();
+  /** 一次性任务（runAt 原语）：taskId → 定时器。触发一次后自动停用，不进 cronJobs。 */
+  private oneShotTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   private runHistory: TaskRunResult[] = [];
   private handlers: Map<string, (task: ScheduledTask) => Promise<unknown>> = new Map();
   private runningTasks: Set<string> = new Set();
@@ -205,7 +214,7 @@ export class ScheduleManager {
 
   createTask(options: {
     name: string;
-    cronExpression: string;
+    cronExpression?: string;
     description?: string;
     handlerType: ScheduledTask["handlerType"];
     handlerConfig?: Record<string, unknown>;
@@ -220,9 +229,25 @@ export class ScheduleManager {
     catchUp?: boolean;
     /** ③：补跑宽限窗口覆盖（分钟）；0 = 永不补跑（真值，非 unset） */
     graceMinutes?: number;
+    /**
+     * 一次性任务原语（「20 秒后做 X」治本）：ISO 时间戳，到点触发一次后自动停用。
+     * 给了 runAt 即可省略 cronExpression（存 ""，周期相关计算按「非周期」跳过）；
+     * 同时给了 cronExpression 与 runAt 时以 runAt 为准（一次性语义，防周期重排）。
+     */
+    runAt?: string;
   }): ScheduledTask {
-    if (!cron.validate(options.cronExpression)) {
-      throw new Error(`Invalid cron expression: ${options.cronExpression}`);
+    const hasRunAt = options.runAt !== undefined;
+    if (hasRunAt) {
+      const runAtMs = Date.parse(options.runAt as string);
+      if (!Number.isFinite(runAtMs)) {
+        throw new Error(`Invalid runAt: "${options.runAt}"（需 ISO 时间戳，如 2026-12-04T18:30:00Z）`);
+      }
+      // 允许过去时刻（创建后立即触发补跑），但拒绝过远的未来（防挂死定时器）
+      if (runAtMs - Date.now() > 30 * 24 * 60 * 60_000) {
+        throw new Error(`runAt 距现在超过 30 天：${options.runAt}（一次性任务上限）`);
+      }
+    } else if (!options.cronExpression || !cron.validate(options.cronExpression)) {
+      throw new Error(`Invalid cron expression: ${options.cronExpression ?? ""}`);
     }
 
     // 批次①：IANA 时区校验（此前死码 cron-protocol-conformance 的 isValidIanaTimezone
@@ -235,12 +260,11 @@ export class ScheduleManager {
     this.assertCredentialsClean(options.name, options.handlerConfig ?? {});
 
     const id = `task-${crypto.randomUUID()}`;
-    const nextDate = this.calculateNextRun(options.cronExpression);
-
     const task: ScheduledTask = {
       id,
       name: options.name,
-      cronExpression: options.cronExpression,
+      // 一次性任务 cronExpression 留空（""）；周期任务必填已校验
+      cronExpression: hasRunAt ? "" : (options.cronExpression as string),
       description: options.description || "",
       handlerType: options.handlerType,
       handlerConfig: options.handlerConfig || {},
@@ -250,34 +274,66 @@ export class ScheduleManager {
       failureStreak: 0,
       maxRetries: options.maxRetries ?? 3,
       retryDelayMs: options.retryDelayMs ?? 60000,
-      nextRun: nextDate,
+      nextRun: hasRunAt ? new Date(options.runAt as string) : this.calculateNextRun(options.cronExpression as string),
       createdAt: new Date(),
       updatedAt: new Date(),
       ...(options.timezone ? { timezone: options.timezone } : {}),
       ...(options.quota ? { quota: options.quota } : {}),
       ...(options.catchUp !== undefined ? { catchUp: options.catchUp } : {}),
       ...(options.graceMinutes !== undefined ? { graceMinutes: options.graceMinutes } : {}),
+      ...(hasRunAt ? { runAt: options.runAt } : {}),
     };
 
     this.tasks.set(id, task);
     this.saveTasks();
 
     if (this.started && task.enabled) {
-      this.startTask(task);
+      if (hasRunAt) this.armOneShot(task);
+      else this.startTask(task);
     }
 
     this.eventBus.publish(
       "scheduler.task_created",
-      { taskId: id, name: task.name, cronExpression: task.cronExpression },
+      { taskId: id, name: task.name, cronExpression: task.cronExpression, ...(hasRunAt ? { runAt: options.runAt } : {}) },
       "schedule-manager"
     );
 
     return { ...task };
   }
 
+  /**
+   * 一次性任务（runAt）：挂 unref 定时器到点触发一次，随后自动停用。
+   * 定时器触发走 runTask("manual")——extra_fire 语义：不占 pendingSlot 认领窗口、
+   * 不耗配额（与 hermes 一次性/相对延迟任务「错过即补、不补跑」一致）。
+   * 重启存活：loadTasks 恢复时由 start() 统一重挂（过去时刻立即触发、未来时刻挂定时器）。
+   */
+  private armOneShot(task: ScheduledTask): void {
+    if (!task.runAt || this.cronJobs.has(task.id) || this.oneShotTimers.has(task.id)) return;
+    const delay = Math.max(0, Date.parse(task.runAt) - Date.now());
+    const timer = setTimeout(() => {
+      this.oneShotTimers.delete(task.id);
+      void this.runTask(task, "manual").then(() => this.completeOneShot(task));
+    }, delay);
+    timer.unref?.();
+    this.oneShotTimers.set(task.id, timer);
+  }
+
+  /** 一次性任务完成后停用并清除 runAt 排程字段（保留任务记录供 history 追溯，不删除）。 */
+  private completeOneShot(task: ScheduledTask): void {
+    task.enabled = false;
+    task.updatedAt = new Date();
+    this.stopTask(task.id);
+    this.saveTasks();
+    this.eventBus.publish(
+      "scheduler.one_shot_completed",
+      { taskId: task.id, name: task.name },
+      "schedule-manager",
+    );
+  }
+
   updateTask(
     taskId: string,
-    updates: Partial<Pick<ScheduledTask, "name" | "cronExpression" | "description" | "handlerType" | "handlerConfig" | "enabled" | "maxRetries" | "retryDelayMs" | "timezone" | "quota" | "catchUp" | "graceMinutes">>
+    updates: Partial<Pick<ScheduledTask, "name" | "cronExpression" | "description" | "handlerType" | "handlerConfig" | "enabled" | "maxRetries" | "retryDelayMs" | "timezone" | "quota" | "catchUp" | "graceMinutes" | "runAt">>
   ): ScheduledTask | null {
     const task = this.tasks.get(taskId);
     if (!task) return null;
@@ -289,6 +345,18 @@ export class ScheduleManager {
       if (!cron.validate(updates.cronExpression)) {
         throw new Error(`Invalid cron expression: ${updates.cronExpression}`);
       }
+    }
+
+    // 一次性原语：runAt 变更（含删除）时按 createTask 同门校验 ISO 时间戳
+    if (updates.runAt !== undefined) {
+      const ms = updates.runAt ? Date.parse(updates.runAt) : NaN;
+      if (!Number.isFinite(ms)) {
+        throw new Error(`Invalid runAt: "${updates.runAt}"（需 ISO 时间戳；置 undefined/"" 转回周期任务需同时给 cronExpression）`);
+      }
+      if (ms - Date.now() > 30 * 24 * 60 * 60_000) {
+        throw new Error(`runAt 距现在超过 30 天：${updates.runAt}（一次性任务上限）`);
+      }
+      task.nextRun = new Date(ms);
     }
 
     // 批次①：IANA 时区校验（与 createTask 双门同验，防 update 旁路静默平移）
@@ -306,18 +374,26 @@ export class ScheduleManager {
     }
     Object.assign(task, safeUpdates, { updatedAt: new Date() });
 
+    const isOneShot = task.enabled && !!task.runAt && !task.cronExpression;
+
     if (this.started) {
       this.stopTask(taskId);
+      // 清一次性定时器（stopTask 已清 cronJob；oneShotTimers 单独清）
+      const timer = this.oneShotTimers.get(taskId);
+      if (timer) { clearTimeout(timer); this.oneShotTimers.delete(taskId); }
 
-      if (cronChanged) {
+      if (cronChanged && !isOneShot) {
         task.nextRun = this.calculateNextRun(task.cronExpression);
       }
 
       if (task.enabled) {
-        this.startTask(task);
+        if (isOneShot) this.armOneShot(task);
+        else this.startTask(task);
       }
     } else if (wasEnabled && updates.enabled === false) {
       this.stopTask(taskId);
+      const timer = this.oneShotTimers.get(taskId);
+      if (timer) { clearTimeout(timer); this.oneShotTimers.delete(taskId); }
     }
 
     this.saveTasks();
@@ -326,6 +402,8 @@ export class ScheduleManager {
 
   deleteTask(taskId: string): boolean {
     this.stopTask(taskId);
+    const timer = this.oneShotTimers.get(taskId);
+    if (timer) { clearTimeout(timer); this.oneShotTimers.delete(taskId); }
     const removed = this.tasks.delete(taskId);
     if (removed) {
       this.saveTasks();
@@ -510,11 +588,12 @@ export class ScheduleManager {
       void this.runTask(task, "scheduled");
     }
 
-    // 挂 cron（重算 nextRun 到下个未来发生时刻，阻止重复触发已错过的槽位）
+    // 挂 cron（重算 nextRun 到下个未来发生时刻，阻止重复触发已错过的槽位）；
+    // 一次性任务（runAt）走定时器，过去时刻立即触发（错过的「20 秒后」补跑一次）。
     for (const task of this.tasks.values()) {
-      if (task.enabled) {
-        this.startTask(task);
-      }
+      if (!task.enabled) continue;
+      if (task.runAt && !task.cronExpression) this.armOneShot(task);
+      else this.startTask(task);
     }
 
     // ③：排程到期的阶梯重试（停机前留下的瞬态失败 5/15/30min 阶梯）。
@@ -540,6 +619,8 @@ export class ScheduleManager {
     let changed = false;
     for (const task of this.tasks.values()) {
       if (!task.enabled || !task.nextRun) continue;
+      // 一次性任务（runAt）走 armOneShot 定时器，不参与周期错过账本
+      if (task.runAt && !task.cronExpression) continue;
       const anchorMs = task.nextRun.getTime();
       if (anchorMs >= now) continue; // 未过期（锚在将来/刚过），不是停机错过
       const elapsedMs = now - anchorMs;
@@ -711,7 +792,11 @@ export class ScheduleManager {
 
   async stop(): Promise<void> {
     this.started = false;
-    // 停止所有 cron job，阻止新任务触发
+    // 停止所有 cron job 与一次性定时器，阻止新任务触发
+    for (const [id, timer] of this.oneShotTimers) {
+      clearTimeout(timer);
+      this.oneShotTimers.delete(id);
+    }
     for (const [id] of this.tasks) {
       this.stopTask(id);
     }
@@ -935,7 +1020,8 @@ export class ScheduleManager {
     task.pendingSlot = undefined;
     task.runCount++;
     task.lastRun = result.runAt;
-    task.nextRun = this.calculateNextRun(task.cronExpression);
+    // 一次性任务（runAt，无周期表达式）不重排 nextRun；周期任务照旧
+    task.nextRun = task.cronExpression ? this.calculateNextRun(task.cronExpression) : undefined;
     task.updatedAt = new Date();
 
     // 投递闭环：运行终态落 SQLite 执行台账（best-effort，失败不阻断主流程）。

@@ -5683,7 +5683,8 @@ export class ProtocolAdapter {
         const scheduleManager = this.registry.resolveService("scheduleManager") as {
           createTask(opts: {
             name: string;
-            cronExpression: string;
+            cronExpression?: string;
+            runAt?: string;
             description?: string;
             handlerType: string;
             handlerConfig?: Record<string, unknown>;
@@ -5695,17 +5696,24 @@ export class ProtocolAdapter {
           return;
         }
 
-        const { name, cronExpression, description, handlerType, enabled } = req.body || {};
-        if (!name || !cronExpression) {
-          res.status(400).json({ error: "name and cronExpression are required" });
+        const { name, cronExpression, runAt, description, handlerType, enabled, handlerConfig } = req.body || {};
+        // ★ 一次性原语：给了 runAt（ISO 时间戳）即可省略 cronExpression
+        if (!name || (!cronExpression && !runAt)) {
+          res.status(400).json({ error: "name is required; cronExpression (recurring) or runAt (one-shot ISO timestamp) is required" });
           return;
         }
-        if (/[;|$`&\n\r]/.test(cronExpression)) {
+        if (cronExpression && /[;|$`&\n\r]/.test(cronExpression)) {
           res.status(400).json({ error: "cronExpression contains invalid characters" });
+          return;
+        }
+        if (runAt && !Number.isFinite(Date.parse(String(runAt)))) {
+          res.status(400).json({ error: "runAt must be a valid ISO timestamp" });
           return;
         }
 
         // Map Web UI handler types to ScheduleManager handler types
+        // ★ 治本：shell/agent_prompt 此前不在映射表 → 静默回落 custom（空 handler），
+        //   用户经 REST 建的 shell 任务到点不执行。全量枚举，未知类型才回落 custom。
         const handlerTypeMap: Record<string, string> = {
           system: "system_cleanup",
           skills: "custom",
@@ -5716,14 +5724,17 @@ export class ProtocolAdapter {
           browser_action: "browser_action",
           system_cleanup: "system_cleanup",
           custom: "custom",
+          shell: "shell",
+          agent_prompt: "agent_prompt",
         };
         const mappedHandlerType = handlerTypeMap[handlerType] || "custom";
 
         const task = scheduleManager.createTask({
           name,
-          cronExpression,
+          ...(runAt ? { runAt: String(runAt) } : { cronExpression: String(cronExpression) }),
           description: description || "",
-          handlerType: mappedHandlerType as "email_check" | "report_generate" | "browser_action" | "system_cleanup" | "custom",
+          handlerType: mappedHandlerType as "email_check" | "report_generate" | "browser_action" | "system_cleanup" | "custom" | "shell" | "agent_prompt",
+          ...(handlerConfig && typeof handlerConfig === "object" ? { handlerConfig: handlerConfig as Record<string, unknown> } : {}),
           enabled: enabled !== false,
         });
 
@@ -5748,6 +5759,7 @@ export class ProtocolAdapter {
         const updates: Record<string, unknown> = {};
         if (req.body.name !== undefined) updates.name = req.body.name;
         if (req.body.cronExpression !== undefined) updates.cronExpression = req.body.cronExpression;
+        if (req.body.runAt !== undefined) updates.runAt = String(req.body.runAt);
         if (req.body.description !== undefined) updates.description = req.body.description;
         if (req.body.enabled !== undefined) updates.enabled = req.body.enabled;
 
