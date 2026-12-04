@@ -92,6 +92,20 @@ export interface OAuthManagerOptions {
   refreshLockTimeoutMs?: number;
 }
 
+// ─── headless 门（★ R18G，hermes ff032cf91d5 契约对位）───
+// headless（CI / 容器 / 服务器）下浏览器 PKCE 流程永远完不成：授权 URL 无人
+// 能打开 → 回调服务器 300s 空等。判定：无交互式 TTY（CI 常见 TTY=1 假阳性由
+// 显式 env 覆盖）。语义：headless 时 authenticate 强制走 device code 流程
+// （无浏览器路径），refreshToken 拒绝重新发起认证（返回 null 走 401 原样）。
+
+function detectHeadless(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.EVOCLAW_MCP_OAUTH_HEADLESS === "1") return true;
+  if (env.EVOCLAW_MCP_OAUTH_HEADLESS === "0") return false;
+  if (env.CI === "true" || env.CI === "1") return true;
+  if (!env.DISPLAY && !env.BROWSER && !process.stdin.isTTY) return true;
+  return false;
+}
+
 // ─── 刷新栅栏 ──────────────────────────────────────────────
 
 /**
@@ -175,8 +189,17 @@ export class McpOAuthManager {
   /**
    * 通过 PKCE 浏览器流程进行认证。
    * 启动本地回调服务器 → 打印授权 URL → 等待授权码 → 换取 token。
+   *
+   * ★ R18G（headless 门）：headless 环境（CI/容器/服务器，无浏览器可打开
+   * 授权 URL）强制转 device code 流程——浏览器 PKCE 在此永远完不成，
+   * 空等 300s 超时只会把发起方挂死。hermes 对应语义是「headless 直接
+   * suppress 交互 OAuth」；EvoClaw 有 device code 无浏览器路径，转过去
+   * 是等价的最优解。
    */
   async authenticate(opts: AuthenticateOptions): Promise<OAuthTokenStorage> {
+    if (detectHeadless() && !opts.deviceCode) {
+      return this.authenticateDeviceCode({ ...opts, deviceCode: true });
+    }
     const clientId = opts.clientId || this._getClientId(opts.serverUrl);
     const metadata = await this._getMetadata(opts.serverUrl);
 

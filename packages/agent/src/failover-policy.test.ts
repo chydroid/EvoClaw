@@ -180,6 +180,17 @@ describe("failover-policy > resolveFailoverReason", () => {
     expect(resolveFailoverReason(502)).toBe("server_error");
   });
 
+  // ★ R18C（hermes f37ddd7f826）：workspace 拒绝所请求的 reasoning effort
+  // → reasoning_configuration（non-transient，不 bench、不 skip：配置问题
+  // 不是 provider 故障；换人 + 终态给配置指引）。400/403 两 lane。
+  it("TC-035l: workspace reasoning 拒绝从 400/403 措辞识别", () => {
+    expect(resolveFailoverReason(400, "reasoning_effort_not_allowed")).toBe("reasoning_configuration");
+    expect(resolveFailoverReason(400, "Reasoning level isn't available for the selected model in your workspace")).toBe("reasoning_configuration");
+    expect(resolveFailoverReason(403, "reasoning_effort_not_allowed")).toBe("reasoning_configuration");
+    // 非 reasoning 措辞不受影响（不扩大判定面）
+    expect(resolveFailoverReason(400, "invalid request body")).toBe("format_error");
+  });
+
   // ★ v35（对标 hermes `_classify_400`）：具体措辞优先于通用 format_error，
   //   但只放行 `_400_TAIL_RULES` / `_IMAGE_TOOL_RULES` 那几种 reason。
   it("TC-035j: 未单列的 4xx 措辞 → format_error（不可重试）", () => {

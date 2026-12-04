@@ -147,6 +147,7 @@ export const FAILURE_CAUSE_GLOSS: Record<string, string> & Record<FailoverReason
   context_overflow: "对话上下文已增长到模型无法读取的大小",
   provider_policy_blocked: "模型服务因账户策略拒绝了本次请求",
   content_policy_blocked: "模型服务的安全过滤器拒绝了本次请求",
+  reasoning_configuration: "模型服务拒绝了请求所带的推理强度档位（需改配置，换凭证/重试无用）",
   // ── 站内码（与上方共用的不再重复） ──
   truncated: "模型的回复在中途被截断（撞到输出长度上限）",
   invalid_response: "模型服务返回了空或损坏的回复",
@@ -236,6 +237,10 @@ const NONRETRYABLE_COPY: Record<string, string> = {
     "{label} 因账户策略（数据/隐私设置或上游提供商的封禁）拒绝了本次请求，重试无意义。请向服务提供方核对账户，或换一个模型。",
   content_policy_blocked:
     "模型服务的安全过滤器拒绝了本次请求。请改写措辞或移除敏感内容/附件，或换一个模型。",
+  // ★ R18C（hermes f37ddd7f826）：workspace 拒绝所请求的 reasoning effort——
+  // 换凭据/重试都不改结果，指引指向「改配置」而非「换 key/等恢复」。
+  reasoning_configuration:
+    "{label} 拒绝了本次请求所带的推理强度档位（reasoning effort 不适用于该模型/工作区）。换凭证或重试都不会改变结果：请在模型设置中改用不带推理档位的模型、关闭 thinking 类选项，或切换到支持该档位的服务。",
 };
 const NONRETRYABLE_DEFAULT_COPY =
   "{label} 拒绝了本次请求，重试无意义。请切换到其他模型提供商，或到 Ops 诊断页查看详情。";

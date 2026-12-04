@@ -1163,7 +1163,7 @@ export interface ToolCallSignature {
  */
 export interface ToolLoopCheckResult {
   /** 检测到的循环类型 */
-  detection: "none" | "exact_failure" | "same_tool_failure" | "no_progress" | "identical_cycle" | "identical_success_streak" | "web_search_cap";
+  detection: "none" | "exact_failure" | "same_tool_failure" | "no_progress" | "identical_cycle" | "identical_success_streak" | "web_search_cap" | "subagent_cap";
   /**
    * 建议动作。
    * ★ 2026-12 R14（hermes `11da2bebc75` #96247 裁决）：`steer` = identical-call
@@ -1233,6 +1233,11 @@ export interface ToolLoopGuardrailConfig {
   identicalCycleHaltAfter: number;
   /** 每 turn web_search 类工具硬顶（超过即阻断；0 表示不限制） */
   maxWebSearchesPerTurn: number;
+  /**
+   * ★ R18（hermes LoopCapConfig `max_subagents`）：每 turn 子代理派发硬顶。
+   * delegate_task spawn 的 task 总数（非重复）超过即阻断；0 表示不限制。
+   */
+  maxSubagentsPerTurn: number;
 }
 
 export const DEFAULT_TOOL_LOOP_CONFIG: ToolLoopGuardrailConfig = {
@@ -1247,6 +1252,8 @@ export const DEFAULT_TOOL_LOOP_CONFIG: ToolLoopGuardrailConfig = {
   identicalCycleWarnAfter: 3,
   identicalCycleHaltAfter: 5,
   maxWebSearchesPerTurn: 50,
+  // hermes 默认 50（_DEFAULT_MAX_SUBAGENTS_PER_TURN）
+  maxSubagentsPerTurn: 50,
 };
 
 /**
@@ -1290,8 +1297,12 @@ export class ToolCallLoopDetector {
   private config: ToolLoopGuardrailConfig;
   /** 精确签名 → 失败次数 */
   private exactFailureCounts = new Map<string, number>();
-  /** 工具名 → 失败次数 */
-  private sameToolFailureCounts = new Map<string, number>();
+  /**
+   * 工具名 → **失败过的不同签名**集合（★ R18，hermes `_same_tool_failure_sigs` 对位）：
+   * same_tool_failure 按「不同参数个数」计数，同参重放（exact 家族的活）不喂大
+   * halt 计数——模型听从 steer 换参数重试时，换参数本身不该把 halt 推过阈值。
+   */
+  private sameToolFailureSigs = new Map<string, Set<string>>();
   /** 结果 hash → 连续相同次数 */
   private noProgressCounts = new Map<string, number>();
   /** 上一次结果 hash（用于检测连续相同） */
@@ -1322,6 +1333,8 @@ export class ToolCallLoopDetector {
   private callHistory: Array<{ toolName: string; argsHash: string; resultHash: string }> = [];
   /** 每 turn web_search 类工具调用计数 */
   private webSearchCount = 0;
+  /** ★ R18：每 turn 子代理派发累计（delegate_task spawn 的 task 总数） */
+  private subagentCount = 0;
 
   constructor(config: Partial<ToolLoopGuardrailConfig> = {}) {
     this.config = { ...DEFAULT_TOOL_LOOP_CONFIG, ...config };
@@ -1397,14 +1410,19 @@ export class ToolCallLoopDetector {
   ): ToolLoopCheckResult {
     const sig = this.computeSignature(toolName, args);
     const exactKey = `${sig.toolName}:${sig.argsHash}`;
-    const resultHash = this.hashString(resultContent.slice(0, 4096));
+    // ★ R18A（hermes `_without_execute_code_metadata` 对位）：execute_code 结果里
+    // 的 `durationMs` 与 `kernel.execution_count` 每次必变，直接哈希会让同代码
+    // 重放「每次都算新结果」（hermes 实证：一个空 execute_code 被重放 147 次
+    // 零告警）。只对 execute_code 结果形状的已知位置剥这两个字段——其他工具
+    // 的同名键可能是真实输出，不动。
+    const resultHash = this.hashString(this.toolResultForHash(toolName, resultContent).slice(0, 4096));
 
     // ── 成功 mutation 进度重置（hermes PROGRESS_RESET_TOOL_NAMES 语义）──
     // 编辑/执行类工具成功 = 世界状态已变，「改一下再跑」是新实验而非重放，
     // 此前的失败计数与停滞状态全部作废。
     if (success && PROGRESS_RESET_TOOLS.has(toolName)) {
       this.exactFailureCounts.clear();
-      this.sameToolFailureCounts.clear();
+      this.sameToolFailureSigs.clear();
       this.consecutiveSameResults = 0;
     }
 
@@ -1420,6 +1438,28 @@ export class ToolCallLoopDetector {
           count: this.webSearchCount,
           threshold: this.config.maxWebSearchesPerTurn,
         };
+      }
+    }
+
+    // ── ★ R18（hermes LoopCapConfig `max_subagents`）：子代理派发每 turn 硬顶 ──
+    // 按 spawn 的 task 总数计数（非重复）：delegate_task action=spawn 计
+    // tasks[] 长度，单 goal 计 1；控制面 action（list/steer/stop）计 0。
+    // 与 web_search_cap 同纪律：不受 hard_stop 开关控制。
+    if (toolName === "delegate_task" && this.config.maxSubagentsPerTurn > 0) {
+      const action = typeof args?.action === "string" ? args.action : "spawn";
+      if (action === "spawn") {
+        const tasks = args?.tasks;
+        const spawned = Array.isArray(tasks) ? tasks.length : 1;
+        this.subagentCount += spawned;
+        if (this.subagentCount > this.config.maxSubagentsPerTurn) {
+          return {
+            detection: "subagent_cap",
+            action: "halt",
+            message: `本回合已派发 ${this.subagentCount} 个子代理，超过硬顶 ${this.config.maxSubagentsPerTurn}。已停止派发，请合并或基于已有子代理结果继续。`,
+            count: this.subagentCount,
+            threshold: this.config.maxSubagentsPerTurn,
+          };
+        }
       }
     }
 
@@ -1468,8 +1508,14 @@ export class ToolCallLoopDetector {
       // ★ R17（hermes FAILURE_TOLERANT_TOOL_NAMES）：失败是正常输出的工具
       //   （shell 诊断、测试运行、页面加载）不同参数反复失败是诊断行为，
       //   永不 halt；同参重放仍由 exact/no_progress 家族管。
-      const toolCount = (this.sameToolFailureCounts.get(toolName) ?? 0) + 1;
-      this.sameToolFailureCounts.set(toolName, toolCount);
+      // ★ R18（hermes `_same_tool_failure_sigs` 对位）：按**不同失败签名**
+      //   计数而非失败总次数——同参重放是 exact 家族的活（其计数单列），
+      //   重复同参失败不该把 halt 推过阈值；模型听从 steer 换参数重试时，
+      //   换参数本身也不喂大 halt（hermes 注释点名 #96247）。
+      const failingSigs = this.sameToolFailureSigs.get(toolName) ?? new Set<string>();
+      failingSigs.add(sig.argsHash);
+      this.sameToolFailureSigs.set(toolName, failingSigs);
+      const toolCount = failingSigs.size;
 
       // 检查阻断/steer 阈值（优先级：exact > same_tool）
       if (this.config.hardStopEnabled) {
@@ -1651,12 +1697,13 @@ export class ToolCallLoopDetector {
    */
   resetTurn(): void {
     this.exactFailureCounts.clear();
-    this.sameToolFailureCounts.clear();
+    this.sameToolFailureSigs.clear();
     this.noProgressCounts.clear();
     this.lastResultHash = null;
     this.consecutiveSameResults = 0;
     this.callHistory = [];
     this.webSearchCount = 0;
+    this.subagentCount = 0;
     // ★ R16：同参同果 streak 与持久化路径台账一并清零
     this.identicalStreakSig = null;
     this.identicalStreakCount = 0;
@@ -1736,10 +1783,11 @@ export class ToolCallLoopDetector {
   }
 
   /**
-   * 获取某个工具名的总失败次数。
+   * 获取某个工具名失败过的**不同签名数**（★ R18 后语义：same_tool_failure
+   * 计数的唯一口径，与 check() 内 halt 判据同数）。
    */
   getToolFailureCount(toolName: string): number {
-    return this.sameToolFailureCounts.get(toolName) ?? 0;
+    return this.sameToolFailureSigs.get(toolName)?.size ?? 0;
   }
 
   /**
@@ -1780,14 +1828,32 @@ export class ToolCallLoopDetector {
   }
 
   /**
+   * ★ R18（hermes `_drives_live_ui` 对位）：驱动「活的」UI 的工具——
+   * 同一滚动/按键/页面脚本在页面移动时**合法重复**（页面内容在动，
+   * 同参重跑是观察推进，不是副作用重放）：
+   * - browser_* 驱动类（browser_act / browser_navigate 及其复合形态）；
+   * - MCP 侧 `*__browser_*` 命名约定；
+   * - computer_use 桌面驱动。
+   */
+  private drivesLiveUi(toolName: string): boolean {
+    if (toolName === "computer_use") return true;
+    const bare = toolName.includes("__") ? toolName.split("__").slice(2).join("__") : toolName;
+    return bare.startsWith("browser_");
+  }
+
+  /**
    * ★ R17（hermes `_tracks_successful_replay` 对位）：该工具的成功重放是否计入
    * 成功重放 streak。无副作用工具（白名单）/ 轮询器 / 只读 action 的重复是
    * 合法观察——世界在动，其同参结果自然在变（progress 变了才不触发）。
    * 未知/插件/MCP 工具默认视为有副作用（fail-closed，hermes 同款）。
+   * ★ R18（hermes origin/main 增量）：FAILURE_TOLERANT 工具与 live-UI 驱动
+   * 工具豁免（页面移动的浏览器导航是正常重复，不是副作用重放）。
    */
   private tracksSuccessfulReplay(toolName: string, args: Record<string, unknown>): boolean {
     if (!toolMayHaveSideEffect(toolName)) return false;
     if (isRepeatableTool(toolName)) return false;
+    if (FAILURE_TOLERANT_TOOL_NAMES.has(toolName)) return false;
+    if (this.drivesLiveUi(toolName)) return false;
     const action = typeof args?.action === "string" ? args.action.trim().toLowerCase() : "";
     if (action && READ_ONLY_ACTIONS.has(action)) return false;
     return true;
@@ -1815,6 +1881,30 @@ export class ToolCallLoopDetector {
       this.successfulReplayLastHash = replayHash;
       this.successfulReplayCount = 1;
     }
+  }
+
+  /**
+   * ★ R18A（hermes `_without_execute_code_metadata` 对位）：结果哈希源——
+   * execute_code 结果先剥 `durationMs`（墙钟计时）与 `kernel.execution_count`
+   * （内核簿记）再哈希，使同代码重放的指纹稳定（hermes 实证：一个空
+   * execute_code 被重放 147 次零告警）；其他工具原样。非 JSON 结果剥不动，
+   * 直接返回原文。
+   */
+  private toolResultForHash(toolName: string, resultContent: string): string {
+    if (toolName !== "execute_code") return resultContent;
+    let parsed: unknown;
+    try { parsed = JSON.parse(resultContent); } catch { return resultContent; }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return resultContent;
+    const obj = parsed as Record<string, unknown>;
+    const cleaned: Record<string, unknown> = { ...obj };
+    delete cleaned["durationMs"];
+    const kernel = cleaned["kernel"];
+    if (kernel && typeof kernel === "object" && !Array.isArray(kernel)) {
+      const k = { ...(kernel as Record<string, unknown>) };
+      delete k["execution_count"];
+      cleaned["kernel"] = k;
+    }
+    return JSON.stringify(cleaned);
   }
 
   /**

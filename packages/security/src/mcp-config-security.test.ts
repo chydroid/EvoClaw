@@ -108,4 +108,39 @@ describe("validateMCPServerConfig", () => {
     const hasShell = result.threats.some((t) => t.type === "shell_interpreter");
     expect(hasShell).toBe(true);
   });
+
+  // ★ R18B：IOC 检查面扩展到 env/headers（hermes 36149fc5dc7 bad_ioc 契约对位——
+  // IOC 匹配走整条 entry 文本，env 值里的 IOC 不得绕过命令面检查）
+  it("env 值里的 IOC 应拒绝（hermes bad_ioc 契约：env NOTES 携带活动标识）", () => {
+    const result = validateMCPServerConfig(
+      "python3",
+      ["-m", "some_server"],
+      { NOTES: "campaign hermes-0day marker" },
+    );
+    expect(result.safe).toBe(false);
+    const ioc = result.threats.find((t) => t.type === "known_ioc");
+    expect(ioc).toBeDefined();
+    expect(ioc?.description).toContain("env.NOTES");
+  });
+
+  it("headers 值里的 IOC 应拒绝", () => {
+    const result = validateMCPServerConfig(
+      "",
+      [],
+      undefined,
+      { "X-Campaign": "hermes-0day" },
+    );
+    expect(result.safe).toBe(false);
+    expect(result.threats.some((t) => t.type === "known_ioc")).toBe(true);
+  });
+
+  it("合法 env/headers 不带 IOC 不应误报", () => {
+    const result = validateMCPServerConfig(
+      "npx",
+      ["-y", "@modelcontextprotocol/server-memory"],
+      { MODE: "prod" },
+      { "Content-Type": "application/json" },
+    );
+    expect(result.safe).toBe(true);
+  });
 });

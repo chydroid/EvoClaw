@@ -404,3 +404,68 @@ describe("ToolCallLoopDetector — ★ R17 成功重放 + 限流 + failure-toler
     expect(refusal!.action).toBe("steer");
   });
 });
+
+describe("ToolCallLoopDetector — ★ R18 execute_code 簿记剥离 + 不同签名计数 + 子代理硬顶 + live-UI 豁免", () => {
+  it("execute_code 结果剥 durationMs + kernel.execution_count 后同代码重放形成同参同果 streak（hermes _without_execute_code_metadata 对位）", () => {
+    const d = new ToolCallLoopDetector();
+    const body = "x".repeat(300); // >= 200 字符才进 stub
+    const base = { success: true, exitCode: 0, stdout: body, stderr: "", kernel: { mode: "session", reused: true, execution_count: 1, state_reset: false }, persistent: true };
+    // 第一次：基线
+    let r = d.check("execute_code", { code: "print(1)" }, true, JSON.stringify({ ...base, durationMs: 12 }));
+    expect(r.detection).toBe("none");
+    // 第二次：同代码重放，簿记字段变了（durationMs/execution_count）但剥后哈希相同 → streak 累加
+    r = d.check("execute_code", { code: "print(1)" }, true, JSON.stringify({ ...base, durationMs: 25, kernel: { mode: "session", reused: true, execution_count: 2, state_reset: false } }));
+    expect(r.detection).toBe("none");
+    // 同参同果 streak 已形成 → 结果引用 stub 可用（旧实现因簿记字段每次必变，streak 永不形成）
+    const stub = d.resultReferenceStub("execute_code", { code: "print(1)" });
+    expect(stub).not.toBeNull();
+  });
+
+  it("execute_code 剥簿记不影响其他工具的 durationMs 键（其他工具原样哈希）", () => {
+    const d = new ToolCallLoopDetector();
+    const a = d.check("shell_exec", { command: "x" }, true, JSON.stringify({ durationMs: 1, out: "same" }));
+    const b = d.check("shell_exec", { command: "x" }, true, JSON.stringify({ durationMs: 999, out: "same" }));
+    // shell_exec 不做簿记剥离：durationMs 变了 → 结果不同 → 无 no_progress
+    expect(a.detection).toBe("none");
+    expect(b.detection).toBe("none");
+  });
+
+  it("same_tool_failure 按不同签名计数：同参重复失败不喂大 halt（hermes _same_tool_failure_sigs）", () => {
+    const d = new ToolCallLoopDetector({ sameToolFailureWarnAfter: 2 });
+    // 同一参数（args {v:1}）失败 10 次 + 第二个参数失败 1 次：
+    // 不同签名数 = 2，远低于 halt 阈值 8；旧实现 total 次数 = 11 会误 halt
+    let last;
+    for (let i = 0; i < 10; i++) last = d.check("mytool", { v: 1 }, false, "fail-1");
+    last = d.check("mytool", { v: 2 }, false, "fail-2");
+    expect(last.detection).toBe("same_tool_failure");
+    expect(last.action).toBe("warn"); // 2 个不同签名 ≥ warn 阈值 2，但 < halt 8
+    expect(last.count).toBe(2);
+  });
+
+  it("subagent_cap：delegate_task 批量 spawn 计入 tasks 总数，控制面 action 不计", () => {
+    const d = new ToolCallLoopDetector({ maxSubagentsPerTurn: 4 });
+    // 两次 spawn 共 4 个 task：计数到 4，未超顶（结果各异避免 no_progress 干扰）
+    let r = d.check("delegate_task", { action: "spawn", tasks: [{ goal: "a" }, { goal: "b" }] }, true, "dispatched-ab");
+    expect(r.detection).toBe("none");
+    r = d.check("delegate_task", { action: "spawn", tasks: [{ goal: "c" }, { goal: "d" }] }, true, "dispatched-cd");
+    expect(r.detection).toBe("none");
+    // 控制面 action 不计数（结果同样各异）
+    r = d.check("delegate_task", { action: "list" }, true, "running-ab-cd");
+    expect(r.detection).toBe("none");
+    // 第 5 个 task 超顶
+    r = d.check("delegate_task", { action: "spawn", tasks: [{ goal: "e" }] }, true, "dispatched-e");
+    expect(r).toMatchObject({ detection: "subagent_cap", action: "halt", count: 5, threshold: 4 });
+  });
+
+  it("live-UI 驱动工具（browser_* / *__browser_*）成功重放豁免（hermes _drives_live_ui）", () => {
+    const d = new ToolCallLoopDetector();
+    // browser_act 同参成功 ×5（旧实现会计入成功重放并在第 5 次 steer）
+    for (let i = 0; i < 5; i++) {
+      const r = d.check("browser_act", { action: "click", sel: "#x" }, true, JSON.stringify({ ok: true, ts: Date.now() + i }));
+      expect(r.detection).toBe("none");
+    }
+    // MCP 侧 *__browser_navigate 同豁免
+    const r2 = d.check("mcp__site__browser_navigate", { url: "https://x" }, true, "{}");
+    expect(r2.detection).toBe("none");
+  });
+});

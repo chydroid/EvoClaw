@@ -16,6 +16,7 @@ import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { CreateMessageRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { buildMcpSafeEnv } from "@evoclaw/security";
 import {
   createSamplingHandler,
   type McpSamplingConfig,
@@ -234,13 +235,38 @@ export class MCPClientTransport {
       if (!this.config.command) {
         throw new Error(`stdio MCP server "${this.name}" requires "command"`);
       }
+      // ★ R18A：安全 env（hermes _build_safe_env 对位，36149fc5dc7 契约）——
+      // stdio 子进程是第三方代码，默认拿不到宿主密钥（provider API key /
+      // 令牌 / JWT_SECRET）；只传安全基线键 + XDG_* 前缀，用户显式声明的
+      // config.env 最后合并覆盖。
       this.transport = new StdioClientTransport({
         command: this.config.command,
         args: this.config.args ?? [],
-        env: { ...process.env, ...this.config.env } as Record<string, string>,
+        env: buildMcpSafeEnv(this.config.env) as Record<string, string>,
         cwd: this.config.cwd,
         stderr: "pipe",
       });
+      // ★ R18F：stderr 可见性（hermes stdio 诊断口径）——"pipe" 模式下
+      // stderr 若从不被读，子进程写满 64KB 管道缓冲会阻塞挂死；同时
+      // server 的启动报错（缺依赖/端口占用）此前完全不可见。
+      // 逐行镜像到宿主 stderr，并保留最近 200 行环形缓冲供诊断取回。
+      // SDK 的 StdioClientTransport 在 stderr="pipe"/"overlapped" 时公开
+      // `.stderr` getter（PassThrough 流），此处按 SDK 类型断言。
+      const stderrStream = (this.transport as unknown as { stderr?: NodeJS.ReadableStream | null }).stderr;
+      if (stderrStream && typeof stderrStream.on === "function") {
+        const ring: string[] = [];
+        stderrStream.on("data", (chunk: Buffer) => {
+          const text = chunk.toString("utf-8");
+          process.stderr.write(`[MCPClient:${this.name} stderr] ${text}`);
+          for (const line of text.split(/\r?\n/)) {
+            if (line.trim()) {
+              ring.push(line);
+              if (ring.length > 200) ring.shift();
+            }
+          }
+        });
+        this._stderrTail = () => ring.slice(-50).join("\n");
+      }
     } else if (this.config.type === "sse") {
       if (!this.config.url) {
         throw new Error(`sse MCP server "${this.name}" requires "url"`);
@@ -380,5 +406,16 @@ export class MCPClientTransport {
   /** 获取 server 名称 */
   getName(): string {
     return this.name;
+  }
+
+  /** ★ R18F：最近 stderr 尾读取器（连接时由 stderr 流捕获填充；未捕获为 null） */
+  private _stderrTail: (() => string) | null = null;
+
+  /**
+   * ★ R18F：最近 stderr 尾（最多 50 行；未捕获到 stderr 流返回 null）。
+   * 供诊断面板/排障取回 stdio server 的启动报错（缺依赖/端口占用/崩溃栈）。
+   */
+  getStderrTail(): string | null {
+    return this._stderrTail ? this._stderrTail() : null;
   }
 }

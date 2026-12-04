@@ -71,6 +71,7 @@ export const FAILOVER_REASONS = [
   "output_cap",                // ★ hermes 对齐 R10：max_tokens 超过 provider 输出上限（transient，clamp 后原地重试；误分类为 context_overflow 会导致压缩死循环——压缩改不了 max_tokens）
   "aborted",                   // ★ 2026-10-30：用户/系统主动取消（非 provider 错误，non-transient）
   "upstream_blocked",          // ★ v36：403 来自 provider 前方的 WAF/CDN/代理（key 健康，换人但不熔断）
+  "reasoning_configuration",  // ★ R18C（hermes f37ddd7f826）：workspace 拒绝所请求的 reasoning effort——换凭据/重试都不改结果，需要改配置（non-transient，不轮换、不 skip 熔断，直接终结给配置指引）
 ] as const;
 
 export type FailoverReason = (typeof FAILOVER_REASONS)[number];
@@ -134,7 +135,8 @@ export function isNonTransientReason(reason: FailoverReason | null | undefined):
     reason === "billing" ||
     reason === "provider_policy_blocked" ||
     reason === "content_policy_blocked" ||
-    reason === "upstream_blocked"
+    reason === "upstream_blocked" ||
+    reason === "reasoning_configuration"
   );
 }
 
@@ -441,6 +443,32 @@ export function isInputOverflowText(text: string | undefined | null): boolean {
 }
 
 /**
+ * ★ R18C（hermes f37ddd7f826 `is_workspace_reasoning_rejection` 对位）：
+ * workspace 拒绝**所请求的** reasoning effort 的措辞（单一真相）。
+ *
+ * 语义：这不是 key 问题、也不是瞬态——换凭据/重试/冷却都不改结果，
+ * 只有改配置（换模型或去掉 reasoning_effort 注入）才有救。hermes 归
+ * `reasoning_configuration`（retryable=False, should_fallback=False）；
+ * EvoClaw 是 reasoning_effort 的**主动注入方**（reasoning-toggle.ts
+ * 对 OpenAI/Anthropic 兼容系无条件注入 "high"），触发路径真实可达。
+ *
+ * 措辞与 hermes 逐字对位（另加一条泛化的 "reasoning level isn't available"
+ * 兜住措辞小幅变体）。
+ */
+export const WORKSPACE_REASONING_REJECTION_PATTERNS: readonly string[] = [
+  "reasoning_effort_not_allowed",
+  "reasoning level isn't available for the selected model in your workspace",
+  "reasoning level isn't available",
+];
+
+/** 文本是否命中 workspace reasoning 拒绝措辞（大小写不敏感）。 */
+export function isWorkspaceReasoningRejectionText(text: string | undefined | null): boolean {
+  if (!text) return false;
+  const lower = text.toLowerCase();
+  return WORKSPACE_REASONING_REJECTION_PATTERNS.some((p) => lower.includes(p));
+}
+
+/**
  * 模型不存在 / 路由已死的**唯一**措辞表（单一真相）。
  *
  * 对标 hermes-agent `agent/error_classifier.py:_MODEL_NOT_FOUND_PATTERNS`
@@ -509,6 +537,15 @@ export function resolveFailoverReason(
   errorText?: string,
 ): FailoverReason {
   // ── 1. Provider-specific patterns（最高优先级） ──
+
+  // ★ R18C（hermes f37ddd7f826 `is_workspace_reasoning_rejection`）：
+  // workspace 拒绝所请求的 reasoning effort——400/403 措辞命中即归
+  // reasoning_configuration（non-transient、不换人、不熔断：换凭据/重试
+  // 都不改结果，只有改配置有救）。必须在 403→auth / 4xx→format_error
+  // 兜底之前判定（hermes 同样在 403/400 两条 lane 前置）。
+  if ((statusCode === 400 || statusCode === 403) && isWorkspaceReasoningRejectionText(errorText)) {
+    return "reasoning_configuration";
+  }
 
   // Anthropic thinking block signature（400 + thinking + signature/cannot be modified）
   if (statusCode === 400 && errorText) {

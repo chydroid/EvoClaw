@@ -35,6 +35,8 @@ interface ServerInfo {
   tools: string[];
   lastError?: string;
   connectedAt?: number;
+  /** ★ R18F：stdio server 最近 stderr 尾（后端 50 行；诊断启动报错） */
+  stderrTail?: string | null;
 }
 
 interface ListResponse {
@@ -304,6 +306,27 @@ export default function MCPExternalPage() {
                   <div style={{ color: "var(--color-error, #ef4444)", fontSize: 13, marginBottom: 8 }}>
                     {t("common.error", "错误")}: {server.lastError}
                   </div>
+                )}
+                {/* ★ R18F：stdio server stderr 尾（启动报错可见：缺依赖/崩溃栈） */}
+                {server.stderrTail && (
+                  <details style={{ marginTop: 8 }}>
+                    <summary style={{ fontSize: 12, cursor: "pointer", color: "var(--color-text-secondary, #666)" }}>
+                      {t("mcp_external.stderr_tail", "stderr 输出（最近 50 行）")}
+                    </summary>
+                    <pre
+                      style={{
+                        fontSize: 11,
+                        background: "var(--color-bg-secondary, #f0f0f0)",
+                        padding: 8,
+                        borderRadius: 6,
+                        maxHeight: 200,
+                        overflow: "auto",
+                        whiteSpace: "pre-wrap",
+                      }}
+                    >
+                      {server.stderrTail}
+                    </pre>
+                  </details>
                 )}
                 {server.tools.length > 0 && (
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 8 }}>

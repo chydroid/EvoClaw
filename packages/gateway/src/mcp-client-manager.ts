@@ -284,22 +284,35 @@ export class MCPClientManager {
     );
   }
 
-  /** 连接单个 server */
-  async connectServer(name: string, config: ExternalMCPServerConfig): Promise<ServerState> {
-    // 安全校验：检查命令注入风险
+  /**
+   * 配置形状校验门（F1 单一真相：connectServer 与 addServer 共用，避免两处漂移）。
+   * 失败抛错（调用方 catch 后统一转 500/异常）。
+   * - stdio 命令注入/IOC 检查（★ R18B：IOC 检查面覆盖 env/headers 值）
+   * - P5 OAuth 配置形状 fail-fast（不触网）
+   */
+  private validateServerConfig(name: string, config: ExternalMCPServerConfig): void {
     if (config.type === "stdio" && config.command) {
-      const validation = validateMCPServerConfig(config.command, config.args ?? []);
+      const validation = validateMCPServerConfig(
+        config.command,
+        config.args ?? [],
+        config.env,
+        config.headers,
+      );
       if (!validation.safe) {
         const reasons = validation.threats.map((t) => t.description).join("; ");
         throw new Error(`MCP server "${name}" config validation failed: ${reasons}`);
       }
     }
-
-    // P5：OAuth 配置形状校验（不触网，连接前 fail-fast）
     const oauthErrors = validateMcpOAuthConfig(config);
     if (oauthErrors.length > 0) {
       throw new Error(`MCP server "${name}" OAuth config invalid: ${oauthErrors.join("; ")}`);
     }
+  }
+
+  /** 连接单个 server */
+  async connectServer(name: string, config: ExternalMCPServerConfig): Promise<ServerState> {
+    // 安全校验：命令注入风险 + OAuth 形状（单一校验门，见 validateServerConfig）
+    this.validateServerConfig(name, config);
 
     // per-name 互斥：同名 server 并发连接时，复用 in-flight 的连接结果，
     // 避免 disconnect 与 connect 交错导致状态不一致（TOCTOU 竞态）。
@@ -478,6 +491,8 @@ export class MCPClientManager {
     tools: Array<{ name: string; enabled: boolean; poisoned: boolean }>;
     lastError?: string;
     connectedAt?: number;
+    /** ★ R18F：stdio server 最近 stderr 尾（诊断启动报错；非 stdio 为 null） */
+    stderrTail?: string | null;
     /** P6：sampling 指标；未启用时为 null */
     samplingMetrics: SamplingMetrics | null;
   }> {
@@ -495,6 +510,7 @@ export class MCPClientManager {
         })),
         lastError: s.lastError,
         connectedAt: s.connectedAt,
+        stderrTail: s.transport.getStderrTail(),
         samplingMetrics: s.transport.getSamplingMetrics(),
       };
     });
@@ -546,6 +562,8 @@ export class MCPClientManager {
     tools: string[];
     lastError?: string;
     connectedAt?: number;
+    /** ★ R18F：stdio server 最近 stderr 尾（诊断启动报错；非 stdio 为 null） */
+    stderrTail?: string | null;
   }> {
     return Array.from(this.servers.values()).map((s) => ({
       name: s.name,
@@ -555,24 +573,15 @@ export class MCPClientManager {
       tools: s.tools.map((t) => t.name),
       lastError: s.lastError,
       connectedAt: s.connectedAt,
+      stderrTail: s.transport.getStderrTail(),
     }));
   }
 
   /** 添加 server 配置并连接 */
   async addServer(name: string, config: ExternalMCPServerConfig): Promise<ServerState> {
-    // P5：连接前先做同样的配置形状校验（stdio 命令安全 + OAuth 形状），
+    // 连接前先做同样的配置形状校验（单一校验门 validateServerConfig），
     // 避免非法配置先落盘、connectServer 抛错后留下连不上的坏配置文件。
-    if (config.type === "stdio" && config.command) {
-      const validation = validateMCPServerConfig(config.command, config.args ?? []);
-      if (!validation.safe) {
-        const reasons = validation.threats.map((t) => t.description).join("; ");
-        throw new Error(`MCP server "${name}" config validation failed: ${reasons}`);
-      }
-    }
-    const oauthErrors = validateMcpOAuthConfig(config);
-    if (oauthErrors.length > 0) {
-      throw new Error(`MCP server "${name}" OAuth config invalid: ${oauthErrors.join("; ")}`);
-    }
+    this.validateServerConfig(name, config);
 
     const configs = this.loadConfig();
     configs[name] = config;

@@ -495,6 +495,23 @@ export function classifyLLMError(
           isTransient: false,
         };
       }
+      // ★ R18C（hermes f37ddd7f826）：workspace 拒绝 reasoning effort 的 403
+      //   形态（与 400 同族）——配置性问题，不 bench 不 skip，换人 + 配置指引。
+      //   必须在裸 403 兜底之前（裸 403 会判 AUTH）。
+      if (reason === "reasoning_configuration") {
+        return {
+          type: LLMErrorType.PROVIDER_ERROR,
+          retryable: false,
+          shouldCompact: false,
+          shouldRotateAuth: false,
+          shouldSkipProvider: false,
+          shouldFallbackWithoutBench: true,
+          backoffMs: 0,
+          message: "Workspace refused the requested reasoning effort (HTTP 403). Configuration issue — falling back without benching the provider.",
+          reason,
+          isTransient: false,
+        };
+      }
       if (isUpstreamBlockedText(combinedText)) {
         return {
           type: LLMErrorType.UPSTREAM_BLOCKED,
@@ -833,6 +850,26 @@ export function classifyLLMError(
         shouldSkipProvider: true,
         backoffMs: 0,
         message: `Invalid API key reported as HTTP 400 (provider-specific wording). Rotating credential.`,
+        reason,
+        isTransient: false,
+      };
+    }
+    // ★ R18C（hermes f37ddd7f826 `is_workspace_reasoning_rejection`）：
+    // workspace 拒绝所请求的 reasoning effort（resolveFailoverReason 判
+    // reason="reasoning_configuration"）——**配置问题不是 provider 故障**：
+    // 换凭据/重试/冷却都不改结果。provider 健康（凭证没被判失效），所以
+    // 不 bench 不 skip（hermes 同语义：retryable=False、不拉黑 provider），
+    // 换人（可能是不同模型档位）+ 终态文案给「改配置」指引。
+    if (reason === "reasoning_configuration") {
+      return {
+        type: LLMErrorType.PROVIDER_ERROR,
+        retryable: false,
+        shouldCompact: false,
+        shouldRotateAuth: false,
+        shouldSkipProvider: false,
+        shouldFallbackWithoutBench: true,
+        backoffMs: 0,
+        message: `Workspace refused the requested reasoning effort (HTTP ${statusCode}). Configuration issue — falling back without benching the provider.`,
         reason,
         isTransient: false,
       };

@@ -8777,47 +8777,79 @@ export class ProtocolAdapter {
       }
     });
 
-    app.post("/api/retention/run", async (_req: Request, res: Response) => {
-      try {
-        const sessionManager = this.registry.resolveService<any>("sessionManager");
-        let cleaned = 0;
-        if (sessionManager) {
-          const agents: string[] = sessionManager.listAgents?.() || [];
-          let allSessions: any[] = [];
-          for (const agentId of agents) {
-            const agentSessions = sessionManager.listSessions?.(agentId) || [];
-            if (Array.isArray(agentSessions)) {
-              allSessions = allSessions.concat(agentSessions);
-            }
-          }
-          const now = Date.now();
-          const maxAgeMs = (this.retentionPolicy.maxAgeDays || 30) * 86400000;
-          const maxInactiveMs = (this.retentionPolicy.maxInactiveDays || 7) * 86400000;
-          const executor = this.registry.resolveService<{ clearChatHistory(sessionId?: string): void }>("agentModelExecutor");
-          for (const s of allSessions) {
-            const lastActive = s.lastActivityAt || s.updatedAt || s.createdAt || 0;
-            const created = s.createdAt || 0;
-            if ((now - lastActive > maxInactiveMs) || (now - created > maxAgeMs)) {
-              const sid = s.id || s.sessionId;
-              let deleted = false;
-              if (sid && sessionManager.deleteSession?.(sid)) deleted = true;
-              else if (sid && sessionManager.removeSession?.(sid)) deleted = true;
-              else if (sid && sessionManager.destroySession?.(sid)) deleted = true;
-              if (deleted) {
-                try { executor?.clearChatHistory(sid); } catch { /* ignore */ }
-                cleaned++;
-              }
+    /**
+     * ★ R18E：retention 清理遍（hermes session_retention 自动 run 对位）。
+     * 供 /api/retention/run 与自动定时器共用同一实现（F1 单一真相）：
+     * 策略禁用时只更新统计不动数据；删除走 SessionManager 真实签名。
+     */
+    const runRetentionPass = async (): Promise<{ cleaned: number }> => {
+      const sessionManager = this.registry.resolveService<any>("sessionManager");
+      let cleaned = 0;
+      if (sessionManager) {
+        const now = Date.now();
+        const maxAgeMs = (this.retentionPolicy.maxAgeDays || 30) * 86400000;
+        const maxInactiveMs = (this.retentionPolicy.maxInactiveDays || 7) * 86400000;
+        const executor = this.registry.resolveService<{ clearChatHistory(sessionId?: string): void }>("agentModelExecutor");
+        const agents: string[] = sessionManager.listAgents?.() || [];
+        for (const agentId of agents) {
+          const agentSessions: any[] = sessionManager.listSessions?.(agentId) || [];
+          for (const s of agentSessions) {
+            // ★ R18E：SessionManager.listSessions 返回 SessionInfo——时间戳是
+            // ISO 字符串（createdAt/updatedAt），无 lastActivityAt 数值字段。
+            // 旧实现 `now - s.lastActivityAt` 对 ISO 字符串做 ToNumber 得 NaN →
+            // 比较恒 false → 自动清理**从不生效**（hermes retention 是真实运转
+            // 的对照；EvoClaw 此处静默空转）。Date.parse 归一到数值再比较。
+            const lastActive = Date.parse(s.updatedAt ?? s.createdAt ?? "") || 0;
+            const created = Date.parse(s.createdAt) || 0;
+            if (!lastActive) continue;
+            // 策略禁用：只统计不动数据（dry-run 语义）
+            const stale = now - lastActive > maxInactiveMs || now - created > maxAgeMs;
+            if (!stale || this.retentionPolicy.enabled === false) continue;
+            const sid = s.sessionId || s.id;
+            let deleted = false;
+            // SessionManager 的真实签名是 deleteSessionAsync(agentId, sessionId)——
+            // 旧实现单参调用会让 agentId 位拿到 sessionId、sessionId 位 undefined → 空操作。
+            if (sid && agentId && typeof sessionManager.deleteSessionAsync === "function") {
+              deleted = await sessionManager.deleteSessionAsync(agentId, sid);
+            } else if (sid && sessionManager.removeSession?.(sid)) deleted = true;
+            else if (sid && sessionManager.destroySession?.(sid)) deleted = true;
+            if (deleted) {
+              try { executor?.clearChatHistory(sid); } catch { /* ignore */ }
+              cleaned++;
             }
           }
         }
-        this.retentionStats.cleanedUp = (this.retentionStats.cleanedUp || 0) + cleaned;
-        this.retentionStats.lastRun = new Date().toISOString();
-        this.persistRetention();
-        res.json({ cleaned });
+      }
+      this.retentionStats.cleanedUp = (this.retentionStats.cleanedUp || 0) + cleaned;
+      this.retentionStats.lastRun = new Date().toISOString();
+      this.persistRetention();
+      return { cleaned };
+    };
+
+    app.post("/api/retention/run", async (_req: Request, res: Response) => {
+      try {
+        res.json(await runRetentionPass());
       } catch (err) {
         this.handleError(err, res, "Failed to run retention cleanup");
       }
     });
+
+    // ★ R18E：自动运行（hermes run_auto_prune_and_vacuum 定时器对位）——
+    // 旧状态：/api/retention/run 无任何调用方（无定时器、无 cron 任务）→
+    // 策略形同虚设。每日 + 启动时各跑一遍；异常静默（清理失败不得拖垮服务）。
+    const runRetentionAuto = async () => {
+      try {
+        const r = await runRetentionPass();
+        if (r.cleaned > 0) {
+          process.stdout.write(`[Retention] 自动清理 ${r.cleaned} 个过期会话\n`);
+        }
+      } catch (err) {
+        process.stderr.write(`[Retention] 自动清理失败: ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+    };
+    void runRetentionAuto();
+    const retentionTimer = setInterval(() => { void runRetentionAuto(); }, 24 * 3600 * 1000);
+    retentionTimer.unref?.();
 
     // ─── Feature Flags API routes ───────────────────────────────────────
 

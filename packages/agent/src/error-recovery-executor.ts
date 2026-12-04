@@ -745,7 +745,13 @@ export class ErrorRecoveryExecutor {
       //   （hermes 对 `_V_UPSTREAM_BLOCKED` 是 `_ABORT_FALLBACK`：不重试、直接换人）。
       //   当前 403 路径在 llm-caller 的换人分支就已 break，走不到这里；补上是为了
       //   让"reason → 恢复动作"这张表与 non-transient 判定同源，不留第二份手抄清单。
-      case "upstream_blocked": {
+      // falls through
+      case "upstream_blocked":
+      // ★ R18C（hermes f37ddd7f826）：workspace 拒绝了所请求的 reasoning effort。
+      //   换凭据/重试/冷却都不改结果（配置性问题）——直接换人并给配置指引，
+      //   不保守重试（重发同一请求体必然再被拒）。
+      // falls through
+      case "reasoning_configuration": {
         return {
           ...baseResult,
           shouldFailover: allowFailover,

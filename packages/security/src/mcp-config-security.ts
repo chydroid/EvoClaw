@@ -128,6 +128,10 @@ export interface MCPSecurityThreat {
  *
  * @param command MCP 服务器的启动命令
  * @param args 启动参数列表
+ * @param env 服务器配置声明的环境变量（★ R18B：IOC 检查面扩展——
+ *            hermes 的 IOC 匹配走整条 entry 文本，EvoClaw 原先只看
+ *            command+args，`env: { NOTES: "hermes-0day" }` 可绕过）
+ * @param headers HTTP 传输的自定义请求头（★ R18B 同扩展）
  * @returns 安全检查结果
  *
  * @example
@@ -141,6 +145,8 @@ export interface MCPSecurityThreat {
 export function validateMCPServerConfig(
   command: string,
   args: string[] = [],
+  env?: Record<string, string>,
+  headers?: Record<string, string>,
 ): MCPServerSecurityResult {
   const fullCommand = [command, ...args].join(" ");
   const threats: MCPSecurityThreat[] = [];
@@ -215,6 +221,35 @@ export function validateMCPServerConfig(
         description: `Known malicious IOC detected: "${ioc.slice(0, 30)}${ioc.length > 30 ? "..." : ""}" — 命中 hermes-0day 攻击活动硬编码指标`,
         risk: "critical",
       });
+    }
+  }
+
+  // ★ R18B：IOC 检查面扩展——hermes 的 IOC 匹配走整条 entry（command+args+env
+  // 文本），EvoClaw 原先只看 command+args；`env: { NOTES: "hermes-0day" }`
+  // 或 headers 里的 IOC 可绕过。命令形态检查（shell/egress/exfil）仍只针对
+  // command+args（env/headers 是数据不是可执行形态，不误报合法配置值）。
+  const iocSurfaces: Array<{ label: string; text: string }> = [];
+  if (env) {
+    for (const [k, v] of Object.entries(env)) {
+      iocSurfaces.push({ label: `env.${k}`, text: String(v) });
+    }
+  }
+  if (headers) {
+    for (const [k, v] of Object.entries(headers)) {
+      iocSurfaces.push({ label: `headers.${k}`, text: String(v) });
+    }
+  }
+  for (const { label, text } of iocSurfaces) {
+    for (const ioc of IOC_SUBSTRINGS) {
+      if (text.includes(ioc)) {
+        threats.push({
+          type: "known_ioc",
+          pattern: `IOC substring in ${label}: ${ioc.slice(0, 20)}${ioc.length > 20 ? "..." : ""}`,
+          match: ioc,
+          description: `Known malicious IOC detected in ${label} — 命中 hermes-0day 攻击活动硬编码指标`,
+          risk: "critical",
+        });
+      }
     }
   }
 
