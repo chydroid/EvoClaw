@@ -217,7 +217,13 @@ export function registerSchedulerTools(
           })()
         : undefined;
     if (!name || !cronExpression) {
-      return { success: false, error: "name and cronExpression are required" };
+      // ★ R17（v40-t5 实证）：缺参错误必须说清**缺哪个**——模型此前拿到
+      // 「name and cronExpression are required」后盲猜补全，浪费一轮。
+      const missing = [!name && "name", !cronExpression && "cronExpression"].filter(Boolean).join("、");
+      const example = !cronExpression
+        ? ` 例：cronExpression="*/5 * * * *"（每 5 分钟）。handlerConfig 是 JSON **字符串**，不是对象。`
+        : "";
+      return { success: false, error: `scheduler create 缺少必填参数：${missing}。${example}` };
     }
     // 安全：shell 类型任务需审批告警并阻止明显危险命令（registerSchedulerTools 无 permissionManager，故仅告警+黑名单拦截）
     if (handlerType === "shell") {

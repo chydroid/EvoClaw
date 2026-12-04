@@ -33,6 +33,16 @@ export interface SSRFConfig {
   blockMetadataEndpoints: boolean;
   /** Whether to perform DNS resolution and re-check */
   checkDNSRebinding: boolean;
+  /**
+   * ★ R17：允许 `file://` URL 走本 checker。
+   * 浏览器类工具（browser_navigate / browser_get_*）的本地页面导航是产品能力
+   * （实测 v30+ 多轮压测 + story-workflow 等交付物都靠它验证），SSRF 只防
+   * **网络**伪造；本地路径遍历由各工具自己的 workspace 根约束负责
+   * （对齐 hermes image_source / vision_tools 的 file:// 直读本地路径口径）。
+   * SSRF 检查器本身不读盘，只放行 scheme 判定——路径合法性不在这里。
+   * 默认 true（opt-out）：关掉即回到「file:// 一律 Unsupported protocol」。
+   */
+  allowLocalFileNavigation: boolean;
   /** Custom blocked CIDRs */
   blockedCIDRs: string[];
   /** Timeout for DNS resolution (ms) */
@@ -95,6 +105,7 @@ const DEFAULT_CONFIG: SSRFConfig = {
   blockLinkLocal: true,
   blockMetadataEndpoints: true,
   checkDNSRebinding: true,
+  allowLocalFileNavigation: true,
   blockedCIDRs: [],
   dnsTimeoutMs: 5000,
 };
@@ -159,6 +170,12 @@ export class SSRFProtection {
 
     // Only check HTTP/HTTPS
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      // ★ R17：file:// 本地导航是产品能力（浏览器工具验证交付物），SSRF 只防
+      //   网络伪造——本地路径遍历由各工具的 workspace 根约束负责。默认放行，
+      //   allowLocalFileNavigation=false 可回到旧「一律 Unsupported protocol」。
+      if (parsed.protocol === "file:" && this.config.allowLocalFileNavigation) {
+        return { allowed: true };
+      }
       return { allowed: false, reason: `Unsupported protocol: ${parsed.protocol}` };
     }
 
@@ -374,6 +391,9 @@ export class SSRFProtection {
     }
 
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      if (parsed.protocol === "file:" && this.config.allowLocalFileNavigation) {
+        return { allowed: true };
+      }
       return { allowed: false, reason: `Unsupported protocol: ${parsed.protocol}` };
     }
 

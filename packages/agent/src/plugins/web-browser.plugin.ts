@@ -29,7 +29,9 @@ const BROWSER_TOOLS = [
 
 /** Blocked URL patterns for safety */
 const BLOCKED_URL_PATTERNS: RegExp[] = [
-  /^(?!https?:\/\/)/i,  // Only allow http/https URLs
+  // ★ R17：与 enhanced-browser 同口径——只放行 http/https + file（本地页面导航
+  //   是产品能力，路径根约束由 browser 工具层负责）；其余 scheme 一律拦。
+  /^(?!https?:\/\/|^file:\/\/)/i,
 ];
 
 /** Suspicious URL patterns to warn about */

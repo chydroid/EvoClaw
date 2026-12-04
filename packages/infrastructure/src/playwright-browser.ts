@@ -1,6 +1,7 @@
 import type { Browser, BrowserContext, CDPSession, Page } from "playwright";
-import { ServiceRegistry, EventBus, atomicWriteFileSync } from "@evoclaw/core";
+import { ServiceRegistry, EventBus, atomicWriteFileSync, getWorkspaceDir } from "@evoclaw/core";
 import { randomUUID } from "crypto";
+import { fileURLToPath } from "url";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -235,8 +236,15 @@ export class PlaywrightBrowser {
   /**
    * SSRF 校验：在 page.goto 前拦截内网 IP / 元数据端点 / 危险协议。
    * 优先使用注册表中的 ssrfProtection 服务；未注册时退化为协议白名单。
+   * ★ R17：file:// 本地页面导航放行 scheme（SSRF checker 同口径），
+   *   但路径必须落在当前 workspace 根内——与 BrowserController.readLocalFilePage
+   *   同谓词（越界即抛，page.goto 根本不该拿到越界路径）。
    */
   private async assertSafeUrl(url: string): Promise<void> {
+    if (url.startsWith("file://")) {
+      this.assertLocalFileInWorkspace(url);
+      return;
+    }
     const ssrfProtection = this.registry.resolveService<{
       checkURL(url: string): Promise<{ allowed: boolean; reason?: string }>;
     }>("ssrfProtection");
@@ -255,6 +263,39 @@ export class PlaywrightBrowser {
     const result = await ssrfProtection.checkURL(url);
     if (!result.allowed) {
       throw new Error(`URL blocked by security policy: ${result.reason}`);
+    }
+  }
+
+  /**
+   * ★ R17：file:// 本地路径必须落在当前 workspace 根内（含 symlink 逃逸检查），
+   * 与 BrowserController.readLocalFilePage / file_read 同谓词。
+   * 越界或不存在的文件直接抛——page.goto 不该拿到越界路径。
+   */
+  private assertLocalFileInWorkspace(url: string): void {
+    let filePath: string;
+    try {
+      filePath = fileURLToPath(url);
+    } catch {
+      throw new Error(`Invalid file URL: ${url}`);
+    }
+    const root = getWorkspaceDir();
+    const normalizedRoot = path.resolve(root).replace(/[\\/]+$/, "");
+    const resolved = path.resolve(filePath);
+    if (resolved !== normalizedRoot && !resolved.startsWith(normalizedRoot + path.sep)) {
+      throw new Error(`Local file navigation blocked: ${filePath} is outside the workspace root (${root}).`);
+    }
+    // 已存在的路径做 symlink 逃逸检查；不存在的路径交给 page.goto 报错
+    // （越界路径根本进不到这里——字符串前缀已拦）。
+    try {
+      fs.statSync(resolved);
+      const real = fs.realpathSync(resolved);
+      const realRoot = fs.realpathSync(normalizedRoot);
+      if (real !== realRoot && !real.startsWith(realRoot + path.sep)) {
+        throw new Error(`Local file navigation blocked (symlink escape): ${filePath} resolves outside the workspace root.`);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("Local file navigation blocked")) throw err;
+      // stat 失败（ENOENT 等）——路径合法但不存在，goto 会给出文件不存在错误
     }
   }
 

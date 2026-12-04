@@ -64,7 +64,9 @@ const BROWSER_TOOLS = [
 
 /** Blocked URL patterns */
 const BLOCKED_URL_PATTERNS: RegExp[] = [
-  /^(?!https?:\/\/)/i,
+  // ★ R17：只放行 http/https + file（本地页面导航是产品能力，SSRF checker 管
+  //   scheme 判定与本地路径根约束）；data:/javascript: 等其余 scheme 仍拦。
+  /^(?!https?:\/\/|^file:\/\/)/i,
   /^https?:\/\/localhost[:\/]/i,
   /^https?:\/\/127\.\d+\.\d+\.\d+/i,
   /^https?:\/\/0\.0\.0\.0/i,
@@ -550,10 +552,16 @@ export function createEnhancedBrowserPlugin() {
         if (url) {
           for (const pattern of BLOCKED_URL_PATTERNS) {
             if (pattern.test(url)) {
+              // ★ R17：error 带可操作的替代路径（对齐 hermes 护栏文案口径：
+              //   「blocked」必须告诉模型什么被拦、下一步用什么）——此前零信息，
+              //   模型只能反复试同样参数。
+              const altHint = !/^https?:\/\//i.test(url) && !/^file:\/\//i.test(url)
+                ? " Use an http(s) URL, or file:// for local pages inside the workspace."
+                : "";
               console.log(`[Enhanced Browser] BLOCKED unsafe URL: ${url} (pattern: ${pattern})`);
               return {
                 block: true,
-                error: `[Enhanced Browser] URL blocked by safety policy: ${url}`,
+                error: `[Enhanced Browser] URL blocked by safety policy: ${url}.${altHint}`,
               };
             }
           }

@@ -32,6 +32,13 @@ export interface MappedMessage {
   timestamp: string;
   thinkingTrace?: ThinkingStep[];
   thinkingSummary?: string;
+  /**
+   * 断点续跑注入的消息（系统生成的 buildContinuePrompt，内含用户原文，
+   * 并非用户本人输入）。后端 context.resume=true 时落盘为 user 角色并带
+   * metadata.checkpointResume=true；映射出来前端据此渲染成「系统（自动续跑）」，
+   * 不再冒充第二条用户消息。
+   */
+  checkpointResume?: boolean;
 }
 
 export function mapSessionTurnsToMessages(
@@ -49,6 +56,12 @@ export function mapSessionTurnsToMessages(
       : {}),
     ...(typeof t.thinkingSummary === "string" && t.thinkingSummary
       ? { thinkingSummary: t.thinkingSummary as string }
+      : {}),
+    // 断点续跑注入消息：后端在 user 轮次上标记 metadata.checkpointResume=true
+    // （context.resume 的 chat() 调用把 buildContinuePrompt 落盘为 user 角色）。
+    // 这里把它映射出来，前端渲染为系统消息而非「用户又发了一遍」。
+    ...((t.metadata && (t.metadata as Record<string, unknown>).checkpointResume === true)
+      ? { checkpointResume: true }
       : {}),
   }));
 }

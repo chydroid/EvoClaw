@@ -157,6 +157,14 @@ interface WebChatMessage {
    * 用户要求：最后一个气泡放任务完成/失败总结，且提示要明显。
    */
   isFinalSummary?: boolean;
+  /**
+   * 是否为断点续跑注入的消息（系统生成，非用户输入）。
+   * 后端在 context.resume=true 的 chat() 里把 buildContinuePrompt 的续跑指令
+   * 连同用户原文一起落盘为 user 角色——用户本人只发过一遍，聊天记录里
+   * 却像发过两遍（第二遍还包了一层外壳、更长）。标记后前端把它渲染成
+   * 系统消息（「系统（自动续跑）」），不再冒充用户气泡。
+   */
+  checkpointResume?: boolean;
 }
 
 /** 思考轨迹条目（与后端 packages/agent/src/thinking-trace.ts 对齐） */
@@ -1511,7 +1519,16 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
                   const eventData = JSON.parse(line.slice(6));
 
                   if (currentEvent === "done") {
-                    finalData = eventData;
+                    // ★ 一轮可能先后到达两个 done：agent 侧「任务完成」done
+                    //   （早到，携 thinkingSteps）与网关权威终 done（最晚，
+                    //   携 contextTokens/contextLimit）。必须合并而非覆盖：
+                    //   覆盖会让分母永远停在「？」、分子冻结在末次 usage 值
+                    //   （2026-12-03 用户报告 "?30.3k / ?词元" 的根因）。
+                    if (finalData) {
+                      Object.assign(finalData, eventData);
+                    } else {
+                      finalData = eventData;
+                    }
                     // ★ 后台续跑闭环：done 带 durableTaskId（⏳ 检查点回复）时，
                     //   后台完成事件无 WS 投递路径，前端轮询直至终态。
                     const dtId = eventData.durableTaskId as string | undefined;
@@ -1830,6 +1847,12 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
                   failures,
                   reasoningCount: reasons,
                   files: (finalData!.files as Array<{ path: string }>) || [],
+                  // 此处在成功收尾路径（任务最终完成）上生成总结：过程中出过错
+                  // （failures>0）但已恢复 → 判 ✅ 并如实交代波折，不再误报
+                  // 「❌ 任务未完成」（2026-12-03 用户报告「中途显示任务失败、
+                  // 后来又消失」的根因）。真正的硬失败走 durable 失败气泡与
+                  // SSE error 路径，不会到这里。
+                  recovered: failures > 0,
                 }),
                 timestamp: new Date().toISOString(),
                 isFinalSummary: true,
@@ -2322,7 +2345,9 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
   const exportConversation = () => {
     const lines: string[] = [`# ${t("chat.export_title")} - ${new Date().toLocaleString(lang === "en" ? "en-US" : "zh-CN")}\n`];
     for (const msg of messages) {
-      const nick = getNickname(msg.role);
+      const nick = msg.role === "user" && msg.checkpointResume
+        ? "系统（自动续跑）"
+        : getNickname(msg.role);
       const time = msg.timestamp ? formatTime(msg.timestamp) : "";
       const content = msg.content || "";
       lines.push(`**${nick}** (${time})`);
@@ -2619,8 +2644,13 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
             </div>
           )}
 
-          {messages.map((msg) => (
-            <div key={msg.id} style={messageRowStyle(msg.role)}>
+          {messages.map((msg) => {
+            // 断点续跑注入消息按「系统」视觉呈现：行居中（而非用户右对齐），
+            // 头部标「系统（自动续跑）」——气泡本体仍用用户气泡样式，
+            // 不再冒充「用户又发了一遍」。
+            const asSystem = msg.role === "user" && !!msg.checkpointResume;
+            return (
+            <div key={msg.id} style={asSystem ? { display: "flex", marginBottom: "16px", justifyContent: "center" } : messageRowStyle(msg.role)}>
               <div
                 style={{
                   display: "inline-flex",
@@ -2634,9 +2664,10 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
               >
                 {/* Nickname + timestamp + avatar above bubble */}
                 {(() => {
-                  const nick = getNickname(msg.role);
-                  if (!msg.timestamp) return null;
-                  const isUser = msg.role === "user";
+                  const isSystemResume = !!(msg.role === "user" && msg.checkpointResume);
+                  const nick = isSystemResume ? null : getNickname(msg.role);
+                  if (!msg.timestamp && !isSystemResume) return null;
+                  const isUser = msg.role === "user" && !msg.checkpointResume;
                   const avatarSrc = isUser ? avatars?.user : avatars?.bot;
                   const avatarSize = 28;
                   // 助手消息：仅首条/总结显示头像+昵称，中间轮次只显示时间
@@ -2654,7 +2685,19 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
                       paddingRight: isUser ? "4px" : "0",
                       justifyContent: isUser ? "flex-end" : "flex-start",
                     }}>
-                      {isUser ? (
+                      {isSystemResume ? (
+                        // 断点续跑注入消息：既不是用户输入，也不挂在 EvoClaw 名下——
+                        // 中立居中显示「系统（自动续跑）」，让用户清楚这一条是
+                        // 系统自动发的（内容里含原始请求全文），而非用户又发了一遍。
+                        <>
+                          <span style={{ fontSize: "11px", color: "var(--text-muted, #6e7681)", fontFamily: "monospace" }}>
+                            {formatTime(msg.timestamp)}
+                          </span>
+                          <span style={{ fontWeight: 500, color: "var(--text-muted, #6e7681)" }}>
+                            系统（自动续跑）
+                          </span>
+                        </>
+                      ) : isUser ? (
                         <>
                           <span style={{ fontSize: "11px", color: "var(--text-muted, #6e7681)", fontFamily: "monospace" }}>
                             {formatTime(msg.timestamp)}
@@ -3104,39 +3147,47 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
                       </details>
                     )}
                     {msg.isFinalSummary && (
-                      <div
-                        style={{
-                          marginBottom: "10px",
-                          padding: "8px 12px",
-                          borderRadius: "6px",
-                          fontSize: "13px",
-                          fontWeight: 600,
-                          letterSpacing: "0.3px",
-                          border: `1px solid ${
-                            msg.content.includes("❌")
-                              ? "var(--error, #f85149)"
-                              : msg.content.includes("⏹️")
-                                ? "var(--warning, #d29922)"
-                                : "var(--success, #3fb950)"
-                          }`,
-                          background: msg.content.includes("❌")
-                            ? "rgba(248,81,73,0.12)"
-                            : msg.content.includes("⏹️")
-                              ? "rgba(210,153,34,0.12)"
-                              : "rgba(63,185,80,0.12)",
-                          color: msg.content.includes("❌")
-                            ? "var(--error, #f85149)"
-                            : msg.content.includes("⏹️")
-                              ? "var(--warning, #d29922)"
-                              : "var(--success, #3fb950)",
-                        }}
-                      >
-                        {msg.content.includes("❌")
-                          ? "❌ 任务失败"
-                          : msg.content.includes("⏹️")
-                            ? "⏹️ 任务已中止"
-                            : "✅ 任务完成"}
-                      </div>
+                      (() => {
+                        // 收尾横幅判「末态成败」而非「过程中有没有出过错」：
+                        // 结构化字段优先（durable 后台任务完成气泡自带 ✅/❌ 前缀），
+                        // 无字段时以 ❌ 为唯一失败嗅探 —— 旧实现同时嗅探「❌」和
+                        // 「任务失败」，正文里引用过工具报错/失败概念的正常收尾
+                        // 会被误打成红框「❌ 任务失败」（2026-12-03 用户报告）。
+                        const content = msg.content || "";
+                        const failed =
+                          content.startsWith("❌") ||
+                          content.startsWith("## ❌ 任务未完成") ||
+                          content.startsWith("## ❌ 任务失败");
+                        const aborted = content.startsWith("⏹") || content.startsWith("## ⏹️ 任务已中止");
+                        const tone = failed
+                          ? "var(--error, #f85149)"
+                          : aborted
+                            ? "var(--warning, #d29922)"
+                            : "var(--success, #3fb950)";
+                        const bg = failed
+                          ? "rgba(248,81,73,0.12)"
+                          : aborted
+                            ? "rgba(210,153,34,0.12)"
+                            : "rgba(63,185,80,0.12)";
+                        const label = failed ? "❌ 任务失败" : aborted ? "⏹️ 任务已中止" : "✅ 任务完成";
+                        return (
+                          <div
+                            style={{
+                              marginBottom: "10px",
+                              padding: "8px 12px",
+                              borderRadius: "6px",
+                              fontSize: "13px",
+                              fontWeight: 600,
+                              letterSpacing: "0.3px",
+                              border: `1px solid ${tone}`,
+                              background: bg,
+                              color: tone,
+                            }}
+                          >
+                            {label}
+                          </div>
+                        );
+                      })()
                     )}
                     {msg.content !== "" ? (
                       renderMessageContent(msg)
@@ -3223,7 +3274,8 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
               </div>
               </div>
             </div>
-          ))}
+            );
+          })}
           <div ref={messagesEndRef} />
         </div>
 

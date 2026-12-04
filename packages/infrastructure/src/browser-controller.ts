@@ -1,4 +1,7 @@
-import { ServiceRegistry, EventBus } from "@evoclaw/core";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { ServiceRegistry, EventBus, getWorkspaceDir } from "@evoclaw/core";
 import { SSRFProtection } from "@evoclaw/security";
 
 export interface BrowserPage {
@@ -75,8 +78,113 @@ export class BrowserController {
       .join("; ");
   }
 
+  /**
+   * ★ R17：读本地文件为页面（file:// 导航）。
+   *
+   * 与 file_read 同谓词的 workspace 根约束：路径必须落在当前 workspace 根内
+   * （含 symlink 逃逸检查），否则拒绝——SSRF checker 放行 file:// scheme 是
+   * 有意的（本地页面是产品能力，hermes image_source/vision_tools 同款口径），
+   * 路径遍历防护放在这里而不是 scheme 层。
+   * 成功返回 NavigationResult（复用 extractLinks/extractForms 与网络路径同形）；
+   * 任何失败（越界 / ENOENT / 非普通文件）返回 null，由 navigate 走网络路径报错。
+   */
+  private readLocalFilePage(url: string): NavigationResult | null {
+    let filePath: string;
+    try {
+      filePath = fileURLToPath(url);
+    } catch {
+      return null;
+    }
+    if (!filePath || !filePath.startsWith("/")) return null;
+    const root = (() => {
+      try {
+        // 单点真相：与 file_read/shell_exec 同根的 workspace 解析
+        return getWorkspaceDir();
+      } catch {
+        return null;
+      }
+    })();
+    if (root && !this.pathInside(filePath, root)) {
+      return {
+        success: false,
+        url,
+        title: "",
+        status: 0,
+        bodyPreview: "",
+        rawHtml: "",
+        links: [],
+        forms: [],
+        error: `Local file navigation blocked: ${filePath} is outside the workspace root (${root}). Use a path inside the workspace or an http(s) URL.`,
+      };
+    }
+    let body: string;
+    try {
+      const st = fs.statSync(filePath);
+      if (!st.isFile()) throw new Error("not a regular file");
+      body = fs.readFileSync(filePath, "utf8");
+    } catch (err) {
+      return {
+        success: false,
+        url,
+        title: "",
+        status: 0,
+        bodyPreview: "",
+        rawHtml: "",
+        links: [],
+        forms: [],
+        error: `Local file not readable: ${filePath} (${err instanceof Error ? err.message : String(err)}). Check the path exists and is inside the workspace.`,
+      };
+    }
+    const titleMatch = body.match(/<title[^>]*>([^<]*)<\/title>/i);
+    const title = (titleMatch?.[1] || filePath).trim();
+    const bodyText = body.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    return {
+      success: true,
+      url,
+      title,
+      status: 200,
+      bodyPreview: bodyText.slice(0, 2000),
+      // 与网络路径同上限（rawHtml 供 findElements/getText 匹配）
+      rawHtml: body.slice(0, 200_000),
+      links: this.extractLinks(body),
+      forms: this.extractForms(body),
+    };
+  }
+
+  /** filePath 是否落在 root 内（含 symlink 逃逸检查，file-tools 同谓词） */
+  private pathInside(filePath: string, root: string): boolean {
+    const normalizedRoot = path.resolve(root).replace(/[\\/]+$/, "");
+    const resolved = path.resolve(filePath);
+    if (resolved !== normalizedRoot && !resolved.startsWith(normalizedRoot + path.sep)) return false;
+    // workspace 内 symlink 指向外部目录的逃逸检查（file-tools.ts 同款）。
+    // 只对**已存在**的路径做 realpath——不存在的路径没有 symlink 可逃逸，
+    // 误判成「越界」会把 ENOENT 误报成路径越权（下方 read 分支会给出
+    // 正确的 Local file not readable）。
+    try {
+      fs.statSync(resolved); // 不存在则抛，落到下方 return true（交给 read 分支报错）
+    } catch {
+      return true;
+    }
+    try {
+      const real = fs.realpathSync(resolved);
+      const realRoot = fs.realpathSync(normalizedRoot);
+      return real === realRoot || real.startsWith(realRoot + path.sep);
+    } catch {
+      return false;
+    }
+  }
+
   async navigate(url: string): Promise<NavigationResult> {
     try {
+      // ★ R17：file:// 本地页面导航——SSRF checker 已放行 scheme，
+      //   本地路径遍历由各工具的 workspace 根约束负责（对齐 hermes
+      //   image_source / vision_tools 的 file:// 直读本地路径口径）。
+      //   路径必须落在 workspace 根内（逃逸即拒绝），与 file_read 同谓词。
+      if (url.startsWith("file://")) {
+        const local = this.readLocalFilePage(url);
+        if (local) return local;
+      }
+
       const normalizedUrl = url.startsWith("http") ? url : `https://${url}`;
 
       // SSRF 防护：阻止导航到内网 IP / 元数据端点（如 169.254.169.254）

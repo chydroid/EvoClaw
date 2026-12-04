@@ -1091,7 +1091,50 @@ export const MUTATING_TOOL_NAMES = new Set([
 ]);
 
 /**
- * ★ 2026-12 R16（hermes tool_guardrails `STALL_GUARD_REPEATABLE_TOOLS` 对位）：
+ * ★ R17（hermes `tools/results.py NO_EFFECT_TOOL_NAMES` 对位）：
+ * 无副作用工具白名单——被护栏拒绝/取消后丢弃是安全的（不改外部状态、
+ * 也不改会话状态）。未知/插件/MCP 工具默认视为**有**副作用（fail-closed），
+ * 只有白名单内的工具名可豁免「成功重放」检测。
+ * ★ 口径：只收**纯只读**工具；复合工具（memory/kanban/scheduler/git 带写
+ * action）不整体豁免——其只读 action 由 READ_ONLY_ACTIONS 单独豁免。
+ * 与 IDEMPOTENT_TOOL_NAMES 同口径；独立导出供 llm-caller 等消费方共用单一真相。
+ */
+export const NO_EFFECT_TOOL_NAMES = new Set([
+  "file_read", "file_list",
+  "code_search", "session_search",
+  "web_search", "web_fetch", "duckduckgo", "baidu", "bing", "google", "tavily",
+  "skill_list", "skill_view",
+  "browser_get", "browser_tabs", "browser_get_images", "browser_screenshot",
+  "browser_vision", "browser_wait",
+]);
+
+/** 工具是否可能有副作用（hermes `tool_may_have_side_effect` 语义，EvoClaw 口径）。 */
+export function toolMayHaveSideEffect(toolName: string): boolean {
+  return !NO_EFFECT_TOOL_NAMES.has(toolName);
+}
+
+/**
+ * ★ R17（hermes `FAILURE_TOLERANT_TOOL_NAMES` 对位）：
+ * 这些工具的「失败」是正常的工作输出（红色测试运行、空 grep、页面超时）——
+ * 不同参数反复失败是诊断行为，same_tool_failure 永不 halt；
+ * 只有同参重放（no_progress / exact 家族）仍可触发。
+ */
+export const FAILURE_TOLERANT_TOOL_NAMES = new Set([
+  "shell_exec", "execute_code", "process_manage",
+  "browser_navigate", "web_fetch",
+]);
+
+/**
+ * ★ R17（hermes `_READ_ONLY_ACTIONS` 对位）：
+ * 复合工具（kanban/scheduler/delegate_task…）只读 state 的 action 值——
+ * 同参重放是观察（世界在动），不是重复副作用，成功重放检测对其豁免。
+ */
+export const READ_ONLY_ACTIONS = new Set([
+  "list", "status", "get", "show", "read", "view", "search", "poll", "wait", "log", "logs", "info", "describe",
+]);
+
+/**
+ * ★ R17（hermes `STALL_GUARD_REPEATABLE_TOOLS` 对位）：
  * 轮询类工具——同参反复调用且结果不变是**合法语义**（等进程结束、取子代理结果）。
  * no_progress 的 warn/steer 永不触发；结果去重 stub 不豁免（重复结果正是 stub 收益最大的场景）。
  */
@@ -1120,7 +1163,7 @@ export interface ToolCallSignature {
  */
 export interface ToolLoopCheckResult {
   /** 检测到的循环类型 */
-  detection: "none" | "exact_failure" | "same_tool_failure" | "no_progress" | "identical_cycle" | "web_search_cap";
+  detection: "none" | "exact_failure" | "same_tool_failure" | "no_progress" | "identical_cycle" | "identical_success_streak" | "web_search_cap";
   /**
    * 建议动作。
    * ★ 2026-12 R14（hermes `11da2bebc75` #96247 裁决）：`steer` = identical-call
@@ -1265,6 +1308,16 @@ export class ToolCallLoopDetector {
   private identicalStreakFirstResult = "";
   /** 已持久化的 tool_call_id → spill 路径（stub 引用悬空防护，hermes record_persisted_result） */
   private persistedResultPaths = new Map<string, string>();
+  /**
+   * ★ R17（hermes `_successful_streak_*` 对位）：成功重放 streak——
+   * 连续同参调用且**成功**、去掉标识字段后结果相同的 (工具, args) 计数。
+   * 有副作用工具的重放会重复其效果（「a state-changing replay kept duplicating
+   * its effect」，hermes #96247 点名危害）；轮询/只读/世界在动的重放不算。
+   */
+  private successfulReplaySig: string | null = null;
+  private successfulReplayCount = 0;
+  /** streak 上一次结果的 replay-hash（去标识字段后比较，hermes `_replay_result_hash`） */
+  private successfulReplayLastHash = "";
   /** 调用历史（hermes identical-cycle：(签名, 结果hash) 序列，窗口 64） */
   private callHistory: Array<{ toolName: string; argsHash: string; resultHash: string }> = [];
   /** 每 turn web_search 类工具调用计数 */
@@ -1287,6 +1340,10 @@ export class ToolCallLoopDetector {
    * ★ 2026-12 R16（hermes `_build_result_reference_stub`）：第 2 次起字节级
    * 相同的 (工具, 参数, 结果) 调用，把**本次**返回给模型的结果替换为引用 stub——
    * 轮询语义保留（工具照跑），但上下文不再重复携带整份结果。
+   * ★ R17（hermes `_tracks_successful_replay` 对位）：同参同果 streak 起于
+   * **成功**调用时额外豁免——无副作用工具（白名单）与只读 action 的重放
+   * 是观察（世界在动），不 stub 不 steer；轮询器（repeatable）不豁免
+   * （不变轮询正是 stub 收益最大处，hermes 同款）。
    * 返回 null 表示本次不处于可去重 streak（首调 / 结果已变 / 结果太短不值得 stub）。
    */
   resultReferenceStub(toolName: string, args: Record<string, unknown>): string | null {
@@ -1393,11 +1450,24 @@ export class ToolCallLoopDetector {
     if (this.callHistory.length > STALL_GUARD_CYCLE_HISTORY) this.callHistory.shift();
 
     if (!success) {
+      // ★ R17（hermes after_call 失败分支）：失败重置成功重放 streak
+      // （一次失败调用不是「相同成功结果」证据链的一环）。
+      this.successfulReplaySig = null;
+      this.successfulReplayCount = 0;
+      this.successfulReplayLastHash = "";
+
       // ── exact_failure 检测 ──
+      // ★ R17（hermes f398febd545）：限流（429/throttle）失败**计入**同参
+      //   streak（持续被限流的同参调用必须被 steer，不能放任烧到预算），
+      //   但豁免「换招」warn 文案——冷却后重试本来就是正确动作。
+      const throttled = this.isRateLimitedResult(resultContent);
       const exactCount = (this.exactFailureCounts.get(exactKey) ?? 0) + 1;
       this.exactFailureCounts.set(exactKey, exactCount);
 
       // ── same_tool_failure 检测 ──
+      // ★ R17（hermes FAILURE_TOLERANT_TOOL_NAMES）：失败是正常输出的工具
+      //   （shell 诊断、测试运行、页面加载）不同参数反复失败是诊断行为，
+      //   永不 halt；同参重放仍由 exact/no_progress 家族管。
       const toolCount = (this.sameToolFailureCounts.get(toolName) ?? 0) + 1;
       this.sameToolFailureCounts.set(toolName, toolCount);
 
@@ -1415,9 +1485,10 @@ export class ToolCallLoopDetector {
             threshold: this.config.exactFailureHaltAfter,
           };
         }
-        if (toolCount >= this.config.sameToolFailureHaltAfter) {
+        if (!FAILURE_TOLERANT_TOOL_NAMES.has(toolName) && toolCount >= this.config.sameToolFailureHaltAfter) {
           // ★ R14：唯一保留 halt 语义的失败家族（hermes 裁决：不同参数反复失败
           //   = 同一路径整体走不通，steer「换参数」无意义——直接收尾总结）。
+          //   ★ R17：限流/诊断类工具豁免（hermes FAILURE_TOLERANT 口径）。
           return {
             detection: "same_tool_failure",
             action: "halt",
@@ -1430,7 +1501,7 @@ export class ToolCallLoopDetector {
 
       // 检查 warn 阈值
       if (this.config.warningsEnabled) {
-        if (exactCount >= this.config.exactFailureWarnAfter) {
+        if (!throttled && exactCount >= this.config.exactFailureWarnAfter) {
           return {
             detection: "exact_failure",
             action: "warn",
@@ -1471,6 +1542,37 @@ export class ToolCallLoopDetector {
           count: this.consecutiveSameResults,
           threshold: this.config.noProgressWarnAfter,
         };
+      }
+    }
+
+    // ── ★ R17 成功重放检测（hermes #137170 successful-replay streak）──
+    // 有副作用工具以相同参数**成功**、结果去掉标识字段后仍相同 → 每次重放都
+    // 重复其效果（hermes #96247 点名危害）。轮询器/只读 action/无副作用工具豁免。
+    // 位置纪律：在 no_progress 家族之后——字节级相同结果的重复先由 no_progress
+    // 报出（同阈值）；本检测的独立价值在「结果只差标识字段（新资源 id/时间戳）」
+    // 的重放场景，no_progress 抓不到它。
+    if (success) {
+      this.trackSuccessfulReplay(toolName, args, sig, resultContent);
+      const replayCount = this.successfulReplaySig === `${sig.toolName}:${sig.argsHash}` ? this.successfulReplayCount : 0;
+      if (replayCount >= 2) {
+        if (this.config.hardStopEnabled && replayCount >= this.config.noProgressHaltAfter) {
+          return {
+            detection: "identical_success_streak",
+            action: "steer",
+            message: `工具 "${toolName}" 已连续 ${replayCount} 次以相同参数成功且结果不变（第 ${replayCount} 次起），操作效果已产生，继续重放只会重复副作用。${LOOP_STEER_CHANGE_COURSE}`,
+            count: replayCount,
+            threshold: this.config.noProgressHaltAfter,
+          };
+        }
+        if (this.config.warningsEnabled && replayCount >= 3) {
+          return {
+            detection: "identical_success_streak",
+            action: "warn",
+            message: `⚠️ 工具 "${toolName}" 已连续 ${replayCount} 次以相同参数成功且结果不变。操作已完成——进行下一步或基于已有结果回答，而非重复执行。`,
+            count: replayCount,
+            threshold: 3,
+          };
+        }
       }
     }
 
@@ -1561,6 +1663,10 @@ export class ToolCallLoopDetector {
     this.identicalStreakFirstCallId = "";
     this.identicalStreakFirstResult = "";
     this.persistedResultPaths.clear();
+    // ★ R17：成功重放 streak 一并清零
+    this.successfulReplaySig = null;
+    this.successfulReplayCount = 0;
+    this.successfulReplayLastHash = "";
   }
 
   /**
@@ -1582,11 +1688,11 @@ export class ToolCallLoopDetector {
    * 没有这一步，有副作用工具的「成功重放」会重复其效果（hermes 裁决点名的
    * 主要危害：「a state-changing replay kept duplicating its effect」）。
    *
-   * 只有 exact_failure 家族在此拒绝（与 hermes before_call 的 exact 门一致；
-   * hermes 的 no-progress/successful-replay 门依赖 per-signature 成功记录与
-   * 工具副作用元数据，EvoClaw 无此状态——no_progress/identical_cycle 由
-   * check() 的事后 steer 承担，预算兜底）。拒绝本身使计数递增：忽略 steer
-   * 的模型每次重发都读到更大的计数（hermes 同款）。
+   * ★ R17（hermes #137170 成功重放 + `_tracks_successful_replay`）：有副作用
+   *   工具以相同参数连续成功且结果不变（去标识字段后）达到阈值后，**第 N+1 次
+   *   同参调用拒绝执行**——「动作已做，重放只会重复其效果」。轮询器/只读
+   *   action/无副作用工具豁免（世界在动，重复是合法观察）。拒绝本身使计数
+   *   递增：忽略 steer 的模型每次重发都读到更大的计数（hermes 同款）。
    *
    * @returns 拒绝指令（action="steer"），或 null（放行执行）
    */
@@ -1594,16 +1700,39 @@ export class ToolCallLoopDetector {
     if (!this.config.hardStopEnabled) return null;
     const sig = this.computeSignature(toolName, args);
     const exactKey = `${sig.toolName}:${sig.argsHash}`;
+
+    // ── exact_failure 家族（R14 原有门）──
     const exactCount = this.exactFailureCounts.get(exactKey) ?? 0;
-    if (exactCount < this.config.exactFailureHaltAfter) return null;
-    this.exactFailureCounts.set(exactKey, exactCount + 1);
-    return {
-      detection: "exact_failure",
-      action: "steer",
-      message: `已拒绝再次执行：工具 "${toolName}" 的这一次完全相同的调用此前已失败 ${exactCount} 次并达到阈值 ${this.config.exactFailureHaltAfter}。${LOOP_STEER_CHANGE_COURSE}`,
-      count: exactCount + 1,
-      threshold: this.config.exactFailureHaltAfter,
-    };
+    if (exactCount >= this.config.exactFailureHaltAfter) {
+      this.exactFailureCounts.set(exactKey, exactCount + 1);
+      return {
+        detection: "exact_failure",
+        action: "steer",
+        message: `已拒绝再次执行：工具 "${toolName}" 的这一次完全相同的调用此前已失败 ${exactCount} 次并达到阈值 ${this.config.exactFailureHaltAfter}。${LOOP_STEER_CHANGE_COURSE}`,
+        count: exactCount + 1,
+        threshold: this.config.exactFailureHaltAfter,
+      };
+    }
+
+    // ── ★ R17 成功重放门（hermes argument-only replay protection）──
+    // 有副作用工具同参成功重放达到阈值：本次**不执行**，返回带计数拒绝。
+    const replayKey = `${sig.toolName}:${sig.argsHash}`;
+    if (
+      this.successfulReplaySig === replayKey &&
+      this.tracksSuccessfulReplay(toolName, args) &&
+      this.successfulReplayCount >= this.config.noProgressHaltAfter
+    ) {
+      this.successfulReplayCount++;
+      return {
+        detection: "identical_success_streak",
+        action: "steer",
+        message: `已拒绝再次执行：工具 "${toolName}" 此前已连续 ${this.successfulReplayCount - 1} 次以相同参数成功且结果不变——操作效果已产生，重复执行只会重复其副作用。${LOOP_STEER_CHANGE_COURSE}`,
+        count: this.successfulReplayCount,
+        threshold: this.config.noProgressHaltAfter,
+      };
+    }
+
+    return null;
   }
 
   /**
@@ -1626,6 +1755,99 @@ export class ToolCallLoopDetector {
   }
 
   // ── 内部方法 ──
+
+  /**
+   * ★ R17（hermes `is_rate_limited` 对位）：结果是否表明后端在限流。
+   * 只用于「失败结果」——成功页面可以提到限流（那是内容不是状态）。
+   * 识别：429 状态字面、retry-after/retryAfter 字段、限流措辞（rate limit / throttle / too many requests）。
+   */
+  private isRateLimitedResult(resultContent: string): boolean {
+    const head = resultContent.slice(0, 500);
+    if (/\b429\b/i.test(head)) return true;
+    if (/retry[-_ ]?after/i.test(head)) return true;
+    if (/rate[-_ ]?limit|throttl|too many requests/i.test(head)) return true;
+    let parsed: unknown;
+    try { parsed = JSON.parse(resultContent); } catch { return false; }
+    if (parsed && typeof parsed === "object") {
+      const p = parsed as Record<string, unknown>;
+      const status = p.status ?? p.statusCode ?? p.httpStatus;
+      if (status === 429 || status === "429") return true;
+      if (typeof p.retryAfter === "number" && p.retryAfter > 0) return true;
+      const errText = String(p.error ?? p.message ?? "");
+      if (/rate[-_ ]?limit|throttl|too many requests/i.test(errText)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * ★ R17（hermes `_tracks_successful_replay` 对位）：该工具的成功重放是否计入
+   * 成功重放 streak。无副作用工具（白名单）/ 轮询器 / 只读 action 的重复是
+   * 合法观察——世界在动，其同参结果自然在变（progress 变了才不触发）。
+   * 未知/插件/MCP 工具默认视为有副作用（fail-closed，hermes 同款）。
+   */
+  private tracksSuccessfulReplay(toolName: string, args: Record<string, unknown>): boolean {
+    if (!toolMayHaveSideEffect(toolName)) return false;
+    if (isRepeatableTool(toolName)) return false;
+    const action = typeof args?.action === "string" ? args.action.trim().toLowerCase() : "";
+    if (action && READ_ONLY_ACTIONS.has(action)) return false;
+    return true;
+  }
+
+  /**
+   * ★ R17：更新成功重放 streak。同一 (工具, 参数) 连续成功且**去标识字段后的**
+   * 结果 hash 不变才累加；结果变了（世界动了）或换了调用即重置。
+   * 标识字段（hermes `_IDENTIFIER_KEYS` 对位）：新资源 id/链接/时间戳每次刷新是
+   * 合法的——「重发评论」仍应匹配，「进度前进的轮询」不应计入。
+   */
+  private trackSuccessfulReplay(toolName: string, args: Record<string, unknown>, sig: ToolCallSignature, resultContent: string): void {
+    const key = `${sig.toolName}:${sig.argsHash}`;
+    if (!this.tracksSuccessfulReplay(toolName, args)) {
+      this.successfulReplaySig = null;
+      this.successfulReplayCount = 0;
+      this.successfulReplayLastHash = "";
+      return;
+    }
+    const replayHash = this.hashString(this.replayResultFingerprint(resultContent));
+    if (this.successfulReplaySig === key && replayHash === this.successfulReplayLastHash) {
+      this.successfulReplayCount++;
+    } else {
+      this.successfulReplaySig = key;
+      this.successfulReplayLastHash = replayHash;
+      this.successfulReplayCount = 1;
+    }
+  }
+
+  /**
+   * ★ R17（hermes `_without_identifiers` 对位）：结果的去标识指纹——
+   * 去掉标识字段（id/uuid/url/timestamp/created/updated 等），其余保持原样。
+   * 非 JSON 结果直接用原文 hash。
+   */
+  private replayResultFingerprint(resultContent: string): string {
+    let parsed: unknown;
+    try { parsed = JSON.parse(resultContent); } catch { return resultContent; }
+    return JSON.stringify(this.stripIdentifiers(parsed));
+  }
+
+  /** 递归剥离标识字段（hermes `_IDENTIFIER_KEYS` + `_IDENTIFIER_KEY_SUFFIXES` 口径）。 */
+  private stripIdentifiers(value: unknown): unknown {
+    const IDENTIFIER_KEYS = new Set(["id", "ids", "uuid", "guid", "url", "uri", "href", "link", "etag", "timestamp", "created", "updated", "comment_id"]);
+    const IDENTIFIER_SUFFIXES = ["_id", "_ids", "_url", "_uri", "_at", "_ts"];
+    const isId = (k: string) => {
+      const lower = k.toLowerCase();
+      if (IDENTIFIER_KEYS.has(lower)) return true;
+      return IDENTIFIER_SUFFIXES.some((s) => k.toLowerCase().endsWith(s));
+    };
+    if (Array.isArray(value)) return value.map((v) => this.stripIdentifiers(v));
+    if (value && typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (isId(k)) continue;
+        out[k] = this.stripIdentifiers(v);
+      }
+      return out;
+    }
+    return value;
+  }
 
   /**
    * 归一化 args：排序 key + 去除动态字段（timestamp、requestId 等）。

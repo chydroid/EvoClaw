@@ -246,6 +246,25 @@ const OUTPUT_HINTS: OutputHint[] = [
     re: /(?:bash: line \d+: |bash: |sh: \d*:? ?)?([\w.+-]+): command not found/,
     hint: (m) => missingCommandHint(m[1]),
   },
+  // ★ R17（v30+ story 会话实证）：Node 模块解析失败的确定 hint——
+  //   「Cannot find module' 是 CJS 运行器的确定性错误（模块根本不在 require
+  //   路径上），原样重试必再挂。此前模型反复试不同写法规避，浪费多轮。
+  {
+    re: /Cannot find module ['"]?([\w.@/][^'"\s]*)['"]?/,
+    hint: (m) =>
+      `模块 '${m[1]}' 不在 Node 的 require 解析路径上（CJS 确定性错误，原样重试必再挂）。` +
+      `先确认它确实在 node_modules 里（pnpm ls ${m[1]} || ls node_modules/${m[1]}），` +
+      `脚本在宿主外运行时用绝对路径 require（如 /home/chy/EvoClaw/node_modules/${m[1]}），` +
+      `或改用宿主内可直接 import 的等价物。`,
+  },
+  {
+    // ★ R17：ESM 下 Node 内建模块名（Module 等）未绑定（new Module() / 直接引用
+    //   内建导出）——故事会话的探针脚本反复在此摔，确定性错误。
+    re: /(ReferenceError|TypeError):\s+(\w+) is not defined/,
+    hint: (m) =>
+      `ESM 顶层作用域没有 '${m[2]}' 绑定。若要用 Node 内建模块，用顶层 import 或 await import('node:<模块>')，` +
+      `不要 new ${m[2]}()（内建模块导出的是函数/命名空间而非可直接 new 的类）。`,
+  },
   {
     re: /(?:ModuleNotFoundError|ImportError): No module named '?([\w.]+)/,
     hint: (m) =>

@@ -2597,17 +2597,23 @@ export class AgentModelExecutor {
     }
 
     // ── Persist user message immediately so it survives page refresh during streaming ──
+    // 续跑调用（context.resume=true）的 message 是 buildContinuePrompt 生成的
+    // 断点续跑指令（内含原始请求全文），并非用户本人输入。落盘时打上
+    // checkpointResume 标记，前端可据此把它归为「系统续跑」而非「用户又发了一遍」。
+    const resumeTurnMetadata: Record<string, unknown> | undefined =
+      context?.resume === true ? { checkpointResume: true } : undefined;
     if (this.sessionManager && sessionId) {
       try {
         this.sessionManager.getOrCreateSession(agentId, sessionId);
         this.sessionManager.appendTurn(agentId, sessionId, {
           turnIndex: 0, role: "user", content: message, timestamp: new Date().toISOString(),
+          ...(resumeTurnMetadata ? { metadata: resumeTurnMetadata } : {}),
         });
       } catch (err) {
         asyncErr(`[AgentModelExecutor] Failed to persist user message early: ${err}\n`);
       }
     }
-    this.persistSessionTurn(sessionId, "user", message);
+    this.persistSessionTurn(sessionId, "user", message, resumeTurnMetadata);
 
     const emitProgress = (event: AgentProgressEvent) => {
       if (event.phase) {
@@ -5174,7 +5180,9 @@ export class AgentModelExecutor {
         // 自述未完成（hasUnfinishedOutcome），不能标 completed——那是假完成态。保持可
         // 恢复（parked）而非硬失败：任务仍可 /resume、或下次启动 resumeAll → runner.resume
         // 的有界续跑循环去补齐，与「超时不再是失败」的 durable 设计一致；宁可如实 parked，
-        // 也不交付假完成。与 runner.resume 复用同一判据（hasUnfinishedOutcome）避免分叉。
+        // 也不交付假完成。hasUnfinishedOutcome 单一判据已同时覆盖「模型自述未完成」
+        // 与「末轮验收 footer 列出未达标硬指标」（ACCEPTANCE_FOOTER_MARKER），与
+        // runner.resume 复用同一函数避免分叉。
         if (hasUnfinishedOutcome(result.reply)) {
           this.durableRunner.appendProgress(
             task.id,

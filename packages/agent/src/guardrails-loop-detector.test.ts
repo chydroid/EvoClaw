@@ -315,3 +315,92 @@ describe("ToolCallLoopDetector — ★ R16 同参同果 stub + 轮询器豁免�
     expect(d.resultReferenceStub("t", {})).toBeNull();
   });
 });
+
+describe("ToolCallLoopDetector — ★ R17 成功重放 + 限流 + failure-tolerant（hermes tool_guardrails 对位）", () => {
+  const big = "X".repeat(500);
+
+  it("有副作用工具同参成功 ×3 起 warn、×5 起 steer（hermes #137170 successful-replay）", () => {
+    const d = new ToolCallLoopDetector();
+    const r = [
+      d.check("file_write", { path: "/a.txt" }, true, big),
+      d.check("file_write", { path: "/a.txt" }, true, big),
+      d.check("file_write", { path: "/a.txt" }, true, big),
+    ];
+    expect(r[2].detection).toBe("identical_success_streak"); // 第 3 次（≥3 warn）
+    expect(r[2].action).toBe("warn");
+    const r5 = [
+      d.check("file_write", { path: "/a.txt" }, true, big), // 4
+      d.check("file_write", { path: "/a.txt" }, true, big), // 5 → steer
+    ];
+    expect(r5[1].detection).toBe("identical_success_streak");
+    expect(r5[1].action).toBe("steer");
+  });
+
+  it("无副作用工具（file_read）同参成功重放不触发成功重放检测（no-effect 白名单豁免）", () => {
+    const d = new ToolCallLoopDetector();
+    const r = [
+      d.check("file_read", { path: "/a.txt" }, true, big),
+      d.check("file_read", { path: "/a.txt" }, true, big),
+      d.check("file_read", { path: "/a.txt" }, true, big),
+      d.check("file_read", { path: "/a.txt" }, true, big),
+      d.check("file_read", { path: "/a.txt" }, true, big),
+    ];
+    // file_read 属 no-effect 白名单：成功重放不算（字节级相同结果由 no_progress 家族管）
+    expect(r.every((x) => x.detection !== "identical_success_streak")).toBe(true);
+  });
+
+  it("只读 action 复合工具同参成功重放豁免（hermes _READ_ONLY_ACTIONS）", () => {
+    const d = new ToolCallLoopDetector();
+    const r = [
+      d.check("kanban", { action: "list", boardId: "b" }, true, big),
+      d.check("kanban", { action: "list", boardId: "b" }, true, big),
+      d.check("kanban", { action: "list", boardId: "b" }, true, big),
+    ];
+    expect(r.every((x) => x.detection !== "identical_success_streak")).toBe(true);
+  });
+
+  it("限流失败计入 exact 同参 streak 但豁免「换招」warn（hermes f398febd545）", () => {
+    const d = new ToolCallLoopDetector();
+    const throttle = JSON.stringify({ success: false, status: 429, retryAfter: 30, error: "rate limit exceeded" });
+    const r = [
+      d.check("web_fetch", { url: "https://x" }, false, throttle), // 1
+      d.check("web_fetch", { url: "https://x" }, false, throttle), // 2 → 限流，exact warn 被抑制（hermes f398febd545）
+      d.check("web_fetch", { url: "https://x" }, false, throttle), // 3
+    ];
+    // 限流失败不出 exact_failure warn（冷却后重试是正确动作），但 exact streak 照常累计
+    expect(r.every((x) => x.detection !== "exact_failure")).toBe(true);
+    // 对照：非限流失败第 2 次即出 exact warn
+    const d2 = new ToolCallLoopDetector();
+    const fail = JSON.stringify({ success: false, error: "boom" });
+    const r2 = [
+      d2.check("web_fetch", { url: "https://y" }, false, fail),
+      d2.check("web_fetch", { url: "https://y" }, false, fail),
+    ];
+    expect(r2[1].detection).toBe("exact_failure");
+    expect(r2[1].action).toBe("warn");
+  });
+
+  it("failure-tolerant 工具（shell_exec）不同参数反复失败不出 halt（hermes FAILURE_TOLERANT）", () => {
+    const d = new ToolCallLoopDetector();
+    let last;
+    for (let i = 0; i < 10; i++) {
+      last = d.check("shell_exec", { command: `test -n ${i}` }, false, "exit 1");
+    }
+    // same_tool_failure 达 8 次阈值——shell_exec 是诊断型工具，只 warn 不 halt
+    expect(last.detection).toBe("same_tool_failure");
+    expect(last.action).not.toBe("halt");
+  });
+
+  it("beforeCall：成功重放达阈值后同参调用被拒绝（hermes argument-only replay 门）", () => {
+    const d = new ToolCallLoopDetector();
+    for (let i = 0; i < 5; i++) {
+      // 同参同果成功：去标识字段后指纹不变，streak 累加（第 5 次出 steer）
+      d.check("file_write", { path: "/a.txt" }, true, JSON.stringify({ ok: true, n: 1 }));
+    }
+    // beforeCall 拒绝：第 6 次同参调用（hermes argument-only replay 门）
+    const refusal = d.beforeCall("file_write", { path: "/a.txt" });
+    expect(refusal).not.toBeNull();
+    expect(refusal!.detection).toBe("identical_success_streak");
+    expect(refusal!.action).toBe("steer");
+  });
+});

@@ -7,7 +7,7 @@
  * agent 被逼去用 shell_exec + node fetch 绕过浏览器工具。
  * 修复后 selector 匹配基于 rawHtml（navigate/submitForm 时保存的完整 HTML）。
  */
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { ServiceRegistry, EventBus } from "@evoclaw/core";
 import { BrowserController } from "./browser-controller";
 
@@ -89,5 +89,55 @@ describe("BrowserController.findElements / getText 基于 rawHtml 匹配（回�
 
   it("未导航时 findElements 抛 No page loaded", async () => {
     await expect(ctrl.findElements("div")).rejects.toThrow("No page loaded");
+  });
+});
+
+// ─── ★ R17：file:// 本地页面导航（SSRF checker 放行 scheme，路径根约束在工具层） ───
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as nodePath from "node:path";
+import { setWorkspaceDir, clearWorkspaceOverride } from "@evoclaw/core";
+
+describe("BrowserController.navigate — file:// 本地页面导航（★ R17）", () => {
+  let tmpRoot: string;
+
+  beforeEach(() => {
+    tmpRoot = fs.mkdtempSync(nodePath.join(os.tmpdir(), "evoclaw-bc-"));
+  });
+
+  afterEach(() => {
+    clearWorkspaceOverride();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("workspace 内 file:// 文件返回页面（title/rawHtml/links 与网络路径同形）", async () => {
+    const file = nodePath.join(tmpRoot, "page.html");
+    fs.writeFileSync(file, `<html><head><title>Local</title></head><body><a href="/x">link</a><p>hi</p></body></html>`);
+    setWorkspaceDir(tmpRoot);
+    const ctrl = new BrowserController(new ServiceRegistry(), new EventBus());
+    const r = await ctrl.navigate(`file://${file}`);
+    expect(r.success).toBe(true);
+    expect(r.title).toBe("Local");
+    expect(r.rawHtml).toContain("<a href=\"/x\">");
+    expect(r.links.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("越出 workspace 根的 file:// 路径拒绝（与 file_read 同谓词）", async () => {
+    const outside = nodePath.join(os.tmpdir(), "evoclaw-outside-page.html");
+    fs.writeFileSync(outside, "<html><title>x</title></html>");
+    setWorkspaceDir(tmpRoot);
+    const ctrl = new BrowserController(new ServiceRegistry(), new EventBus());
+    const r = await ctrl.navigate(`file://${outside}`);
+    expect(r.success).toBe(false);
+    expect(r.error).toContain("outside the workspace root");
+    fs.rmSync(outside, { force: true });
+  });
+
+  it("不存在的 file:// 路径返回明确错误（不伪装成网络请求）", async () => {
+    setWorkspaceDir(tmpRoot);
+    const ctrl = new BrowserController(new ServiceRegistry(), new EventBus());
+    const r = await ctrl.navigate(`file://${nodePath.join(tmpRoot, "no-such-page.html")}`);
+    expect(r.success).toBe(false);
+    expect(r.error).toContain("Local file not readable");
   });
 });

@@ -8241,7 +8241,7 @@ if (deps.contextPruningManager && !prunerNoop) {
           let skipWithResult: unknown = undefined;
 
           if (deps.pluginManager?.hasHooks("before_tool_call")) {
-            const { blocked, cancelled, merged } = await deps.pluginManager.runHooksMerged({
+            const { blocked, blockReason, cancelled, merged } = await deps.pluginManager.runHooksMerged({
               type: "before_tool_call",
               context: { sessionId, agentId: "default", channel: "web-ui" },
               toolName,
@@ -8252,6 +8252,10 @@ if (deps.contextPruningManager && !prunerNoop) {
               // 下游失败对账完全识别不到，模型把「被取消」当成终态失败后
               // 直接放弃并转向向用户索要替代方案。
               // 现在显式区分：blocked 不可重试，cancelled 可以重试一次。
+              // ★ R17：blocked 必须带上 blockReason（插件返回的具体拦截理由）——
+              //   此前只说 "blocked by a before_tool_call hook" 零信息，模型
+              //   完全不知道撞了哪条规则，只能反复试同样参数（v40 story 会话 3 次）。
+              const reasonDetail = blockReason ? ` (${blockReason})` : "";
               return {
                 role: "tool",
                 tool_call_id: tc.id,
@@ -8262,7 +8266,7 @@ if (deps.contextPruningManager && !prunerNoop) {
                   reason: blocked ? "blocked" : "cancelled",
                   retryable: !blocked,
                   error: blocked
-                    ? `Tool "${toolName}" was blocked by a before_tool_call hook and did not run.`
+                    ? `Tool "${toolName}" was blocked by a before_tool_call hook and did not run.${reasonDetail}`
                     : `Tool "${toolName}" was cancelled by a before_tool_call hook and did not run. This is often transient — retry once before giving up or switching approach.`,
                 }),
               };

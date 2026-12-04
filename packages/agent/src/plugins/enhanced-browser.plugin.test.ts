@@ -333,12 +333,23 @@ describe("Enhanced Browser Plugin", () => {
       expect(result.block).toBe(true);
     });
 
-    it("should block non-http/https URLs", async () => {
+    it("should block non-http/https/non-file URLs", async () => {
       const result = await beforeHook.handler({
         toolName: "web_fetch",
-        params: { url: "file:///etc/passwd" },
+        params: { url: "javascript:alert(1)" },
       });
       expect(result.block).toBe(true);
+    });
+
+    // ★ R17：file:// 本地页面导航是产品能力——browser 工具放行 file://，
+    // 路径根约束由 browser 工具层（readLocalFilePage）负责。web_fetch 的
+    // file:// 仍拦（它只抓网络内容，不是浏览器导航路径）。
+    it("R17: should allow file:// URLs for browser tools (local page navigation)", async () => {
+      const result = await beforeHook.handler({
+        toolName: "browser_navigate",
+        params: { url: "file:///home/chy/EvoClaw/data/workspace/page.html" },
+      });
+      expect(result.block).toBeUndefined();
     });
 
     it("should block .onion URLs", async () => {

@@ -26,6 +26,13 @@ export interface FinalSummaryInput {
   aborted?: boolean;
   /** 服务端错误文案 */
   errorText?: string;
+  /**
+   * 过程中出过错但最终产出了回复交付（末态成功）：过程有波折，
+   * 但任务完成了 —— 判 ✅ 并如实交代波折，不判失败。
+   * 旧实现只要 trace 里出现过 error 就报「❌ 任务未完成」，把
+   * 「先报错后修好」误报成失败，误导用户（2026-12-03 用户报告）。
+   */
+  recovered?: boolean;
 }
 
 export function buildFinalSummary(input: FinalSummaryInput): string {
@@ -34,7 +41,7 @@ export function buildFinalSummary(input: FinalSummaryInput): string {
 
   if (input.aborted) {
     lines.push("## ⏹️ 任务已中止", "", "本次执行被手动停止或超时中断，结果可能不完整。");
-  } else if (!ok) {
+  } else if (!ok && !input.recovered) {
     lines.push(
       "## ❌ 任务未完成",
       "",
@@ -42,6 +49,17 @@ export function buildFinalSummary(input: FinalSummaryInput): string {
       "下方思考轨迹中标记为 ❌ 的条目即为失败项，其对应的变更**没有生效**。",
       "如需继续，请说明下一步要做什么。",
     );
+  } else if (input.recovered) {
+    // 末态成功：过程中出过错但已恢复。如实交代，但判 ✅——
+    // 明确区分「过程有波折」与「任务失败」。
+    lines.push(
+      "## ✅ 任务已完成",
+      "",
+      `本回合共调用 ${toolCalls} 次工具，其中 ${failures} 次过程中报错、均已恢复，任务最终完成。`,
+    );
+  } else if (toolCalls === 0) {
+    // 纯对话回合（没调过工具）：没有「工具执行」可谈成败，只报完成。
+    lines.push("## ✅ 任务已完成");
   } else {
     lines.push("## ✅ 任务已完成", "", `本回合共调用 ${toolCalls} 次工具，全部执行成功。`);
   }

@@ -16,7 +16,9 @@ describe("SSRFProtection", () => {
     });
 
     it("should reject non-HTTP protocols", () => {
-      const result = ssrf.checkURLSync("file:///etc/passwd");
+      // ★ R17：file:// 默认放行（本地页面导航是产品能力）；这里显式关掉以测拒绝路径
+      const noFile = new SSRFProtection({ allowLocalFileNavigation: false });
+      const result = noFile.checkURLSync("file:///etc/passwd");
       expect(result.allowed).toBe(false);
       expect(result.reason).toContain("Unsupported protocol");
     });
@@ -37,6 +39,16 @@ describe("SSRFProtection", () => {
       const ssrfWithAllowlist = new SSRFProtection({ allowlistHosts: ["example.com"] });
       const result = ssrfWithAllowlist.checkURLSync("http://example.com/path");
       expect(result.allowed).toBe(true);
+    });
+
+    it("★ R17：file:// 本地导航默认放行（allowLocalFileNavigation=true 缺省）", () => {
+      const result = ssrf.checkURLSync("file:///home/chy/EvoClaw/data/workspace/story.html");
+      expect(result.allowed).toBe(true);
+      // 关闭开关后回到旧「一律 Unsupported protocol」
+      const noFile = new SSRFProtection({ allowLocalFileNavigation: false });
+      const blocked = noFile.checkURLSync("file:///etc/hostname");
+      expect(blocked.allowed).toBe(false);
+      expect(blocked.reason).toContain("Unsupported protocol");
     });
   });
 

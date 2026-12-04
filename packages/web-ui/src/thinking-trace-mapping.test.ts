@@ -93,4 +93,21 @@ describe("mapSessionTurnsToMessages —— 思考轨迹保留", () => {
     expect(msgs[3].thinkingSummary).toBe("s2");
     expect(msgs[2].thinkingTrace).toBeUndefined();
   });
+
+  it("★ 断点续跑注入消息映射出 checkpointResume（2026-12-03：用户原文被 buildContinuePrompt 外壳包了第二遍、且更长，显示成「用户发了两次」）", () => {
+    const msgs = mapSessionTurnsToMessages(
+      [
+        { role: "user", content: "原始任务请求" },
+        // 后端 context.resume=true 时，buildContinuePrompt 的续跑指令落盘为 user 轮次并带
+        // metadata.checkpointResume=true —— 必须映射出来，前端才能渲染成「系统（自动续跑）」
+        { role: "user", content: "我们之前在处理一个任务……", metadata: { checkpointResume: true } },
+        { role: "user", content: "另一条普通用户消息，带无关 metadata", metadata: { round: 3 } },
+      ],
+      "s"
+    );
+    expect(msgs[0].checkpointResume).toBeUndefined();
+    expect(msgs[1].checkpointResume).toBe(true);
+    // 无关 metadata 不得误标
+    expect(msgs[2].checkpointResume).toBeUndefined();
+  });
 });
