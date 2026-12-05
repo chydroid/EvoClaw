@@ -269,3 +269,59 @@ export function capTodoResultPayload(payload: string): string {
   }
   return payload;
 }
+
+/** 可水合的 todo 结果（hermes `_hydrate_todo_store` 的返回形） */
+export interface HydratableTodoResult {
+  todos: unknown[];
+  revision: number;
+}
+
+/** 水合源历史条目（结构化最小面，与 SessionHistoryEntry 兼容） */
+export interface HydratableHistoryEntry {
+  role?: string;
+  content?: string | null;
+  tool_calls?: Array<{ id?: string; type?: string; function?: { name?: string } }>;
+  tool_call_id?: string;
+  name?: string;
+}
+
+/**
+ * 从持久化历史倒找**最新一条可信** todo 工具结果（hermes `_hydrate_todo_store` +
+ * `_latest_todo_response` 同规则，run_agent.py:1092）：
+ *   - 只信任与更早 assistant `todo_list` 调用**配对**的 tool 结果（GHSA-5g4g：
+ *     伪造的裸 role:tool 行不得 seed store）；
+ *   - 超长结果（> MAX_TODO_RESULT_CHARS）跳过（截断的 todos 数组不可信）；
+ *   - 解析失败继续倒找，不抛错。
+ * 空 todos 数组是**权威清空**（hermes 同款：restore([]) 清掉残留计划）。
+ */
+export function findHydratableTodoResult(
+  history: ReadonlyArray<HydratableHistoryEntry>,
+): HydratableTodoResult | null {
+  // 先收齐「assistant 声明过 todo_list 调用」的 tool_call_id 集合（配对门）
+  const declaredIds = new Set<string>();
+  for (const msg of history) {
+    if (msg.role !== "assistant") continue;
+    for (const tc of msg.tool_calls ?? []) {
+      if (tc.function?.name === "todo_list" && tc.id) declaredIds.add(tc.id);
+    }
+  }
+  for (let i = history.length - 1; i >= 0; i--) {
+    const msg = history[i];
+    if (msg.role !== "tool" || msg.name !== "todo_list") continue;
+    // 配对信任：无 id / 未声明 → 不可信（伪造行），继续倒找
+    if (!msg.tool_call_id || !declaredIds.has(msg.tool_call_id)) continue;
+    const content = typeof msg.content === "string" ? msg.content : "";
+    if (content.length > MAX_TODO_RESULT_CHARS) continue; // 超长（截断）结果不水合
+    if (!content.includes('"todos"')) continue; // 廉价预筛（hermes 同款）
+    try {
+      const data = JSON.parse(content) as { todos?: unknown; revision?: unknown };
+      if (Array.isArray(data.todos)) {
+        const revision = Number(data.revision ?? 1);
+        return { todos: data.todos, revision: Number.isFinite(revision) ? Math.max(0, Math.floor(revision)) : 1 };
+      }
+    } catch {
+      /* 坏 JSON → 继续倒找更早一条 */
+    }
+  }
+  return null;
+}

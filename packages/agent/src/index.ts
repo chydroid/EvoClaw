@@ -331,8 +331,8 @@ export type { Task, TaskInput, TaskStatus as KanbanTaskStatus, TaskPriority as K
 
 // TodoStore — 内存修订版本任务列表（对标 hermes-agent tools/todo_tool.py）
 //   每 session 一个 TodoStore，跟踪多步任务进度；压缩后重新注入活跃任务
-export { TodoStore, TODO_INJECTION_HEADER, capTodoResultPayload } from "./todo-store";
-export type { TodoItem, TodoSnapshot } from "./todo-store";
+export { TodoStore, TODO_INJECTION_HEADER, capTodoResultPayload, findHydratableTodoResult } from "./todo-store";
+export type { TodoItem, TodoSnapshot, HydratableTodoResult, HydratableHistoryEntry } from "./todo-store";
 
 // TurnTruncation — finish_reason=length 截断恢复策略（对标 hermes-agent agent/turn_truncation.py）
 //   思考耗尽 / 重复主导 / 窗口填满 / 续写上限 / 上下文溢出终态

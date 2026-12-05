@@ -26,6 +26,7 @@ import type {
   ToolCall,
 } from "@evoclaw/plugin-sdk";
 import type { CredentialPool } from "../credential-pool.js";
+import { normalizeFinishReason } from "../finish-reason.js";
 import * as crypto from "crypto";
 
 // ── Known Models ──────────────────────────────────────────
@@ -362,8 +363,10 @@ export class OpenAIProvider implements ProviderPlugin {
               onChunk({ toolCalls: [...toolCalls] });
             }
 
+            // R19A：wire 值就地归一（大写 MAX_TOKENS/STOP、function_call、
+            // 整数 reason → 小写 OpenAI 契约值；单一所有者 finish-reason.ts）。
             if (parsed.choices?.[0]?.finish_reason) {
-              finishReason = parsed.choices[0].finish_reason;
+              finishReason = String(normalizeFinishReason(parsed.choices[0].finish_reason));
               onChunk({ finishReason });
             }
 
@@ -560,7 +563,8 @@ export class OpenAIProvider implements ProviderPlugin {
   ): ModelResponse {
     const choice = data.choices?.[0];
     const msg = choice?.message;
-    const finishReason = (choice?.finish_reason ?? "stop") as ModelResponse["finishReason"];
+    // R19A：wire 值就地归一（同 llm-caller 收口点；插件路径同契约）
+    const finishReason = (String(normalizeFinishReason(choice?.finish_reason ?? "stop"))) as ModelResponse["finishReason"];
 
     const promptTokens = data.usage?.prompt_tokens ?? 0;
     const completionTokens = data.usage?.completion_tokens ?? 0;

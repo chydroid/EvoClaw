@@ -80,7 +80,10 @@ describe("scheduler 工具：prompt 任务接线（custom/agent_prompt handler�
     const out = await h!(task);
     expect(chat).toHaveBeenCalledTimes(1);
     const [promptArg, ctx] = chat.mock.calls[0] as [string, Record<string, unknown>];
-    expect(promptArg).toBe("开发一个简单的网页模板");
+    // R19C：注入 cron 判定指令（递归门禁/失败标记/静默 token），用户 prompt 保留在后
+    expect(promptArg).toContain("开发一个简单的网页模板");
+    expect(promptArg).toContain("[CRON_FAILURE]");
+    expect(promptArg).toContain("NEVER create or update a cron job");
     expect(String(ctx?.sessionId).startsWith(`sched-${task.id}-`)).toBe(true);
     expect(ctx?.channel).toBe("scheduler");
     expect((out as { reply?: string }).reply).toContain("开发一个简单的网页模板");
@@ -96,7 +99,8 @@ describe("scheduler 工具：prompt 任务接线（custom/agent_prompt handler�
     });
     await h(task);
     expect(chat).toHaveBeenCalledTimes(1);
-    expect(chat.mock.calls[0][0]).toBe("写一首诗");
+    // R19C：同 agent_prompt 口径——判定指令 + 用户 prompt 保留
+    expect(chat.mock.calls[0][0]).toContain("写一首诗");
   });
 
   it("custom 无 prompt：维持旧事件行为，不碰 LLM（存量任务零变化）", async () => {

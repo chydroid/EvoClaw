@@ -187,6 +187,43 @@ function count(text: string, ch: string): number {
   return n;
 }
 
+/**
+ * 解析（必要时先修复）tool_call arguments 字符串为参数对象——**入站执行侧**收口
+ * （R19B，hermes `_repair_tool_call_arguments` 在 conversation_loop 对当前调用
+ * 的同款用法）：
+ *  1. 严格解析成功 → 原样返回（合法 JSON 零成本）；
+ *  2. 失败 → 过 repairToolCallArguments 修复管线（截断/尾逗号/裸控制字符/
+ *     过度转义这几类高频形态都修得回来）；
+ *  3. 修复后仍不可解析（repairToolCallArguments 对真不可修复输入返回 "{}"）
+ *     且原串非空 → 返回带 `_parseError` 标记的对象，调用方走「malformed_tool
+ *     arguments」诊断分支（保留 R12 的可归因性——不能把「JSON 坏了」误报成
+ *     「缺必填参数」）；
+ *  4. 解析成功但非对象形态（数字/字符串/数组/null）→ 归一空对象（参数键
+ *     校验层再报缺失必填）。
+ */
+export function parseToolCallArguments(raw: string | undefined | null): Record<string, unknown> {
+  const rawArgs = (raw && raw.trim() !== "") ? raw : "{}";
+  let parsed: unknown;
+  let strictOk = false;
+  try {
+    parsed = JSON.parse(rawArgs);
+    strictOk = true;
+  } catch {
+    // 修复管线产物恒为合法 JSON（不可修复时 "{}"）
+    parsed = JSON.parse(repairToolCallArguments(rawArgs));
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    // 非对象形态（数字/字符串/数组/null）：原串合法 → 归一空对象即可；
+    // 原串坏（修复回落 "{}"）→ 保留 R12 诊断标记，不得误报成「缺必填」
+    return strictOk ? {} : { _parseError: true, _rawArguments: rawArgs.slice(0, 200) };
+  }
+  if (Object.keys(parsed).length === 0 && !strictOk) {
+    // 空对象且来自修复（原串坏）→ 保留诊断标记
+    return { _parseError: true, _rawArguments: rawArgs.slice(0, 200) };
+  }
+  return parsed as Record<string, unknown>;
+}
+
 // ── 各 pass ──
 
 /** hermes `_content_has_payload`：内容是否含有 API 认可的实质载荷 */
@@ -455,6 +492,120 @@ function realignToolResultNames(messages: SanitizableMessage[]): SanitizableMess
 }
 
 /**
+ * pass 9：出站孤立 UTF-16 代理对清洗（对标 hermes `_sanitize_surrogates`）。
+ * 模型/工具产出可能夹带**未配对的**孤立 surrogate（\uD800-\uDBFF 高半区无
+ * 紧随 \uDC00-\uDFFF 低半区，或反之）。Node 的 JSON.stringify 不崩（Python
+ * 会），但严格 OpenAI 兼容网关对非法 UTF-8 序列回 400，整条会话此后每轮都废。
+ *
+ * 配对感知：合法 surrogate pair（emoji 等）原样保留；只把**落单**的一半替换
+ * 为 U+FFFD。copy-on-write——无孤立 surrogate 的字符串原样返回（引用不变，
+ * 缓存字节稳定）。
+ */
+function scrubLoneSurrogates(text: string): string {
+  if (text.search(/[\ud800-\udfff]/) === -1) return text; // 快速路径：无高半区码元
+  let out = "";
+  let changed = false;
+  const n = text.length;
+  for (let i = 0; i < n; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      // 高半区：下一个码元是低半区 → 合法 pair，原样保留（消费 2 码元）
+      const next = i + 1 < n ? text.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += text.slice(i, i + 2);
+        i++;
+        continue;
+      }
+      out += "�"; // 孤立高半区
+      changed = true;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += "�"; // 孤立低半区（前面若是高半区已在上面成对消费）
+      changed = true;
+    } else {
+      out += text[i]!;
+    }
+  }
+  return changed ? out : text;
+}
+
+/**
+ * pass 9（消息级）：深走 content 字符串叶子 / 内容块 text / tool_call_id / name /
+ * reasoning_content，替换孤立 surrogate。无改动时返回原数组引用。
+ */
+function scrubSurrogatesInMessages(messages: SanitizableMessage[]): SanitizableMessage[] {
+  let changed = false;
+  const scrubbed = messages.map((msg) => {
+    let mChanged = false;
+    const next: Record<string, unknown> = { ...msg };
+    if (typeof msg.content === "string") {
+      const c = scrubLoneSurrogates(msg.content);
+      if (c !== msg.content) { next.content = c; mChanged = true; }
+    } else if (Array.isArray(msg.content)) {
+      const blocks = msg.content.map((b: unknown) => {
+        if (b && typeof b === "object") {
+          const obj = b as Record<string, unknown>;
+          if (typeof obj.text === "string") {
+            const t = scrubLoneSurrogates(obj.text);
+            if (t !== obj.text) { mChanged = true; return { ...obj, text: t }; }
+          }
+        }
+        return b;
+      });
+      if (mChanged) next.content = blocks;
+    }
+    if (typeof msg.tool_call_id === "string") {
+      const t = scrubLoneSurrogates(msg.tool_call_id);
+      if (t !== msg.tool_call_id) { next.tool_call_id = t; mChanged = true; }
+    }
+    if (typeof msg.name === "string") {
+      const nm = scrubLoneSurrogates(msg.name);
+      if (nm !== msg.name) { next.name = nm; mChanged = true; }
+    }
+    const rc = msg.reasoning_content;
+    if (typeof rc === "string") {
+      const s = scrubLoneSurrogates(rc);
+      if (s !== rc) { next.reasoning_content = s; mChanged = true; }
+    }
+    // tool_calls 元素：id / function.name / arguments（arguments 是 JSON 字符串，
+    // 纯文本替换不破坏 JSON 结构——裸码元与 \uXXXX 转义均安全）
+    if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+      let tcChanged = false;
+      const nextTcs = msg.tool_calls.map((tc: unknown) => {
+        if (!tc || typeof tc !== "object") return tc;
+        const o = tc as Record<string, unknown>;
+        const fn = o.function;
+        let oChanged = false;
+        const nextO: Record<string, unknown> = { ...o };
+        if (typeof o.id === "string") {
+          const s = scrubLoneSurrogates(o.id);
+          if (s !== o.id) { nextO.id = s; oChanged = true; }
+        }
+        if (fn && typeof fn === "object") {
+          const nextFn = { ...(fn as Record<string, unknown>) };
+          if (typeof nextFn.name === "string") {
+            const s = scrubLoneSurrogates(nextFn.name);
+            if (s !== nextFn.name) { nextFn.name = s; oChanged = true; }
+          }
+          if (typeof nextFn.arguments === "string") {
+            const s = scrubLoneSurrogates(nextFn.arguments);
+            if (s !== nextFn.arguments) { nextFn.arguments = s; oChanged = true; }
+          }
+          if (oChanged) nextO.function = nextFn;
+        }
+        if (!oChanged) return tc;
+        tcChanged = true;
+        return nextO;
+      });
+      if (tcChanged) { next.tool_calls = nextTcs; mChanged = true; }
+    }
+    if (!mChanged) return msg;
+    changed = true;
+    return next as SanitizableMessage;
+  });
+  return changed ? scrubbed : messages;
+}
+
+/**
  * 出站消息净化：每次 LLM 调用前无条件执行（对标 hermes `sanitize_api_messages`）。
  * 顺序即语义——空消息先被修复，替换后的消息再参与配对/去重。
  * 无改动时返回原数组引用。
@@ -466,6 +617,7 @@ export function sanitizeApiMessages<T extends SanitizableMessage>(messages: T[])
   out = repairEmptyMessages(out);
   out = dropEmptyToolCallsArrays(out);
   out = repairToolCalls(out);
+  out = scrubSurrogatesInMessages(out);
   out = dropResultsWithoutIds(out);
   out = pairToolCallsPositionally(out);
   out = dedupeToolCallIds(out);

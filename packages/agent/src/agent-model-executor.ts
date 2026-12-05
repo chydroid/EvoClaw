@@ -553,6 +553,21 @@ export class AgentModelExecutor {
     const loadedHistory = this.sessionManager.loadTranscript(agentId, sessionId);
     if (loadedHistory.length === 0) return;
 
+    // R19E：todo store 水合（hermes `_hydrate_todo_store`）——重启/重载后工具层
+    // 模块 Map 为空，此处从 JSONL 历史倒找最新可信 todo 结果 restore（tool 轮
+    // 只落 JSONL、不在 SessionManager transcript 里，故水合源是 JSONL），让
+    // R11 GAP-23 的压缩重注入不再静默丢活跃计划。未注入 hydrator 时零开销；
+    // 失败不阻断加载。
+    if (this.todoHydrator) {
+      try {
+        // JSONL 历史（tool 轮只落 JSONL，不在 SessionManager transcript 里）；
+        // hydrator 参数全字段可选，{ role, content } 形态直接结构兼容。
+        this.todoHydrator(sessionId, this.loadSessionHistory(sessionId));
+      } catch (err) {
+        asyncErr(`[AgentModelExecutor] Todo hydrate failed for "${sessionId}": ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+    }
+
     // 上下文被重载 → 旧工具结果不再可见，读去重必须重新计代。
     ReadTracker.getInstance().advanceGeneration(sessionId);
 
@@ -1284,6 +1299,30 @@ export class AgentModelExecutor {
   private todoSnapshotProvider: ((sessionId: string) => string | null) | null = null;
   setTodoSnapshotProvider(provider: (sessionId: string) => string | null): void {
     this.todoSnapshotProvider = provider;
+  }
+
+  /**
+   * R19E：会话重载时水合 todo store（hermes `_hydrate_todo_store` 对位）。
+   * TodoStore 实例归工具层所有（apps/server todo-tools.ts 模块 Map，重启即空），
+   * 水合规则（配对信任/上限/revision 门控）已抽成 agent 侧纯函数
+   * `findHydratableTodoResult`（todo-store.ts），server 启动时注入「取最新可信
+   * todo 结果 → restore」回调。会话重载（含续跑）执行后，压缩重注入
+   * （R11 GAP-23）不再因 store 为空而静默丢活跃计划。未注入时零开销。
+   */
+  private todoHydrator: ((sessionId: string, history: ReadonlyArray<{ role?: string; content?: string | null; tool_calls?: Array<{ id?: string; type?: string; function?: { name?: string } }>; tool_call_id?: string; name?: string }>) => void) | null = null;
+  setTodoHydrator(hydrator: NonNullable<AgentModelExecutor["todoHydrator"]> | null): void {
+    this.todoHydrator = hydrator;
+  }
+
+  /**
+   * R19E：会话清理钩子（DELETE /api/sessions 与 retention 自动删除在
+   * clearChatHistory 之外补一次工具层会话资源清理——此前 todo-tools 的
+   * 模块 Map 只有 clearTodoStore 导出、全仓零调用，每个碰过的 sessionId
+   * 的 TodoStore 泄漏到进程终身）。未注入时零开销。
+   */
+  private sessionCleanupHooks: Array<(sessionId: string) => void> = [];
+  addSessionCleanupHook(hook: (sessionId: string) => void): void {
+    this.sessionCleanupHooks.push(hook);
   }
 
   /**
@@ -2175,6 +2214,11 @@ export class AgentModelExecutor {
       this._tailMemoryCache.delete(sessionId);
       this._bootstrapPrefixBySession.delete(sessionId);
       this._chainContextBySession.delete(sessionId);
+      // R19E：工具层会话资源清理钩子（todo-tools 模块 Map 的 clearTodoStore——
+      // 此前全仓零调用，每个碰过的 sessionId 泄漏一个 TodoStore 到进程终身）
+      for (const hook of this.sessionCleanupHooks) {
+        try { hook(sessionId); } catch { /* 单个钩子失败不影响其余清理 */ }
+      }
     } else {
       this.conversationHistory.clear();
       this.sequentialThinkingHistory.clear();
@@ -5002,6 +5046,17 @@ export class AgentModelExecutor {
     this.sessionAbortControllers.delete(sessionId);
     asyncLog(`[AgentModelExecutor] Abort signal fired for session "${sessionId}"\n`);
     return true;
+  }
+
+  /**
+   * R19E：会话是否有在途 chat（hermes mutation-guard 最小切片——live lease 上
+   * 拒绝破坏性会话操作）。读 sessionAbortControllers：chat 开始时注册、
+   * 结束时清除，故「有 controller ≈ 有在途 turn」。删除/retention 命中在途
+   * 会话时：DELETE 路由 409，retention 跳过本轮——避免删目录后在途 turn 的
+   * appendTurn 落 ENOENT/幽灵复活。
+   */
+  isSessionBusy(sessionId: string): boolean {
+    return this.sessionAbortControllers.has(sessionId);
   }
 
   /**

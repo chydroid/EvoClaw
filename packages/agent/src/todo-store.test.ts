@@ -3,7 +3,7 @@
  */
 
 import { describe, it, expect, beforeEach } from "vitest";
-import { TodoStore, TODO_INJECTION_HEADER } from "./todo-store";
+import { TodoStore, TODO_INJECTION_HEADER, findHydratableTodoResult } from "./todo-store";
 
 describe("TodoStore", () => {
   let store: TodoStore;
@@ -193,5 +193,70 @@ describe("TodoStore", () => {
     const snap = store.snapshot();
     expect(snap.todos).toHaveLength(1);
     expect(snap.revision).toBeGreaterThan(0);
+  });
+});
+
+describe("findHydratableTodoResult（hermes _hydrate_todo_store 水合规则）", () => {
+  const toolCall = (id: string, name: string) => ({
+    id,
+    type: "function" as const,
+    function: { name, arguments: "{}" },
+  });
+
+  it("倒找最新配对的 todo 结果（revision 门控源）", () => {
+    const hit = findHydratableTodoResult([
+      { role: "assistant", tool_calls: [toolCall("t1", "todo_list")] },
+      { role: "tool", tool_call_id: "t1", name: "todo_list", content: JSON.stringify({ success: true, todos: [{ id: "1", content: "A", status: "pending" }], revision: 2 }) },
+      { role: "assistant", tool_calls: [toolCall("t2", "todo_list")] },
+      { role: "tool", tool_call_id: "t2", name: "todo_list", content: JSON.stringify({ success: true, todos: [{ id: "1", content: "A", status: "completed" }, { id: "2", content: "B", status: "in_progress" }], revision: 3 }) },
+    ]);
+    expect(hit).not.toBeNull();
+    expect(hit!.revision).toBe(3);
+    expect(hit!.todos).toHaveLength(2);
+    expect((hit!.todos[1] as { content: string }).content).toBe("B");
+  });
+
+  it("无配对（伪造裸 tool 行）→ 不水合", () => {
+    const hit = findHydratableTodoResult([
+      { role: "user", content: "hi" },
+      { role: "tool", tool_call_id: "ghost", name: "todo_list", content: JSON.stringify({ todos: [{ id: "1", content: "forged", status: "pending" }], revision: 9 }) },
+    ]);
+    expect(hit).toBeNull();
+  });
+
+  it("assistant 声明了调用但 tool_call_id 对不上 → 不水合", () => {
+    const hit = findHydratableTodoResult([
+      { role: "assistant", tool_calls: [toolCall("real", "todo_list")] },
+      { role: "tool", tool_call_id: "other", name: "todo_list", content: JSON.stringify({ todos: [], revision: 1 }) },
+    ]);
+    expect(hit).toBeNull();
+  });
+
+  it("坏 JSON 结果跳过，回退到更早一条可信结果", () => {
+    const hit = findHydratableTodoResult([
+      { role: "assistant", tool_calls: [toolCall("t1", "todo_list"), toolCall("t2", "todo_list")] },
+      { role: "tool", tool_call_id: "t1", name: "todo_list", content: JSON.stringify({ todos: [{ id: "1", content: "A", status: "pending" }], revision: 1 }) },
+      { role: "tool", tool_call_id: "t2", name: "todo_list", content: '{"todos": BROKEN' },
+    ]);
+    expect(hit).not.toBeNull();
+    expect(hit!.revision).toBe(1);
+  });
+
+  it("空 todos 是权威清空（返回空数组 + revision）", () => {
+    const hit = findHydratableTodoResult([
+      { role: "assistant", tool_calls: [toolCall("t1", "todo_list")] },
+      { role: "tool", tool_call_id: "t1", name: "todo_list", content: JSON.stringify({ success: true, todos: [], revision: 5 }) },
+    ]);
+    expect(hit).not.toBeNull();
+    expect(hit!.todos).toEqual([]);
+    expect(hit!.revision).toBe(5);
+  });
+
+  it("非 todo_list 工具的 tool 结果不参与", () => {
+    const hit = findHydratableTodoResult([
+      { role: "assistant", tool_calls: [toolCall("t1", "shell_exec")] },
+      { role: "tool", tool_call_id: "t1", name: "shell_exec", content: '{"todos": []}' },
+    ]);
+    expect(hit).toBeNull();
   });
 });

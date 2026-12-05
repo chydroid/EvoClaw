@@ -9,6 +9,7 @@ import type { PlaywrightBrowser } from "@evoclaw/infrastructure";
 import type { ReportGenerator } from "@evoclaw/reporting";
 import type { ReportData } from "@evoclaw/reporting";
 import path from "path";
+import { buildCronAgentPrompt, cronFailureEvidence, isCronSilentRun } from "./cron-agent-verdict";
 
 /**
  * Scheduler 复合工具 — 原 scheduler_create/list/update/delete/execute/history 六个工具
@@ -116,7 +117,8 @@ export function registerSchedulerTools(
     const runSessionId = `sched-${task.id}-${Date.now()}`;
     let result: { reply: string; durableTaskId?: string };
     try {
-      result = await executor.chat(prompt, {
+      // R19C：注入 cron 判定指令（递归门禁/失败标记/静默 token，字节稳定不破坏缓存）
+      result = await executor.chat(buildCronAgentPrompt(prompt), {
         sessionId: runSessionId,
         agentId: "default",
         channel: "scheduler",
@@ -130,14 +132,29 @@ export function registerSchedulerTools(
       throw err;
     }
     const reply = String(result.reply ?? "").slice(0, 2000);
+    // R19C：[CRON_FAILURE] 判定——agent 明示失败时不得走成功路径（假成功会
+    // 让失败阶梯/DLQ/学习闭环全失效，与 v39「自述未完成却标 completed」同类）。
+    // 抛出后 ScheduleManager 记 task_failed + 失败阶梯；消息前缀保证
+    // isTransientRunError 不误判为网络瞬态（不 arm 5/15/30min 阶梯）。
+    const failureEvidence = cronFailureEvidence(reply);
+    const silent = isCronSilentRun(reply);
     publish("scheduler.agent_prompt_result", {
-      taskId: task.id, sessionId: runSessionId, reply, durableTaskId: result.durableTaskId,
+      taskId: task.id, sessionId: runSessionId, reply,
+      durableTaskId: result.durableTaskId, silent,
     });
+    if (failureEvidence !== null) {
+      publish("scheduler.agent_prompt_result", {
+        taskId: task.id, sessionId: runSessionId, failed: true, evidence: failureEvidence,
+      });
+      throw new Error(`[CRON_FAILURE] ${failureEvidence}`);
+    }
     if (result.durableTaskId) {
       // 后台续跑：会话转入 durable runner，终态经 /api/durable-tasks 可查
       return { durableTaskId: result.durableTaskId };
     }
-    return { reply };
+    // R19C：silent 透传到 task_completed 事件（学习闭环据此跳过静默 tick）。
+    // 只在判定为真时带标记——正常回复保持旧返回形态（零字段漂移）。
+    return silent ? { reply, silent: true } : { reply };
   };
 
   sched.registerHandler("custom", async (task: ScheduledTask) => runPromptTask(task));

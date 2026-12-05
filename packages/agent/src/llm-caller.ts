@@ -157,7 +157,8 @@ import { maybePrepareCompaction } from "./prepared-compaction";
 import { captureUsageAnchor } from "./usage-anchor";
 import { ReadTracker } from "./read-tracker";
 import { applyAnthropicCacheControl } from "./prompt-cache";
-import { sanitizeApiMessages, type SanitizableMessage } from "./api-message-sanitizer";
+import { normalizeFinishReason } from "./finish-reason";
+import { sanitizeApiMessages, parseToolCallArguments, type SanitizableMessage } from "./api-message-sanitizer";
 import { getCurrentLlmCallScope, runWithLlmCallScope } from "./llm-call-scope";
 import { dumpFailedApiRequest } from "./request-dump";
 import { normalizeUsage } from "./usage-pricing";
@@ -4224,9 +4225,10 @@ export async function parseStreamingResponse(
                 }
                 const stopReason = chunk.delta?.stop_reason;
                 if (stopReason) {
-                  // Anthropic 的 max_tokens 截断映射为 finishReason "length"
-                  // （流式恢复按 finishReason === "length" 判断截断）
-                  finishReason = stopReason === "max_tokens" ? "length" : stopReason;
+                  // R19A：与 OpenAI 兼容路径同一归一器（单一所有者
+                  // finish-reason.ts）——Anthropic 的 max_tokens → "length"
+                  // 语义由别名表覆盖，其余 stop_reason 原样透传（行为不变）。
+                  finishReason = String(normalizeFinishReason(stopReason));
                 }
                 break;
               }
@@ -4264,8 +4266,12 @@ export async function parseStreamingResponse(
             streamUsageDetails = chunk.usage;
           }
           // fix-4: 捕获 finish_reason（用于流式恢复判断 length 截断）
+          // R19A：wire 值就地归一（Gemini 前缀兼容网关的大写 MAX_TOKENS/STOP、
+          // 旧拼写 function_call、Poolside 整数 reason）——不归一则下方
+          // `=== "length"` 对这些网关恒 false，截断恢复链静默失效（hermes
+          // normalize_finish_reason 同款契约，单一所有者在本收口点）。
           if (choice?.finish_reason) {
-            finishReason = choice.finish_reason;
+            finishReason = String(normalizeFinishReason(choice.finish_reason));
           }
 
           if (!choice?.delta) continue;
@@ -4977,7 +4983,8 @@ const response = await nativeFetch(apiURL, {
       // 原始 usage 透传：normalizeUsage 由此提取 cache_read_input_tokens /
       // prompt_tokens_details.cached_tokens（provider 侧缓存命中真值）。
       usageDetails: data.usage ?? undefined,
-      truncatedByLength: data.choices?.[0]?.finish_reason === "length",
+      // R19A：wire 值就地归一（同流式路径；非流式响应同样经兼容网关）
+      truncatedByLength: normalizeFinishReason(data.choices?.[0]?.finish_reason) === "length",
       runawayDetected: false,
     };
   } catch (err: unknown) {
@@ -7058,7 +7065,17 @@ if (deps.contextPruningManager && !prunerNoop) {
               );
               continue;
             }
-            // 有工具调用：先执行工具（下方主流程），截断的正文仍记 finalReply
+            // 有工具调用：先执行工具（下方主流程），截断的正文仍记 finalReply。
+            // ★ R19D（hermes turn_iteration_prep 的 boosted_output_cap 触发点）：
+            //   正常完成但 length 截断且工具调用已完整 → 下一轮同 prompt 大概率
+            //   再次截断。递增 truncated_tool_call 计数（与流中断路径共享同一
+            //   计数器，resetTurn 每 chat 清零）→ 下一轮 callProvider 按
+            //   getMaxTokensBoost() 指数放大 max_tokens（2→4→8… 上限 32×），
+            //   给续写/工具调用留足一次写完的空间。
+            getStreamingRecoveryManager().noteTruncatedToolCall();
+            asyncLog(
+              `[AgentModelExecutor] Length-truncated tool-call round — will boost max_tokens ×${getStreamingRecoveryManager().getMaxTokensBoost()} next round (R19D)\n`,
+            );
           } else {
             // abort_*：软中止——把 partial 内容与用户文案一并收尾。
             process.stderr.write(
@@ -8048,16 +8065,19 @@ if (deps.contextPruningManager && !prunerNoop) {
           const toolEntry = deps.registeredTools.get(toolName);
 
           taskStatusTracker.set(sessionId, "tool_calling", `正在执行: ${toolName}...`, 50 + Math.floor((toolCalls.indexOf(tc) / toolCalls.length) * 20));
-          let args: Record<string, unknown> = {};
-          try { args = JSON.parse(tc.function.arguments || "{}"); } catch (parseErr) {
-            process.stderr.write(`[LLMCaller] Failed to parse tool arguments for ${toolName}: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}\n`);
-            args = { _parseError: true, _rawArguments: tc.function.arguments?.slice(0, 200) };
-          }
-          // ★ R12：参数 JSON 解析失败（多为输出截断/转义错误）时立即返回可诊断
-          //   的错误。旧逻辑带着 `_parseError` 继续走参数校验，最终报
-          //   "Missing required parameter ..."——把「JSON 坏了」误报成「没给参数」，
-          //   模型于是换着方法重发同一段坏 JSON，浪费多轮。
+          // R19B：入站参数解析收口（api-message-sanitizer.parseToolCallArguments）——
+          // 严格解析失败先过 repairToolCallArguments 修复管线（hermes 执行侧同款
+          // 接线：conversation_loop 对**当前调用**也做 _repair_tool_call_arguments）。
+          // 此前坏 JSON 直接走 malformed_tool_arguments 白烧一轮重试：截断/尾逗号/
+          // 裸控制字符/过度转义这几类高频形态其实都修得回来。真不可修复时保留
+          // `_parseError` 标记走下方 R12 诊断分支（不掩盖归因）。
+          let args: Record<string, unknown> = parseToolCallArguments(tc.function.arguments);
+          // R12/R19B：原串坏 JSON 且修复管线也救不回来 → parseToolCallArguments
+          // 保留 `_parseError` 标记。旧逻辑带着标记继续走参数校验会误报
+          // "Missing required parameter ..."，模型于是换着方法重发同一段坏
+          // JSON，浪费多轮——现在直接返回可诊断的 malformed_tool_arguments。
           if (args._parseError === true) {
+            process.stderr.write(`[LLMCaller] Unrepairable tool arguments for ${toolName} (R19B repair exhausted)\n`);
             return {
               role: "tool",
               tool_call_id: tc.id,
@@ -9301,8 +9321,10 @@ if (deps.contextPruningManager && !prunerNoop) {
           });
           const batch = await executor.execute(
             parallelCalls.map((tc) => {
-              let parsedArgs: Record<string, unknown> = {};
-              try { parsedArgs = JSON.parse(tc.function.arguments || "{}"); } catch { /* 保持空对象；执行器内部会再解析 */ }
+              // R19B：与顺序路径同口径——统一走 parseToolCallArguments
+              // （严格解析失败先过修复管线；坏 JSON 留 _parseError 标记由
+              // executeSingleToolCall 的 R12 诊断分支归因）。
+              const parsedArgs = parseToolCallArguments(tc.function.arguments);
               return { id: tc.id, name: tc.function.name, args: parsedArgs };
             }),
             async (tool) => {

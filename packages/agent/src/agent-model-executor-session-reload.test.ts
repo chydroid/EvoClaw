@@ -79,4 +79,21 @@ describe("reloadSessionHistory — 重载即前进读代际", () => {
     }).reloadSessionHistory("default", "s1", false);
     expect(spy).not.toHaveBeenCalled();
   });
+
+  it("R19E：重载触发 todo 水合钩子（JSONL 历史可达；未注入时零开销）", async () => {
+    const hydrateCalls: Array<{ sessionId: string; len: number }> = [];
+    executor.setTodoHydrator((sessionId, history) => {
+      hydrateCalls.push({ sessionId, len: history.length });
+    });
+    executor.setSessionManager(fakeSessionManager([
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "ok" },
+    ]) as never);
+    await (executor as unknown as {
+      reloadSessionHistory: (a: string, s: string, r: boolean) => Promise<void>;
+    }).reloadSessionHistory("default", "s1", false);
+    // 钩子必须被触发（拿到 JSONL 历史，此处 executor 未开 sessionPersistence → 空）
+    expect(hydrateCalls.length).toBe(1);
+    expect(hydrateCalls[0].sessionId).toBe("s1");
+  });
 });

@@ -3,6 +3,7 @@ import {
   sanitizeApiMessages,
   coerceToolName,
   repairToolCallArguments,
+  parseToolCallArguments,
   rebalanceJsonClosers,
   INTERRUPTED_PLACEHOLDER,
   UNAVAILABLE_RESULT_PLACEHOLDER,
@@ -403,5 +404,84 @@ describe("sanitizeApiMessages > 端到端", () => {
       }
       expect(m.content === null || m.content === undefined).toBe(false);
     }
+  });
+});
+
+// ═══════════════════════════════════════════════════════════
+// R19B：入站工具参数解析收口（parseToolCallArguments）
+// ═══════════════════════════════════════════════════════════
+
+describe("parseToolCallArguments（R19B 入站修复管线）", () => {
+  it("合法 JSON 原样解析（零成本路径）", () => {
+    expect(parseToolCallArguments('{"path": "a.txt", "n": 3}')).toEqual({ path: "a.txt", n: 3 });
+    expect(parseToolCallArguments(undefined)).toEqual({});
+    expect(parseToolCallArguments("  ")).toEqual({});
+  });
+
+  it("截断结构修复后执行（不再白烧 malformed_tool_arguments 重试）", () => {
+    // 高频形态：输出在**结构**中途被截断（缺右括号）——修复管线按栈序补闭合
+    const r = parseToolCallArguments('{"a": 1, "b": {"c": 2');
+    expect(r).toEqual({ a: 1, b: { c: 2 } });
+  });
+
+  it("截断在**字符串**中间 → 不可猜测，归一 + 保留 _parseError（hermes 同款语义）", () => {
+    // rebalance 遇「结尾在未闭合字符串内」返回 null（内容不可恢复，不得猜测）
+    const r = parseToolCallArguments('{"prompt": "写一个简单');
+    expect(r._parseError).toBe(true);
+  });
+
+  it("裸控制字符（llama.cpp 风格）转义后解析", () => {
+    const r = parseToolCallArguments('{"cmd": "echo a\\nb"}'.replace("\\n", "\n"));
+    expect(r).toEqual({ cmd: "echo a\nb" });
+  });
+
+  it("尾逗号 / 多余右括号修复", () => {
+    expect(parseToolCallArguments('{"a": 1, "b": 2,}')).toEqual({ a: 1, b: 2 });
+    expect(parseToolCallArguments('{"a": 1}}')).toEqual({ a: 1 });
+  });
+
+  it("真不可修复 → 保留 _parseError 标记（R12 诊断分支可达）", () => {
+    const r = parseToolCallArguments("}{][garbage-not-json");
+    expect(r._parseError).toBe(true);
+    expect(String(r._rawArguments)).toContain("garbage-not-json");
+  });
+
+  it("合法但非对象（数组/数字）→ 归一空对象", () => {
+    expect(parseToolCallArguments("[1,2,3]")).toEqual({});
+    expect(parseToolCallArguments("42")).toEqual({});
+  });
+});
+
+// ═══════════════════════════════════════════════════════════
+// R19F：孤立 surrogate 出站清洗（对标 hermes _sanitize_surrogates）
+// ═══════════════════════════════════════════════════════════
+
+describe("sanitizeApiMessages > 孤立 surrogate 清洗（pass 9）", () => {
+  it("content 里的孤立高半区 → U+FFFD，合法 emoji pair 不动", () => {
+    const out = sanitizeApiMessages([
+      user("坏" + "\ud800" + "尾"), // 孤立高半区
+    ]);
+    const content = String(out[0].content);
+    expect(content).toContain("�");
+    expect(content).not.toContain("\ud800");
+    // 合法 emoji（surrogate pair）不被破坏
+    const emoji = sanitizeApiMessages([user("ok \u{1F600}")]);
+    expect(String(emoji[0].content)).toContain("\u{1F600}");
+  });
+
+  it("tool_call_id / name 里的孤立低半区被替换", () => {
+    const out = sanitizeApiMessages([
+      assistant(null, [
+        { id: "tc\uDC00x", type: "function", function: { name: "ok_name", arguments: "{}" } },
+      ]),
+    ]);
+    const tc = (out[0].tool_calls as Array<Record<string, unknown>>)[0];
+    expect(String(tc.id)).toContain("�");
+    expect(String(tc.id)).not.toContain("\uDC00");
+  });
+
+  it("干净消息引用不变（缓存字节稳定）", () => {
+    const clean = [user("plain ascii"), assistant("also clean")];
+    expect(sanitizeApiMessages(clean)).toBe(clean);
   });
 });

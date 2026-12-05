@@ -946,15 +946,30 @@ export class ScheduleManager {
 
         this.recordResult(task, result);
 
+        // R19C：透传 agent_prompt 的 silent 判定（handler 输出 { reply, silent }）——
+        // 学习闭环（task_completed → rememberCronRun）据此跳过静默 tick，
+        // 对齐 hermes「[SILENT]/blank response — try an older archive」。
+        const outputObj = output && typeof output === "object" ? output as { silent?: unknown } : null;
         await this.eventBus.publish(
           "scheduler.task_completed",
-          { taskId: task.id, name: task.name, duration: result.duration },
+          {
+            taskId: task.id, name: task.name, duration: result.duration,
+            ...(outputObj?.silent === true ? { silent: true } : {}),
+          },
           "schedule-manager"
         );
 
         return result;
       } catch (err) {
         lastError = err instanceof Error ? err : new Error(String(err));
+
+        // R19C：agent 明示失败（[CRON_FAILURE] 判定族，前缀由 cron-agent-verdict 抛出）
+        // 是**终局裁决**——agent 已判断任务失败，盲目重跑 3 次只会重复同一失败并
+        // 烧掉迭代预算（hermes 同款：declared failure 不走网络瞬态阶梯）。
+        // 直接跳出重试环，走下方 failed 台账/事件。
+        if (lastError.message.startsWith("[CRON_FAILURE]")) {
+          break;
+        }
 
         await this.eventBus.publish(
           "scheduler.task_retry",

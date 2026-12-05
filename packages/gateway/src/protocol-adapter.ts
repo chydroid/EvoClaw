@@ -5978,6 +5978,15 @@ export class ProtocolAdapter {
           return;
         }
 
+        // R19E：live-lease 守卫（hermes mutation-guard 最小切片）——会话有在途
+        // chat 时拒绝删除。删目录后在途 turn 的 appendTurn 落 ENOENT / 幽灵
+        // 复活目录，且持久化层（JSONL）与会话目录是两棵不同树，删除不干净。
+        const busyExecutor = this.registry.resolveService<{ isSessionBusy?(sessionId: string): boolean; clearChatHistory(sessionId?: string): void }>("agentModelExecutor");
+        if (busyExecutor?.isSessionBusy?.(sessionId)) {
+          res.status(409).json({ success: false, busy: true, error: "Session has an in-flight turn; abort it first (POST /api/chat/cancel)." });
+          return;
+        }
+
         // 使用异步版本避免 sleepSync 阻塞事件循环
         const success = await sessionManager.deleteSessionAsync(agentId, sessionId);
         if (success) {
@@ -8789,7 +8798,7 @@ export class ProtocolAdapter {
         const now = Date.now();
         const maxAgeMs = (this.retentionPolicy.maxAgeDays || 30) * 86400000;
         const maxInactiveMs = (this.retentionPolicy.maxInactiveDays || 7) * 86400000;
-        const executor = this.registry.resolveService<{ clearChatHistory(sessionId?: string): void }>("agentModelExecutor");
+        const executor = this.registry.resolveService<{ isSessionBusy?(sessionId: string): boolean; clearChatHistory(sessionId?: string): void }>("agentModelExecutor");
         const agents: string[] = sessionManager.listAgents?.() || [];
         for (const agentId of agents) {
           const agentSessions: any[] = sessionManager.listSessions?.(agentId) || [];
@@ -8806,6 +8815,9 @@ export class ProtocolAdapter {
             const stale = now - lastActive > maxInactiveMs || now - created > maxAgeMs;
             if (!stale || this.retentionPolicy.enabled === false) continue;
             const sid = s.sessionId || s.id;
+            // R19E：live-lease 守卫（同 DELETE 路由）——在途会话本轮跳过，
+            // 等 turn 结束下轮再清（retention 是周期任务，错过无害）。
+            if (sid && executor?.isSessionBusy?.(sid)) continue;
             let deleted = false;
             // SessionManager 的真实签名是 deleteSessionAsync(agentId, sessionId)——
             // 旧实现单参调用会让 agentId 位拿到 sessionId、sessionId 位 undefined → 空操作。

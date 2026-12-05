@@ -357,6 +357,22 @@ export class StreamingRecoveryManager {
   }
 
   /**
+   * 记录一次「length 截断且带工具调用」的响应（hermes turn_iteration_prep 的
+   * `boosted_output_cap` 触发点）：正常完成（非流中断）但 finish_reason=length、
+   * 工具调用已完整时，下一轮大概率再次被截断——递增同一 `truncated_tool_call`
+   * 计数，让 `getMaxTokensBoost()` 在下一轮指数放大 max_tokens。
+   *
+   * 流中断路径（`recover()` 策略 2）已有自己的计数递增；此处补的是**干净完成**
+   * 路径（主循环 checkTruncation continue 分支）。两路共享同一计数器，
+   * `resetTurn()` 统一清零（每 chat 开始），故不会跨 turn 累积。
+   */
+  noteTruncatedToolCall(): void {
+    const key = "truncated_tool_call";
+    const count = this.retryCounters.get(key) ?? 0;
+    this.retryCounters.set(key, count + 1);
+  }
+
+  /**
    * 更新配置。
    */
   updateConfig(config: Partial<StreamingRecoveryConfig>): void {

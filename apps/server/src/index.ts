@@ -54,7 +54,7 @@ import { ReportGenerator } from "@evoclaw/reporting";
 import type { ReportData, ReportSection } from "@evoclaw/reporting";
 import { TaskClassifier, SkillOrchestrator } from "@evoclaw/intelligence";
 import { SecurityMiddleware } from "@evoclaw/security";
-import { CopilotRouter, CredentialPool, A2AClient, A2AServer, EvalRunner, BUILTIN_EVAL_CASES, PromptRegistry, registerBuiltinPromptTemplates, destroyHttpAgents } from "@evoclaw/agent";
+import { CopilotRouter, CredentialPool, A2AClient, A2AServer, EvalRunner, BUILTIN_EVAL_CASES, PromptRegistry, registerBuiltinPromptTemplates, destroyHttpAgents, findHydratableTodoResult } from "@evoclaw/agent";
 import { SkillIndex } from "@evoclaw/skills";
 import {
   registerFileTools,
@@ -81,6 +81,7 @@ import {
   registerVerifyTools,
   registerTodoTools,
   getTodoStore,
+  clearTodoStore,
   registerDelegateTools,
   registerBrowserCompletionTools,
 } from "./tools";
@@ -459,8 +460,11 @@ export class EvoClawServer {
     // 生产主力 ScheduleManager 的事件上：task_completed/task_failed → rememberCronRun
     // （运行间学习）；task_failed 另广播 TASK_FAILED（EvolutionEngine 学习通道）。
     // failure_streak_review 经 WebhookManager 默认事件表出站（批次②投递闭环）。
-    this.eventBus.subscribe("scheduler.task_completed", async (event: { data?: { taskId?: string; name?: string; duration?: number } }) => {
+    this.eventBus.subscribe("scheduler.task_completed", async (event: { data?: { taskId?: string; name?: string; duration?: number; silent?: boolean } }) => {
       const d = event?.data ?? {};
+      // R19C：静默 tick（agent_prompt 的 [SILENT] 判定）不进学习闭环——
+      // 无实质输出的空转沉淀成记忆只会稀释「运行间学习」信号（hermes 同款）。
+      if (d.silent === true) return;
       void this.memoryHub
         .rememberCronRun({
           jobId: d.taskId ?? "",
@@ -2547,6 +2551,23 @@ export class EvoClawServer {
       } catch {
         return null;
       }
+    });
+    // R19E：会话重载/重启后水合 todo store（hermes `_hydrate_todo_store`）——
+    // 模块 Map 重启即空，此前压缩重注入（R11 GAP-23）静默丢活跃计划。
+    // revision 门控：历史携带的 revision 必须严格大于当前 store 的 revision
+    // 才 restore（空 todos = 权威清空），避免旧水合盖住进程内新写入。
+    this.agentModelExecutor.setTodoHydrator((sessionId: string, history: ReadonlyArray<{ role?: string; content?: string | null; tool_calls?: Array<{ id?: string; type?: string; function?: { name?: string } }>; tool_call_id?: string; name?: string }>) => {
+      const hit = findHydratableTodoResult(history);
+      if (!hit) return;
+      const store = getTodoStore(sessionId);
+      if (hit.revision > store.snapshot().revision) {
+        store.restore(hit.todos, hit.revision);
+      }
+    });
+    // R19E：clearTodoStore 死码接线——会话删除/retention 清理（clearChatHistory
+    // 会话分支）时同步清工具层 TodoStore，根除每 sessionId 一个的 Map 泄漏。
+    this.agentModelExecutor.addSessionCleanupHook((sessionId) => {
+      clearTodoStore(sessionId);
     });
   }
 
