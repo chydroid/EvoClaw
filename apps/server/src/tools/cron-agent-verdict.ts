@@ -56,3 +56,49 @@ export function cronFailureEvidence(reply: string | null | undefined): string | 
 export function isCronSilentRun(reply: string | null | undefined): boolean {
   return isAutonomousSilenceResponse(reply ?? "");
 }
+
+/**
+ * R20D（hermes `cron/scheduler_bookkeeping.py::fail_empty_response` 同判）：
+ * agent_prompt 运行「成功」但回复空白（模型错误/超时/配置问题）时不得记
+ * completed——空转被台账记成成功后，失败阶梯/DLQ/学习闭环全失效，
+ * 投递侧也拿到空内容。
+ * @returns 空回复失败原因文案；非空白返回 null（调用方走正常判定序）
+ */
+export function cronEmptyResponseEvidence(reply: string | null | undefined): string | null {
+  if (String(reply ?? "").trim()) return null;
+  return "Agent completed but produced empty response (model error, timeout, or misconfiguration)";
+}
+
+/**
+ * R20B（hermes `cron/scheduler_turn_verdict.py::refused_turn_error` 同判）：
+ * agent_prompt cron 运行里 **每一次工具调用都在执行前被拒绝**（护栏/审批/
+ * 插件/熔断/循环守卫）时的失败判定——「模型确实干了活但一个都没做成」
+ * 必须记 failed，不能走成功路径（同 R19C 假成功同类）。
+ *
+ * 语义（hermes refused_turn_error 逐条对齐）：
+ *  - [CRON_FAILURE] 首行标记（cronFailureEvidence）优先——agent 自己已经
+ *    报过失败，refused 判定让位（返回 null）；
+ *  - 需要 attempted > 0 **且** refused === attempted（全拒）；
+ *  - 台账字段由 llm-caller（R20B）经 executor.chat 返回值透传，仅当
+ *    attempted > 0 时存在——无工具调用的运行不产生判定。
+ *
+ * @param result executor.chat 返回值（带 R20B 工具台账可选字段）
+ * @param reply  截断后的 agent 回复（供 cronFailureEvidence 让位判断）
+ * @returns 全拒失败原因文案；非全拒/无台账返回 null（调用方走正常判定序）
+ */
+export function cronAllToolsRefused(
+  result: { toolCallsAttempted?: number; toolCallsRefused?: number; toolCallsRefusedNames?: string[] },
+  reply: string | null | undefined
+): string | null {
+  if (cronFailureEvidence(reply) !== null) return null;
+  const attempted = result.toolCallsAttempted;
+  const refused = result.toolCallsRefused;
+  if (typeof attempted !== "number" || attempted <= 0) return null;
+  if (typeof refused !== "number" || refused < attempted) return null;
+  const names = (result.toolCallsRefusedNames ?? []).slice(0, 5);
+  return (
+    names.length > 0
+      ? `Every tool call in this run was refused before it ran (by a plugin, guardrail, scope, terminal guard or approval policy; tools: ${names.join(", ")}); no work was done.`
+      : "Every tool call in this run was refused before it ran (by a plugin, guardrail, scope, terminal guard or approval policy); no work was done."
+  );
+}

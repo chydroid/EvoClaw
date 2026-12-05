@@ -74,6 +74,25 @@ export type {
   SqliteDatabaseLike,
 } from "./run-log-store";
 
+// cron monitor hash 抑制门（对标 hermes cron/monitor.py，R20）
+// 带 monitorScript/monitorUrl 源的 agent_prompt 任务：源先跑、精确字节 SHA-256
+// 与上次触发 agent 的 tick 比对，不变 → 抑制 agent run（silent no_change 台账）
+export {
+  evaluateMonitorChange,
+  checkMonitorChange,
+  hashMonitorOutput,
+  buildMonitorDiff,
+  monitorSourceError,
+  hasMonitorSource,
+  MONITOR_MAX_DIFF_CHARS,
+  MONITOR_MAX_OUTPUT_CHARS,
+} from "./cron-monitor";
+export type {
+  MonitorState,
+  MonitorTaskView,
+  MonitorOutcome,
+} from "./cron-monitor";
+
 // SchedulerExecutionStore — ScheduleManager（生产主力）的 SQLite 执行台账（投递闭环）
 //   对标 hermes cron/executions.py：给「任务跑过没有、结果如何」一个跨重启可审计答案
 //   ScheduleManager.getExecutionHistory 优先读它；未注入时回退内存历史

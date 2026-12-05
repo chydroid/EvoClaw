@@ -1282,6 +1282,16 @@ export interface TryCallLLMResult {
    * 用户就既看不到轨迹、也收不到 done。
    */
   thinkingTrace?: ThinkingStep[];
+  /**
+   * R20B（hermes turn_tool_tally export 语义）：本回合工具调用台账。
+   * attempted = 所有进入执行入口的调用（含解析失败/护栏/审批拒绝）；
+   * refused = 执行前被正向拒绝的调用（护栏高险硬拦/循环守卫/插件 block/
+   * 审批门/熔断）。**仅当 attempted > 0 时随结果下发**（hermes export
+   * 只在有调用时附加字段，保持结果形态稳定）。
+   */
+  toolCallsAttempted?: number;
+  toolCallsRefused?: number;
+  toolCallsRefusedNames?: string[];
 }
 
 export interface CallLLMOnceResult {
@@ -5379,6 +5389,11 @@ export async function tryCallLLM(
   // 「所有模型都未能响应」（工具明明已经跑过了）。
   let totalSuccessfulToolCalls = 0;
   let totalFailedTools: Array<{ name: string; error: string }> = [];
+  // ── R20B 跨 provider 工具拒绝台账（hermes turn_tool_tally export 同判：
+  //   仅当 attempted > 0 时随结果下发；refused 去重名上限 5）──
+  let totalToolCallsAttempted = 0;
+  let totalToolCallsRefused = 0;
+  const totalToolCallsRefusedNames: string[] = [];
 
   // ── 终态失败证据（hermes turn_failure_copy 语义）──
   // 收集最后一次 ClassifiedError 的具体失败原因，供兜底回复说清
@@ -5473,6 +5488,17 @@ export async function tryCallLLM(
     let toolCallsNoneRefusals = 0;
     const failedTools: Array<{ name: string; error: string }> = [];
 
+    // ── R20B（hermes turn_tool_tally / scheduler_turn_verdict 同判语义）：
+    //   本 provider 的工具调用台账——「正向拒绝证据」绑定到尝试发生的这一轮：
+    //   attempted 计所有进入执行入口的调用（含解析失败/护栏/审批拒绝），
+    //   refused 只计**执行前被拒绝**的调用（护栏高险硬拦/循环守卫拒绝/插件
+    //   block/审批 pending/熔断/坏参数）；实际派发给 handler 的调用（即使 handler
+    //   失败/超时）只计 attempted 不计 refused（hermes「Exceptions and unfinished
+    //   calls are attempts, never positive refusals」）。
+    //   全拒判定（refused === attempted > 0）经返回值透传给 cron 判定族。
+    let toolCallsAttempted = 0;
+    let toolCallsRefused = 0;
+    const toolCallsRefusedNames: string[] = [];
     // ── v34 T4：本 provider 中途失败时的进展接力 ──
     // handoffProgress=true 表示「本 provider 在回合中途失败、中途文本不能算最终答复」。
     // 还有下一个候选 → 换人继续；没有 → 走兜底文案（hermes 无 fallback 链时的终态）。
@@ -8045,7 +8071,21 @@ if (deps.contextPruningManager && !prunerNoop) {
 
         // Helper: execute a single tool call and return the result message
         // (extracted from the original for-loop body below)
+        // R20B：拒绝记账 helper——执行前被**政策**拒绝的调用计 refused
+        // （护栏硬拦/循环守卫/插件 block/审批 pending/熔断——hermes
+        // refused_turn_error 的「positive refusal」面）；坏参数/未注册工具
+        // 是模型侧错误不是政策拒绝，只计 attempted（hermes 同款注记：
+        // 「一次坏参数 + 一次被拒」不得误读成全拒）。名字去重最多 5 个。
+        const noteToolRefusal = (name: string): void => {
+          toolCallsRefused++;
+          if (!toolCallsRefusedNames.includes(name) && toolCallsRefusedNames.length < 5) {
+            toolCallsRefusedNames.push(name);
+          }
+        };
         const executeSingleToolCall = async (tc: typeof toolCalls[0]): Promise<{ role: string; tool_call_id: string; name: string; content: string }> => {
+          // R20B：所有进入执行入口的调用计 attempted（解析失败也计——否则
+          // 「一次坏参数 + 一次被拒」会被误读成全拒，hermes 同款注记）。
+          toolCallsAttempted++;
           const toolStartTime = Date.now();
           let toolName = tc.function.name;
           // ★ 2026-11-10（hermes 对齐 G2）：旧名/别名本地修复。
@@ -8078,6 +8118,9 @@ if (deps.contextPruningManager && !prunerNoop) {
           // JSON，浪费多轮——现在直接返回可诊断的 malformed_tool_arguments。
           if (args._parseError === true) {
             process.stderr.write(`[LLMCaller] Unrepairable tool arguments for ${toolName} (R19B repair exhausted)\n`);
+            // R20B：坏参数计 refused（正向拒绝证据：该尝试在执行前被拒，
+            // 诊断结果不会让调用真正跑起来）。
+            noteToolRefusal(toolName);
             return {
               role: "tool",
               tool_call_id: tc.id,
@@ -8216,6 +8259,8 @@ if (deps.contextPruningManager && !prunerNoop) {
               round: round + 1,
             });
             trace.addToolResult(toolName, refusalContent, { round: round + 1, ok: false });
+            // R20B：循环守卫拒绝 = 执行前被拒（正向拒绝证据）。
+            noteToolRefusal(toolName);
             return { role: "tool", tool_call_id: tc.id, name: toolName, content: refusalContent };
           }
 
@@ -8251,6 +8296,9 @@ if (deps.contextPruningManager && !prunerNoop) {
               toolResult = JSON.stringify({ error: `[工具安全拦截] ${toolCheck.reason}` });
               toolErrored = true;
               toolError = toolCheck.reason;
+              // R20B：护栏高险硬拦（HARDLINE）= 执行前被拒。下方 !toolErrored
+              // 守卫使 handler 永不派发，正向拒绝证据在此记账。
+              noteToolRefusal(toolName);
             } else if (toolCheck.passed && toolCheck.requiresApproval) {
               guardrailApproval = true;
               asyncLog(`[AgentModelExecutor] Guardrail approve-action: "${toolName}" routed to HITL approval (${toolCheck.reason})\n`);
@@ -8276,6 +8324,8 @@ if (deps.contextPruningManager && !prunerNoop) {
               //   此前只说 "blocked by a before_tool_call hook" 零信息，模型
               //   完全不知道撞了哪条规则，只能反复试同样参数（v40 story 会话 3 次）。
               const reasonDetail = blockReason ? ` (${blockReason})` : "";
+              // R20B：插件 before_tool_call block/cancel = 执行前被拒。
+              noteToolRefusal(toolName);
               return {
                 role: "tool",
                 tool_call_id: tc.id,
@@ -8356,6 +8406,8 @@ if (deps.contextPruningManager && !prunerNoop) {
             if (deps.approvalDenialBreaker?.isTripped(sessionId)) {
               const breakerState = deps.approvalDenialBreaker.getState(sessionId);
               asyncLog(`[AgentModelExecutor] HITL: breaker tripped for session "${sessionId}" (${breakerState?.consecutive ?? 0} consecutive denials)\n`);
+              // R20B：审批熔断 = 执行前政策性拒绝（未进 handler），计入 refused
+              noteToolRefusal(toolName);
               return {
                 role: "tool",
                 tool_call_id: tc.id,
@@ -8388,6 +8440,8 @@ if (deps.contextPruningManager && !prunerNoop) {
               status: "pending",
             });
             if (!registered) {
+              // R20B：待审批上限 = 执行前政策性拒绝（不注册新审批），计入 refused
+              noteToolRefusal(toolName);
               return {
                 role: "tool",
                 tool_call_id: tc.id,
@@ -8414,6 +8468,8 @@ if (deps.contextPruningManager && !prunerNoop) {
               description: approvalDescription,
               target: toolName,
             });
+            // R20B：pending-approval 返回 = 本轮执行前被审批门拦住（未进 handler），计入 refused
+            noteToolRefusal(toolName);
             return {
               role: "tool",
               tool_call_id: tc.id,
@@ -8473,6 +8529,8 @@ if (deps.contextPruningManager && !prunerNoop) {
 
           // ── Circuit breaker check ──
           if (isToolTripped(toolName)) {
+            // R20B：熔断 = 执行前政策性拒绝（工具被禁用，未进 handler），计入 refused
+            noteToolRefusal(toolName);
             return {
               role: "tool",
               tool_call_id: tc.id,
@@ -10235,6 +10293,21 @@ if (deps.contextPruningManager && !prunerNoop) {
           files: createdFiles,
           // ★ 最终轨迹（此处取值，含完成声明对账等在流式 done 之后写入的条目）
           thinkingTrace: trace.isEmpty ? undefined : trace.toJSON(),
+          // R20B：hermes export 语义——仅当有工具调用时附加台账。
+          // 此处成功返回在本 provider 循环体内（跨 provider 累计尚未执行到），
+          // 因此 = 此前 provider 的累计 + 本 provider 的台账。
+          ...(totalToolCallsAttempted + toolCallsAttempted > 0
+            ? {
+                toolCallsAttempted: totalToolCallsAttempted + toolCallsAttempted,
+                toolCallsRefused: totalToolCallsRefused + toolCallsRefused,
+                toolCallsRefusedNames: [
+                  ...totalToolCallsRefusedNames,
+                  ...toolCallsRefusedNames.filter(
+                    (n) => !totalToolCallsRefusedNames.includes(n)
+                  ),
+                ].slice(0, 5),
+              }
+            : {}),
         };
       }
 
@@ -10276,6 +10349,14 @@ if (deps.contextPruningManager && !prunerNoop) {
     // 都要把本轮的工具统计累加到外层，供兜底回复如实说明。
     totalSuccessfulToolCalls += successfulToolCalls;
     totalFailedTools.push(...failedTools);
+    // R20B：跨 provider 累计工具拒绝台账（hermes turn_tool_tally export 语义）
+    totalToolCallsAttempted += toolCallsAttempted;
+    totalToolCallsRefused += toolCallsRefused;
+    for (const n of toolCallsRefusedNames) {
+      if (!totalToolCallsRefusedNames.includes(n) && totalToolCallsRefusedNames.length < 5) {
+        totalToolCallsRefusedNames.push(n);
+      }
+    }
 
     // 预算耗尽：后续 provider 必然在同一检查点再次超标，直接结束 failover。
     if (sessionBudgetExhausted) {
@@ -10316,6 +10397,15 @@ if (deps.contextPruningManager && !prunerNoop) {
     // 全部 provider 失败时，把最后一次尝试留下的轨迹交付前端 ——
     // 否则用户只看到"所有模型都未能响应"，看不到之前每个模型都做了什么。
     thinkingTrace: lastTraceSnapshot,
+    // R20B：hermes export 语义——仅当有工具调用时附加台账（兜底路径覆盖全
+    // provider 累计，跨 provider 拒绝同样可判全拒）
+    ...(totalToolCallsAttempted > 0
+      ? {
+          toolCallsAttempted: totalToolCallsAttempted,
+          toolCallsRefused: totalToolCallsRefused,
+          toolCallsRefusedNames: totalToolCallsRefusedNames,
+        }
+      : {}),
   };
   // ★ 终态盖码不变式（hermes stamp_failure）：终态失败结果必带
   //   failure_reason + failure_retryable，否则下游只能显示 unknown。

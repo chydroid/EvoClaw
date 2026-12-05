@@ -90,6 +90,12 @@ export interface ScheduledTask {
     attemptsLeft: number;
     exprFingerprint: string;
   };
+  /**
+   * R20A（对标 hermes cron/monitor.py 的 job["monitor_state"]）：monitor hash 抑制门状态。
+   * 仅 agent_prompt/custom（带 monitorScript/monitorUrl 源）任务使用——
+   * hash 不变时抑制 agent run（silent no_change 台账），变了注入 bounded diff。
+   */
+  monitorState?: import("./cron-monitor").MonitorState | null;
 }
 
 /** P7：pendingSlot 超过该时长即视为过期（owner 可能假活/停滞） */
@@ -1169,6 +1175,46 @@ export class ScheduleManager {
   }
 
   private async saveTasks(): Promise<void> {
+    this.saveTasksSync();
+  }
+
+  // ── R20A（hermes cron/monitor.py 状态面）：monitor hash 抑制门的状态与快照 ──
+  // 快照文件：data/scheduler/monitor/<taskId>.txt（上次触发 agent 的输出，供 diff）；
+  // hash 状态：tasks.json 的 task.monitorState（随 saveTasksSync 原子落盘）。
+
+  /** monitor 快照目录（data/scheduler/monitor/）。 */
+  private monitorSnapshotDir(): string {
+    return path.join(this.dataDir, "monitor");
+  }
+
+  /**
+   * 读上次 monitor 输出快照（供 diff）。best-effort：不存在/读失败返回 ""。
+   */
+  readMonitorSnapshot(taskId: string): string {
+    try {
+      const p = path.join(this.monitorSnapshotDir(), `${taskId}.txt`);
+      return fs.existsSync(p) ? fs.readFileSync(p, "utf-8") : "";
+    } catch {
+      return "";
+    }
+  }
+
+  /** 写 monitor 输出快照（原子写；检测时刻即状态边界，agent 跑之前落盘）。 */
+  writeMonitorSnapshot(taskId: string, output: string): void {
+    try {
+      const p = path.join(this.monitorSnapshotDir(), `${taskId}.txt`);
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      atomicWriteFileSync(p, output);
+    } catch (err) {
+      process.stderr.write(`[ScheduleManager] monitor snapshot write failed for "${taskId}": ${err instanceof Error ? err.message : String(err)}\n`);
+    }
+  }
+
+  /** 持久化 monitor hash 状态（null = 清除；随 tasks.json 落盘）。 */
+  setTaskMonitorState(taskId: string, state: import("./cron-monitor").MonitorState | null): void {
+    const task = this.tasks.get(taskId);
+    if (!task) return;
+    task.monitorState = state ?? undefined;
     this.saveTasksSync();
   }
 

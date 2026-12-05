@@ -3,13 +3,26 @@ import { DLQBatchRetry as DLQClass } from "@evoclaw/agent";
 import { getWorkspaceDir, type EventBus, type ServiceRegistry } from "@evoclaw/core";
 import type { EmailClient } from "@evoclaw/email";
 import type { ParsedEmail } from "@evoclaw/email";
-import type { ScheduleManager } from "@evoclaw/scheduler";
-import type { ScheduledTask } from "@evoclaw/scheduler";
+import {
+  evaluateMonitorChange,
+  hasMonitorSource,
+  type MonitorState,
+  type ScheduleManager,
+  type ScheduledTask,
+} from "@evoclaw/scheduler";
 import type { PlaywrightBrowser } from "@evoclaw/infrastructure";
 import type { ReportGenerator } from "@evoclaw/reporting";
 import type { ReportData } from "@evoclaw/reporting";
 import path from "path";
-import { buildCronAgentPrompt, cronFailureEvidence, isCronSilentRun } from "./cron-agent-verdict";
+import {
+  buildCronAgentPrompt,
+  cronAllToolsRefused,
+  cronEmptyResponseEvidence,
+  cronFailureEvidence,
+  isCronSilentRun,
+} from "./cron-agent-verdict";
+import { runMonitorSource } from "./cron-monitor-source";
+import { isSchedulerCommandBlocked } from "./scheduler-shell-safety";
 
 /**
  * Scheduler 复合工具 — 原 scheduler_create/list/update/delete/execute/history 六个工具
@@ -115,10 +128,51 @@ export function registerSchedulerTools(
       return;
     }
     const runSessionId = `sched-${task.id}-${Date.now()}`;
-    let result: { reply: string; durableTaskId?: string };
+
+    // ── R20A（hermes cron/monitor.py `_apply_monitor_gate` 同判）：monitor hash 抑制门。
+    // 带 monitorScript/monitorUrl 源的任务：源先跑（**先于一切 agent 机制**），
+    // 精确字节 SHA-256 与上次触发 agent 的 tick 比对：
+    //   - 不变 → 抑制 agent run（silent no_change 台账，零 LLM 成本；ScheduleManager
+    //     既有 silent 透传 + 学习闭环跳过静默 tick 直接复用，零调度器改动）
+    //   - 变了 / 首跑 → context block（bounded diff + 新输出）注入 prompt，hash+快照
+    //     已在 agent 跑之前持久化（检测时刻即状态边界）
+    //   - 源失败 → [CRON_FAILURE] 抛出判 failed（hermes：source failure is an
+    //     ERROR, never a change——hash 绝不动；前缀保证 isTransientRunError 不 arm 阶梯）
+    let monitorContextBlock: string | undefined;
+    if (hasMonitorSource(task.handlerConfig)) {
+      const source = await runMonitorSource(task.id, task.handlerConfig as { monitorScript?: string; monitorUrl?: string }, registry);
+      if (!source.ok) {
+        publish("scheduler.monitor_source_failed", { taskId: task.id, error: source.error });
+        throw new Error(`[CRON_FAILURE] Monitor source failed: ${source.error}`);
+      }
+      const monitorOutput = source.output ?? "";
+      const outcome = evaluateMonitorChange({
+        output: monitorOutput,
+        view: task,
+        readSnapshot: () => sched.readMonitorSnapshot(task.id),
+        persistState: (state: MonitorState) => {
+          // hermes 状态纪律：hash + 快照在 agent 跑**之前**落盘
+          sched.writeMonitorSnapshot(task.id, monitorOutput);
+          sched.setTaskMonitorState(task.id, state);
+        },
+      });
+      if (!outcome.changed) {
+        publish("scheduler.monitor_no_change", { taskId: task.id });
+        return { reply: "[SILENT] monitor no_change: output unchanged since last agent-triggering run", silent: true };
+      }
+      monitorContextBlock = outcome.contextBlock;
+      publish("scheduler.monitor_changed", { taskId: task.id, firstRun: outcome.firstRun });
+    }
+
+    let result: { reply: string; durableTaskId?: string; toolCallsAttempted?: number; toolCallsRefused?: number; toolCallsRefusedNames?: string[] };
     try {
       // R19C：注入 cron 判定指令（递归门禁/失败标记/静默 token，字节稳定不破坏缓存）
-      result = await executor.chat(buildCronAgentPrompt(prompt), {
+      // R20A：monitor 变化/首跑时 context block 前置（与用户 prompt 分界，hermes
+      // runtime_data_prompt 语义——不进 extra_prompt 的 prompt scanner 边界）
+      const agentPrompt = monitorContextBlock
+        ? `${monitorContextBlock}\n\n${buildCronAgentPrompt(prompt)}`
+        : buildCronAgentPrompt(prompt);
+      result = await executor.chat(agentPrompt, {
         sessionId: runSessionId,
         agentId: "default",
         channel: "scheduler",
@@ -141,12 +195,33 @@ export function registerSchedulerTools(
     publish("scheduler.agent_prompt_result", {
       taskId: task.id, sessionId: runSessionId, reply,
       durableTaskId: result.durableTaskId, silent,
+      ...(result.toolCallsAttempted !== undefined ? {
+        toolCallsAttempted: result.toolCallsAttempted,
+        toolCallsRefused: result.toolCallsRefused,
+      } : {}),
     });
     if (failureEvidence !== null) {
       publish("scheduler.agent_prompt_result", {
         taskId: task.id, sessionId: runSessionId, failed: true, evidence: failureEvidence,
       });
       throw new Error(`[CRON_FAILURE] ${failureEvidence}`);
+    }
+    // R20D（hermes fail_empty_response）：成功但回复空白 = 软失败（模型错误/超时/
+    // 配置问题）——不得记 completed（空转假成功同 R19C 族）。空白且有全拒台账时
+    // 也让位给 refused 判定（refused 文案更具体）：先查 refused，再查空白。
+    const refusedEvidence = cronAllToolsRefused(result, reply);
+    if (refusedEvidence !== null) {
+      publish("scheduler.agent_prompt_result", {
+        taskId: task.id, sessionId: runSessionId, failed: true, refused: true, evidence: refusedEvidence,
+      });
+      throw new Error(`[CRON_FAILURE] ${refusedEvidence}`);
+    }
+    const emptyEvidence = cronEmptyResponseEvidence(reply);
+    if (emptyEvidence !== null) {
+      publish("scheduler.agent_prompt_result", {
+        taskId: task.id, sessionId: runSessionId, failed: true, empty: true, evidence: emptyEvidence,
+      });
+      throw new Error(`[CRON_FAILURE] ${emptyEvidence}`);
     }
     if (result.durableTaskId) {
       // 后台续跑：会话转入 durable runner，终态经 /api/durable-tasks 可查
@@ -171,23 +246,8 @@ export function registerSchedulerTools(
   });
 
   // shell handler：执行 shell 命令（带超时和危险命令拦截）
-  // 安全：复用 shell_exec 的危险命令黑名单，防止定时任务执行 rm -rf / 等破坏性命令
-  const SCHED_DANGEROUS_PATTERNS = [
-    /rm\s+(-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*|-r\s+-f|-f\s+-r|--recursive\s+--force|--force\s+--recursive)\s+([.\/\*~]|\$HOME|--no-preserve-root)/i,
-    /rm\s+(-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*|-r\s+-f|-f\s+-r)\s+\/(\s|$)/i,
-    /rm\s+-r\s+\//i, /rm\s+-rf\s+\//i, /rm\s+-rf\s+\~/i, /rm\s+-rf\s+\./i, /rm\s+-rf\s+\*/i,
-    /del\s+\/S\s+\/Q\s+C:\\/i, /rmdir\s+\/[sS]\s+\/[qQ]/i,
-    /Remove-Item\s+[^|;]*(-Recurse|-Force)[^|;]*(-Recurse|-Force)/i,
-    /\bpowershell\b.*\b(Stop-Process|Stop-Service|Set-ExecutionPolicy|Invoke-Expression|iex|Start-Process|Remove-Item)\b/i,
-    /\b(Stop-Process|Stop-Service|Set-ExecutionPolicy|Invoke-Expression|iex)\b/i,
-    /shutdown/, /reboot/, /format\s+[a-z]:/i, /dd\s+if=/, /mkfs/, /fdisk/,
-    /:\(\)\s*\{/, /fork\s*bomb/, />\s*\/dev\/sda/, />\s*\/dev\/nvme/,
-    /chmod\s+777\s+\//, /chown\s+-R\s+\//,
-    /\b(curl|wget)\b[^|&;]*\|\s*(sh|bash|python)/i,
-    /\b(curl|wget)\b[^|&;]*&&\s*(sh|bash|python)/i,
-    /\b(curl|wget)\b[^|&;]*>\s*\/[^\s|&;]+\s*&&\s*(sh|bash|python)/i,
-    /`[^`]*`/, /\r|\n/,
-  ];
+  // 安全：危险命令黑名单单点真相在 ./scheduler-shell-safety（F1 反双份表）：
+  // shell handler 执行拦截 + create/update 预检 + R20A monitorScript 共用同一张表
 
   sched.registerHandler("shell", async (task: ScheduledTask) => {
     const config = task.handlerConfig as { command?: string; cwd?: string; timeout?: number };
@@ -196,13 +256,11 @@ export function registerSchedulerTools(
       return;
     }
     // 安全：危险命令过滤，防止定时任务执行破坏性命令
-    for (const pattern of SCHED_DANGEROUS_PATTERNS) {
-      if (pattern.test(config.command)) {
-        publish("scheduler.shell_error", {
-          taskId: task.id, error: "Command blocked by safety filter: matched dangerous pattern",
-        });
-        return;
-      }
+    if (isSchedulerCommandBlocked(config.command)) {
+      publish("scheduler.shell_error", {
+        taskId: task.id, error: "Command blocked by safety filter: matched dangerous pattern",
+      });
+      return;
     }
     const { execFile } = await import("child_process");
     const shell = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
@@ -313,11 +371,17 @@ export function registerSchedulerTools(
     // 安全：shell 类型任务需审批告警并阻止明显危险命令（registerSchedulerTools 无 permissionManager，故仅告警+黑名单拦截）
     if (handlerType === "shell") {
       const command = typeof handlerConfig.command === "string" ? handlerConfig.command : "";
-      if (command && SCHED_DANGEROUS_PATTERNS.some((p) => p.test(command))) {
+      if (command && isSchedulerCommandBlocked(command)) {
         return { success: false, error: "Command blocked by safety filter: matched dangerous pattern" };
       }
       process.stderr.write(`[scheduler_create] WARNING: creating shell scheduled task "${name}" — ensure command is trusted\n`);
       publish("scheduler.shell_task_created", { name, command });
+    }
+    // R20A：monitorScript 源与 shell handler 同容器黑名单（任意 handlerType 声明了
+    // monitorScript 都预检；shell 型的 command 上面已检，这里只补源命令）
+    const monitorScript = typeof handlerConfig.monitorScript === "string" ? handlerConfig.monitorScript : "";
+    if (monitorScript && isSchedulerCommandBlocked(monitorScript)) {
+      return { success: false, error: "monitorScript blocked by safety filter: matched dangerous pattern" };
     }
     try {
       const task = sched.createTask({
@@ -383,9 +447,16 @@ export function registerSchedulerTools(
       if (existingTask?.handlerType === "shell") {
         const newConfig = updates.handlerConfig as Record<string, unknown>;
         const command = typeof newConfig.command === "string" ? newConfig.command : "";
-        if (command && SCHED_DANGEROUS_PATTERNS.some((p) => p.test(command))) {
+        if (command && isSchedulerCommandBlocked(command)) {
           return { success: false, error: "Command blocked by safety filter: matched dangerous pattern" };
         }
+      }
+      // R20A：monitorScript 源更新时同黑名单预检（与 create 一致）
+      const newMonitorScript = typeof (updates.handlerConfig as Record<string, unknown> | undefined)?.monitorScript === "string"
+        ? ((updates.handlerConfig as Record<string, unknown>).monitorScript as string)
+        : "";
+      if (newMonitorScript && isSchedulerCommandBlocked(newMonitorScript)) {
+        return { success: false, error: "monitorScript blocked by safety filter: matched dangerous pattern" };
       }
     }
     try {
@@ -481,7 +552,7 @@ export function registerSchedulerTools(
       description:
         "复合定时任务工具（composite scheduler tool），通过 action 参数选择具体操作，默认 list。" +
         "actions: " +
-        "create（创建定时任务，必填 name；周期任务给 cronExpression；一次性/相对延迟任务给 delayMs（「20 秒后」= 20000）或 runAt（ISO 时间戳），到点触发一次后自动停用；handlerType: email_check, report_generate, browser_action, system_cleanup, custom, shell, agent_prompt；For shell handler, handlerConfig should be {\"command\":\"pnpm test\",\"cwd\":\"/path\",\"timeout\":60000}；For agent_prompt handler（定时起新 agent 会话跑自然语言任务）, handlerConfig should be {\"prompt\":\"开发一个简单的网页模板\"}；shell 任务会做危险命令黑名单拦截与告警）； " +
+        "create（创建定时任务，必填 name；周期任务给 cronExpression；一次性/相对延迟任务给 delayMs（「20 秒后」= 20000）或 runAt（ISO 时间戳），到点触发一次后自动停用；handlerType: email_check, report_generate, browser_action, system_cleanup, custom, shell, agent_prompt；For shell handler, handlerConfig should be {\"command\":\"pnpm test\",\"cwd\":\"/path\",\"timeout\":60000}；For agent_prompt handler（定时起新 agent 会话跑自然语言任务）, handlerConfig should be {\"prompt\":\"开发一个简单的网页模板\"}；agent_prompt 可加 monitor 源 {\"monitorScript\":\"...\"} 或 {\"monitorUrl\":\"https://...\"}——每 tick 先跑源，输出不变则静默抑制 agent run，变了才注入 diff 触发；shell/monitorScript 任务会做危险命令黑名单拦截与告警）； " +
         "list（默认，列出所有定时任务及统计）； " +
         "update（更新任务：enabled 开关、cronExpression、runAt、handlerConfig；shell 任务更新时重新检查危险命令）； " +
         "delete（删除任务，区分任务不存在与删除成功）； " +
