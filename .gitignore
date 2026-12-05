@@ -89,6 +89,10 @@ test-*.mjs
 # v39 参考实现（随 runner 一并入库，2026-12-02）
 !scripts/test-sim-tasks-v39.mjs
 !scripts/test-v39-lib.mjs
+# v42/v43 参考实现（办公交付域 20 任务压测 harness，2026-12-05 入库；
+# selfCheck 已知答案门禁 + T8 标注自洽门禁随 runner 一并跟踪）
+!scripts/test-sim-tasks-v42.mjs
+!scripts/test-sim-tasks-v43.mjs
 test-*.json
 *-report.json
 *-report.html
