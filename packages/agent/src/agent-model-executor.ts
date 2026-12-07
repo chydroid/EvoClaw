@@ -710,7 +710,8 @@ export class AgentModelExecutor {
    * Get or create iteration budget for a session.
    *
    * 子会话（sessionId 以 `subsession_` 开头，由 SubagentRegistry 生成）使用
-   * 独立的 DEFAULT_CHILD_BUDGET（50）预算而非父配置值——借鉴 hermes-agent
+   * 独立的 DEFAULT_CHILD_BUDGET（300，可由 config.childMaxIterations 覆盖）预算
+   * 而非父配置值——借鉴 hermes-agent
    * subagent 生命周期「子代理预算隔离」语义：
    *   - 子代理拥有自己的迭代配额，不会因与父共享配置而耗尽（或反之被父
    *     的放宽配置拉爆上下文）；
@@ -720,8 +721,10 @@ export class AgentModelExecutor {
   getIterationBudget(sessionId: string, isChildSession = false): IterationBudget {
     let budget = this.iterationBudgets.get(sessionId);
     if (!budget) {
+      // R21B（hermes d1e3afb569e）：子代理预算可被 config.childMaxIterations 覆盖，
+      // 省略时沿用 DEFAULT_CHILD_BUDGET 默认（行为不变）。此前硬编码，无法按任务调。
       const maxIter = isChildSession
-        ? DEFAULT_CHILD_BUDGET
+        ? (this.config.childMaxIterations ?? DEFAULT_CHILD_BUDGET)
         : (this.config.maxIterations ?? 300);
       budget = new IterationBudget({ maxIterations: maxIter, enableGraceCall: true });
       this.iterationBudgets.set(sessionId, budget);
@@ -1476,23 +1479,19 @@ export class AgentModelExecutor {
   private async invokeSummaryLLM(prompt: string): Promise<{ text: string; truncated: boolean }> {
     const provider = this.providers[0];
     if (!provider) return { text: "", truncated: false };
-    try {
-      const result = await callLLMOnceFn(
-        provider,
-        [{ role: "user", content: prompt }],
-        [],
-        "none",
-        undefined,
-        this.getLLMCallerDeps(),
-      );
-      return {
-        text: result?.message?.content ?? "",
-        truncated: result?.truncatedByLength === true,
-      };
-    } catch (err) {
-      // 与旧 llmSummarizer 同语义：调用失败抛给上层 try/catch（回退规则摘要）。
-      throw err;
-    }
+    // 调用失败直接抛给上层 try/catch（回退规则摘要）——与旧 llmSummarizer 同语义。
+    const result = await callLLMOnceFn(
+      provider,
+      [{ role: "user", content: prompt }],
+      [],
+      "none",
+      undefined,
+      this.getLLMCallerDeps(),
+    );
+    return {
+      text: result?.message?.content ?? "",
+      truncated: result?.truncatedByLength === true,
+    };
   }
 
   /** Build the deps object for LLM caller module */

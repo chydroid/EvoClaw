@@ -10,7 +10,7 @@
 
 import * as fs from "fs";
 import * as path from "path";
-import { getActiveSecurityPolicy, decideFileAccess } from "@evoclaw/security";
+import { getActiveSecurityPolicy, decideFileAccess, checkPseudoFilesystemWriteTarget } from "@evoclaw/security";
 import * as docx from "docx";
 import ExcelJS from "exceljs";
 import PptxGenJS from "pptxgenjs";
@@ -87,11 +87,22 @@ export function registerDocumentTools(
     return workspaceBase ?? fsBase;
   };
 
+  /**
+   * R21C（hermes 802d3d71be5 伪文件系统写拒绝）：变更类写目标落在 /dev、/proc、/sys
+   * （豁免 /dev/shm）时无条件拒绝。与 file-tools preflight 同一条纪律——即使 risky 档
+   * 允许沙箱外写，也绝不放行内核虚拟文件系统（「写 /proc/...」= 触发内核动作而非落盘）。
+   */
+  function pseudoWriteDenial(resolvedPath: string): string | null {
+    return checkPseudoFilesystemWriteTarget(resolvedPath);
+  }
+
   // ── action=create_docx（原 docx_create）──────────────────────
   const handleCreateDocx = async (params: Record<string, unknown>) => {
     const filePath = String(params.path || "");
     if (!filePath) return { success: false, error: "Missing required parameter: path" };
     const resolvedPath = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true }).resolved;
+    const pseudoDeny = pseudoWriteDenial(resolvedPath);
+    if (pseudoDeny) return { success: false, error: pseudoDeny };
     // ★ 接入「总体安全等级」。此前 docx_create 无视档位、始终硬拦沙箱外，
     //   而同一时刻 file_* 系列已按 risky 档放行 —— 同一个保存动作，
     //   换个工具就报错，模型只能绕道写 Python 脚本，纯属多余成本。
@@ -289,6 +300,8 @@ export function registerDocumentTools(
     const filePath = String(params.path || "");
     if (!filePath) return { success: false, error: "Missing required parameter: path" };
     const resolvedPath = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true }).resolved;
+    const pseudoDenyX = pseudoWriteDenial(resolvedPath);
+    if (pseudoDenyX) return { success: false, error: pseudoDenyX };
     const pathError = validatePathWithinBase(resolvedPath, fsBase);
     if (pathError) return { success: false, error: pathError };
 
@@ -354,6 +367,8 @@ export function registerDocumentTools(
     const filePath = String(params.path || "");
     if (!filePath) return { success: false, error: "Missing required parameter: path" };
     const resolvedPath = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true }).resolved;
+    const pseudoDenyP = pseudoWriteDenial(resolvedPath);
+    if (pseudoDenyP) return { success: false, error: pseudoDenyP };
     const pathError = validatePathWithinBase(resolvedPath, fsBase);
     if (pathError) return { success: false, error: pathError };
 

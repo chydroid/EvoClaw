@@ -1,4 +1,5 @@
 import { ServiceRegistry, EventBus, atomicWriteFileSync, atomicReplaceSync } from "@evoclaw/core";
+import { checkPseudoFilesystemWriteTarget } from "@evoclaw/security";
 import { readFile, writeFile, unlink, access, mkdir, readdir, stat } from "fs/promises";
 import { constants } from "fs";
 import * as fsSync from "fs";
@@ -281,6 +282,11 @@ async operateAbsolute(
   overwrite = false,
 ): Promise<{ path: string; size: number; created: boolean }> {
   const fullPath = path.resolve(absolutePath);
+  // ★ R21C（hermes 802d3d71be5 伪文件系统写拒绝）：纵深防御——即使某调用方忘了
+  //   走 file-tools preflight，也绝不放行写 /dev、/proc、/sys（豁免 /dev/shm）。
+  //   「写」这些内核虚拟文件系统是触发内核动作而非落盘（/proc/sysrq-trigger 可远程重启）。
+  const pseudoDeny = checkPseudoFilesystemWriteTarget(fullPath);
+  if (pseudoDeny) throw new Error(pseudoDeny);
   // 授权的是哪个路径就必须是哪个路径：realpath 后必须仍指向同一目标，
   // 防止用符号链接把一次「可写 A」的授权偷换成「实际写 B」。
   if (fsSync.existsSync(fullPath)) {
@@ -290,6 +296,10 @@ async operateAbsolute(
         `Symbolic link target mismatch: authorized "${fullPath}" resolves to "${real}". Refusing to operate on a different target.`,
       );
     }
+    // 符号链接偷换目标：realpath 后仍落在 /dev、/proc、/sys → 拒绝（词法检查
+    // 只看授权路径，symlink 逃逸必须解析后复查）。
+    const pseudoReal = checkPseudoFilesystemWriteTarget(real);
+    if (pseudoReal) throw new Error(pseudoReal);
   }
 
   const existed = fsSync.existsSync(fullPath);
@@ -314,12 +324,27 @@ async operateAbsolute(
  */
 async deleteFileAbsolute(absolutePath: string): Promise<void> {
   const fullPath = path.resolve(absolutePath);
+  // ★ R21C（hermes 802d3d71be5 伪文件系统写拒绝）：纵深防御——删 /proc、/sys、/dev
+  //   （豁免 /dev/shm）同属变更类操作，词法 + realpath 复查都要拒绝。
+  const pseudoDenyDel = checkPseudoFilesystemWriteTarget(fullPath);
+  if (pseudoDenyDel) throw new Error(pseudoDenyDel);
   if (!fsSync.existsSync(fullPath)) {
     throw new Error(`File not found: ${absolutePath}`);
   }
   // 只删文件本身；目录删除是另一类高危操作，不在此通道内放开
   if (fsSync.statSync(fullPath).isDirectory()) {
     throw new Error(`Refusing to delete a directory via the trusted path: ${absolutePath}`);
+  }
+  // 符号链接偷换：fullPath 本身（词法）已判过伪 fs 根；这里解析 symlink 真实目标，
+  // 防止「workspace 内 symlink 指向 /proc/...」被当普通文件删除。仅当 realpath 成功
+  // 且真实目标落在伪 fs 根时拒绝；realpath 的其它 IO 错误不改变删除的原有语义。
+  try {
+    const real = await fsSync.promises.realpath(fullPath);
+    const pseudoRealDel = checkPseudoFilesystemWriteTarget(real);
+    if (pseudoRealDel) throw new Error(pseudoRealDel);
+  } catch (err) {
+    if (err instanceof Error && String(err.message).startsWith("Refusing to write")) throw err;
+    // 非伪 fs 拒绝的 realpath 错误：不改动原删除行为（让其自然进行/按原路径失败）
   }
   await fsSync.promises.unlink(fullPath);
   await this.writeAuditLog("delete", absolutePath, true);

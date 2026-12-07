@@ -15,7 +15,7 @@ import {
   EDIT_FAILURE_ESCALATE,
 } from "@evoclaw/agent";
 import type { PermissionManager, PermissionRelay } from "@evoclaw/security";
-import { getActiveSecurityPolicy, decideFileAccess } from "@evoclaw/security";
+import { getActiveSecurityPolicy, decideFileAccess, checkPseudoFilesystemWriteTarget } from "@evoclaw/security";
 import type { ErrorRecoveryManager } from "@evoclaw/security";
 import type { FileSystemManager } from "@evoclaw/infrastructure";
 
@@ -248,6 +248,15 @@ function preflight(
   fsBase: string,
   write: boolean,
 ): { ok: false; error: string } | { ok: true; insideSandbox: boolean; needsConfirm: boolean } {
+  // ★ R21C（hermes 802d3d71be5 伪文件系统写拒绝）：写/删/移动目标落在
+  //   /dev、/proc、/sys（豁免 /dev/shm）时**无条件拒绝**——这是内核虚拟文件系统，
+  //   「写」会触发内核动作（/proc/sysrq-trigger 可远程重启）而非创建文件。
+  //   与 shell 的 HARDLINE 地板同族：不随安全档位（哪怕 risky 档允许沙箱外写）放宽。
+  //   只判 write=true 的变更类操作；读不在此拒（读 /proc 自身无副作用）。
+  if (write) {
+    const pseudo = checkPseudoFilesystemWriteTarget(resolvedPath);
+    if (pseudo) return { ok: false, error: pseudo };
+  }
   const judge = judgeBySecurityLevel(resolvedPath, fsBase, write);
   if (judge.decision === "deny") return { ok: false, error: judge.reason! };
   if (judge.insideSandbox) {

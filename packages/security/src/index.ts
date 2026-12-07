@@ -109,6 +109,8 @@ export {
   checkWriteSafety,
   checkReadSafety,
   checkFileSafety,
+  isPseudoFilesystemWritePath,
+  checkPseudoFilesystemWriteTarget,
 } from "./file-safety";
 export type { FileSafetyResult } from "./file-safety";
 

@@ -14,6 +14,15 @@ export interface ModelConfig {
   topP?: number;
   /** ReAct 循环最大迭代次数（默认 300，复杂任务可调高） */
   maxIterations?: number;
+  /**
+   * 子代理（subsession_ 前缀会话，含 MoA 各阶段）迭代预算上限。
+   *
+   * R21B 对齐 hermes `delegation.max_iterations`（commit d1e3afb569e）：此前子代理
+   * 预算**硬编码** DEFAULT_CHILD_BUDGET，运营无法按任务长短调整——长委派任务撞
+   * 固定 300 被中途截断，短任务又领到多余的轮次。设为正整数可覆盖；省略则沿用
+   * DEFAULT_CHILD_BUDGET 默认（行为不变）。
+   */
+  childMaxIterations?: number;
   /** 单次 chat() 整体超时（毫秒），默认 0 = 禁用（靠 max_iterations 限制 + 用户中断）。
    * 对于需要长时间运行的编程任务，建议设为 0 或很大的值。 */
   chatTimeoutMs?: number;

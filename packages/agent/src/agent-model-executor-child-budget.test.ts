@@ -53,4 +53,24 @@ describe("AgentModelExecutor > 子会话预算隔离", () => {
     expect(a.isExhausted).toBe(true);
     expect(b.isExhausted).toBe(false);
   });
+
+  // R21B（hermes d1e3afb569e）：childMaxIterations 可覆盖子代理预算默认值
+  it("R21B：config.childMaxIterations 覆盖子代理预算（正整数生效）", () => {
+    const registry = new ServiceRegistry();
+    const eventBus = new EventBus();
+    const configured = new AgentModelExecutor(registry, eventBus, {
+      maxIterations: 300,
+      childMaxIterations: 150,
+    });
+    expect(configured.getIterationBudget("subsession_cfg", true).getMax()).toBe(150);
+    // 父会话不受 childMaxIterations 影响
+    expect(configured.getIterationBudget("main", false).getMax()).toBe(300);
+  });
+
+  it("R21B：未配置 childMaxIterations 时子代理沿用 DEFAULT_CHILD_BUDGET（行为不变）", () => {
+    const registry = new ServiceRegistry();
+    const eventBus = new EventBus();
+    const configured = new AgentModelExecutor(registry, eventBus, { maxIterations: 90 });
+    expect(configured.getIterationBudget("subsession_def", true).getMax()).toBe(DEFAULT_CHILD_BUDGET);
+  });
 });
