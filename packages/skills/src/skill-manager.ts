@@ -19,6 +19,7 @@ import * as path from "path";
 import { execFileSync } from "child_process";
 import { commandExists } from "./command-exists";
 import { isIP } from "net";
+import { assessShellCommand, getActiveSecurityPolicy, decideShellCommand } from "@evoclaw/security";
 import { SKILLmdParser } from "./skill-md-parser";
 import { SkillSandbox } from "./skill-sandbox";
 import { SkillLifecycleManager } from "./skill-lifecycle";
@@ -3539,6 +3540,71 @@ export class SkillManager {
     };
 
     process.stdout.write(`[SkillManager] Executing ${scriptName} script in ${skillDir}\n`);
+
+    // ── R22B1（hermes e715f01abb5「第二个 shell 入口规则更松 = 绕过」同族）──
+    // 技能 install/build 元脚本是**第二条 shell 执行入口**（第一条是 shell_exec
+    // 的 assessShellCommand + 硬线地板 + 三档裁决）。远程 registry 技能可投递
+    // 任意脚本文本，此前在宿主进程用户态零护栏裸跑（RCE 面）；且
+    // skill_manage.install 风险档 medium + 默认不触发审批 → 连审批通道都没走。
+    // 现在同一条纪律：assessShellCommand + 当前安全档位裁决，
+    //   blocked（注入特征）/ 硬线地板 → 直接拒；
+    //   critical 且裁决 = approve → 走既有 permissionManager 审批（denied 即拒）；
+    //   allow（含 caution 在 normal/risky 档）→ 执行。
+    const risk = assessShellCommand(scriptContent);
+    const verdict = decideShellCommand(getActiveSecurityPolicy(), risk);
+    if (verdict === "block") {
+      step.status = "failed";
+      step.errors.push(
+        `${scriptName} script blocked by security policy「${getActiveSecurityPolicy().label}」: ` +
+        `${risk.reason ?? "命中高危规则"} (rule=${risk.rule ?? "unknown"})`
+      );
+      step.message = `${scriptName} script blocked by security policy`;
+      process.stderr.write(
+        `[SkillManager] ${scriptName} script blocked in ${skillDir}: ${risk.reason} (rule=${risk.rule})\n`
+      );
+      return step;
+    }
+    if (verdict === "approve") {
+      const permMgr = this.svcRegistry?.resolveService<{
+        requestPermission(
+          operation: string,
+          target: string,
+          details: Record<string, unknown>,
+          requestedBy?: string,
+        ): { id: string; status: string; error?: string };
+      }>("permissionManager");
+      if (permMgr) {
+        const perm = permMgr.requestPermission(
+          "skill_install",
+          `${scriptName} script: ${scriptContent.slice(0, 200)}`,
+          { risk: "critical", rule: risk.rule, reason: risk.reason, scriptName, skillDir },
+          "tool",
+        );
+        if (perm.status === "denied") {
+          step.status = "failed";
+          step.errors.push(
+            `${scriptName} script blocked: 高危脚本执行已被人工审批拒绝（${risk.reason ?? risk.rule}）`
+          );
+          step.message = `${scriptName} script blocked by approval`;
+          process.stderr.write(
+            `[SkillManager] ${scriptName} script approval denied in ${skillDir}\n`
+          );
+          return step;
+        }
+        // approved → 继续执行
+      } else {
+        // 审批服务不可用：fail-closed（与 shell_exec 同纪律——宁可不执行）
+        step.status = "failed";
+        step.errors.push(
+          `${scriptName} script requires approval but the permission service is unavailable; execution refused (rule=${risk.rule ?? "unknown"})`
+        );
+        step.message = `${scriptName} script blocked (approval unavailable)`;
+        process.stderr.write(
+          `[SkillManager] ${scriptName} script needs approval but permissionManager is unavailable: ${risk.reason}\n`
+        );
+        return step;
+      }
+    }
 
     try {
       // Determine shell and script

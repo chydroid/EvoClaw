@@ -25,6 +25,7 @@ import type {
 } from "@evoclaw/plugin-sdk";
 import type { CredentialPool } from "../credential-pool.js";
 import { parseMimeTypeFromDataUri } from "../llm-caller.js";
+import { mintToolCallId } from "../tool-call-id.js";
 import * as crypto from "crypto";
 
 // ── Known Models ──────────────────────────────────────────
@@ -309,7 +310,9 @@ export class GoogleProvider implements ProviderPlugin {
                         onChunk({ text: part.text });
                       } else if (part.functionCall) {
                         toolCalls.push({
-                          id: `call_${Date.now()}_${toolCalls.length}`,
+                          // R22B3：Gemini 流式 functionCall 无 id → 单调计数器兜底
+                          //（旧 `call_${Date.now()}_${i}` 同毫秒多调用撞 id 族）
+                          id: mintToolCallId(toolCalls.length),
                           type: "function",
                           function: {
                             name: part.functionCall.name,
@@ -345,8 +348,9 @@ export class GoogleProvider implements ProviderPlugin {
       .filter((tc): tc is ToolCall & { function: { name: string; arguments: string } } =>
         !!tc?.function?.name
       )
-      .map((tc) => ({
-        id: tc.id || `call_${Date.now()}`,
+      .map((tc, i) => ({
+        // R22B3：缺 id 兜底改单调计数器（同毫秒多调用撞 id 族修复）
+        id: tc.id || mintToolCallId(i),
         type: "function" as const,
         function: {
           name: tc.function!.name,
@@ -553,7 +557,8 @@ export class GoogleProvider implements ProviderPlugin {
           content += part.text;
         } else if (part.functionCall) {
           toolCalls.push({
-            id: `call_${Date.now()}_${toolCalls.length}`,
+            // R22B3：Gemini 非流式 functionCall 无 id → 单调计数器兜底
+            id: mintToolCallId(toolCalls.length),
             type: "function",
             function: {
               name: part.functionCall.name,

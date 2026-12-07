@@ -272,8 +272,39 @@ describe("sanitizeApiMessages > pass 7-8 去重与命名对齐", () => {
       tool("c1", "r2"),
     ];
     const out = sanitizeApiMessages(messages);
-    expect(out).toBe(messages);
     expect(out.filter((m) => m.role === "tool").map((m) => m.content)).toEqual(["r1", "r2"]);
+  });
+
+  it("R22B3：跨轮网关重发同 raw id 时改发（_d 后缀，结果同步改名），不丢调用不 400", () => {
+    // 前轮 assistant 声明 c1 且已应答；后轮（如 Responses 网关重发）再发同 raw id
+    const out = sanitizeApiMessages([
+      user("a"),
+      assistant("x", [call("c1")]),
+      tool("c1", "r1"),
+      assistant("y", [call("c1"), call("c2")]),
+      tool("c1", "r2"),
+      tool("c2", "r3"),
+    ]);
+    const tcs = out.filter((m) => m.role === "assistant").map((m) => m.tool_calls as unknown[]) as unknown[][];
+    expect(tcs[0]!.map((t) => (t as { id: string }).id)).toEqual(["c1"]);
+    // 后轮 c1 重发 → 改发 c1_d1；c2 首次出现保持原样
+    expect(tcs[1]!.map((t) => (t as { id: string }).id)).toEqual(["c1_d1", "c2"]);
+    // 配对的 tool 结果同步改名（与改名后的声明一致）
+    const toolIds = out.filter((m) => m.role === "tool").map((m) => m.tool_call_id);
+    expect(toolIds).toEqual(["c1", "c1_d1", "c2"]);
+  });
+
+  it("R22B3：多次重发后缀单调（c1_d1、c1_d2 不重复）", () => {
+    const out = sanitizeApiMessages([
+      assistant("x", [call("c1")]),
+      tool("c1", "r1"),
+      assistant("y", [call("c1")]),
+      tool("c1", "r2"),
+      assistant("z", [call("c1")]),
+      tool("c1", "r3"),
+    ]);
+    const ids = out.filter((m) => m.role === "assistant").map((m) => (m.tool_calls as Array<{ id: string }>)[0]!.id);
+    expect(ids).toEqual(["c1", "c1_d1", "c1_d2"]);
   });
 
   it("tool 结果 name 对齐到调用声明", () => {

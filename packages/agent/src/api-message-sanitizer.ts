@@ -419,47 +419,83 @@ function pairToolCallsPositionally(messages: SanitizableMessage[]): SanitizableM
 
 /**
  * pass 7：去重 tool_call_id（严格网关对重复 id 直接 400）。
- * 跟踪**未应答**的调用（而非见过的所有 id——llama.cpp 会给所有调用同一个 id），
- * 同一 assistant 消息内的重复声明折叠。
+ * ① 跟踪**未应答**的调用（而非见过的所有 id——llama.cpp 会给所有调用同一个 id），
+ *    同一 assistant 消息内的重复声明折叠。
+ * ② R22B3（hermes 4411e33a89e「uniquify Responses tool call ids」同族）：
+ *    已应答的 id **永久入 seen 集**——后一轮网关重发同一 raw id 时不再「不删不改」
+ *    （旧语义下重复 id 留在出站消息里，严格 provider 直接 400），而是**改发**：
+ *    id 与对应 tool 结果同加确定性后缀 `${id}_d${n}`（护缓存前缀，同 hermes
+ *    `_d<n>` 语义）。删除会丢模型自己的调用且其结果尚不存在，改发才自洽。
  */
 function dedupeToolCallIds(messages: SanitizableMessage[]): SanitizableMessage[] {
   const outstanding = new Set<string>();
+  // 存活的同 raw id 声明/结果计数（折叠/悬空不计入，保证改发后缀与配对一致）
+  const assistantOcc = new Map<string, number>();
+  const toolOcc = new Map<string, number>();
   const deduped: SanitizableMessage[] = [];
-  let removed = 0;
+  let changed = 0;
 
   for (const msg of messages) {
     if (msg.role === "assistant" && readToolCalls(msg).length > 0) {
+      const tcs = readToolCalls(msg);
       const kept: ToolCallShape[] = [];
-      for (const tc of readToolCalls(msg)) {
+      let msgChanged = false;
+      for (const tc of tcs) {
         const id = toolCallId(tc);
         if (id && outstanding.has(id)) {
-          removed += 1;
+          // 同消息内重复未应答：折叠（llama.cpp 常量 id 场景）
+          changed += 1;
           continue;
+        }
+        if (id) {
+          const occ = (assistantOcc.get(id) ?? 0) + 1;
+          assistantOcc.set(id, occ);
+          if (occ >= 2) {
+            // 跨轮重发（该 raw id 已应答过）：改发而非删除（删了丢模型自己的
+            // 调用且其结果尚不存在）；第 occ 次声明 → 确定性后缀 d{occ-1}。
+            const newId = `${id}_d${occ - 1}`;
+            kept.push({ ...tc, id: newId });
+            outstanding.add(newId);
+            changed += 1;
+            msgChanged = true;
+            continue;
+          }
         }
         if (id) outstanding.add(id);
         kept.push(tc);
       }
-      if (kept.length !== readToolCalls(msg).length) {
-        if (kept.length > 0) {
-          deduped.push({ ...msg, tool_calls: kept });
-        } else {
-          const { tool_calls: _dropped, ...rest } = msg;
-          deduped.push(rest as SanitizableMessage);
-        }
+      if (msgChanged || kept.length !== tcs.length) {
+        deduped.push({ ...msg, tool_calls: kept });
         continue;
       }
+      deduped.push(msg);
+      continue;
     } else if (msg.role === "tool") {
       const id = typeof msg.tool_call_id === "string" ? msg.tool_call_id.trim() : "";
-      if (id && !outstanding.has(id)) {
-        removed += 1;
-        continue;
+      if (id) {
+        const occ = toolOcc.get(id) ?? 0; // 已存活的同 raw id 结果数
+        const newId = occ >= 1 ? `${id}_d${occ}` : id;
+        if (!outstanding.has(newId)) {
+          // 悬空结果：删除（与旧语义一致），且不计入配对计数
+          changed += 1;
+          continue;
+        }
+        outstanding.delete(newId);
+        toolOcc.set(id, occ + 1);
+        if (newId !== id) {
+          // 与改发后的第 occ+1 次声明配对 → 结果同步改名
+          changed += 1;
+          deduped.push({ ...msg, tool_call_id: newId });
+          continue;
+        }
       }
-      if (id) outstanding.delete(id);
+      deduped.push(msg);
+      continue;
     }
     deduped.push(msg);
   }
 
-  return removed === 0 ? messages : deduped;
+  return changed === 0 ? messages : deduped;
 }
 
 /**

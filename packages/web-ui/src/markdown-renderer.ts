@@ -135,15 +135,44 @@ export function renderMarkdown(text: string): string {
   let inList = false;
   let listType: "ul" | "ol" = "ul";
   let listItems: string[] = [];
+  /** 有序列表各项的**书写编号**（R22A1，hermes 3ddcfe08329 同族）：
+   *  非顺序清单 "1. 3. 6." / 倒序 "3. 2. 1." 经 <ol start>+<li value> 如实渲染，
+   *  顺序 / 懒编号（"1. 1. 1."）保持浏览器默认计数语义（输出字节不变）。ul 项记 -1。 */
+  let listNumbers: number[] = [];
 
   const closeList = () => {
     if (inList) {
       const tag = listType;
+      let olOpen = `<ol`;
+      let liOpen: (content: string, i: number) => string = (content) =>
+        `<li style="margin:2px 0;">${content}</li>`;
+      if (tag === "ol" && listNumbers.length > 0) {
+        const first = listNumbers[0];
+        const strictSeq = listNumbers.every((n, i) => n === first + i);
+        // 懒编号（全部相同，如 "1. 1. 1."）CommonMark 语义就是计数 1,2,3 → 保持默认
+        const lazy = listNumbers.every((n) => n === listNumbers[0]);
+        const useValues = !strictSeq && !lazy;
+        if (first !== 1) {
+          olOpen = `<ol start="${first}"`;
+        }
+        olOpen += ` style="margin:4px 0;padding-left:20px;">`;
+        if (useValues) {
+          liOpen = (content: string, i: number) =>
+            `<li value="${listNumbers[i]}" style="margin:2px 0;">${content}</li>`;
+        }
+        const itemsHtml = listItems.map((li, i) => liOpen(li, i)).join("");
+        result.push(`${olOpen}${itemsHtml}</ol>`);
+        inList = false;
+        listItems = [];
+        listNumbers = [];
+        return;
+      }
       result.push(
         `<${tag} style="margin:4px 0;padding-left:20px;">${listItems.map((li) => `<li style="margin:2px 0;">${li}</li>`).join("")}</${tag}>`
       );
       inList = false;
       listItems = [];
+      listNumbers = [];
     }
   };
 
@@ -397,6 +426,7 @@ export function renderMarkdown(text: string): string {
         listType = "ul";
       }
       listItems.push(inlineFormat(ulMatch[1]));
+      listNumbers.push(-1);
       continue;
     }
 
@@ -409,6 +439,7 @@ export function renderMarkdown(text: string): string {
         listType = "ol";
       }
       listItems.push(inlineFormat(olMatch[2]));
+      listNumbers.push(parseInt(olMatch[1], 10));
       continue;
     }
 

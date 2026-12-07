@@ -61,17 +61,29 @@ export class WSServerTransport {
         });
       });
 
-      // 心跳 + pong 超时检测：未响应 ping 的死连接会被 terminate
+      // 心跳 + pong 超时检测：未响应 ping 的死连接会被 terminate。
+      // ★ hermes 对齐（34ecd3794bc "two missed pongs before failing a remote
+      //   WebSocket"）：单 tick 未回 pong 不判死——OS 挂起（笔记本睡眠、后台
+      //   app 被节流）的合法客户端恰好撞上第一个 ping 时，单次 miss 即 terminate
+      //   会产生持续的连接 churn。改为**连续两次** miss 才 terminate（pong 归零
+      //   streak）；60s 判死仍远小于隧道 idle cap。
       let isAlive = true;
-      ws.on("pong", () => { isAlive = true; });
+      let missedPings = 0;
+      ws.on("pong", () => { isAlive = true; missedPings = 0; });
       const pingInterval = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) {
           if (!isAlive) {
-            ws.terminate();
-            return;
+            if (++missedPings >= 2) {
+              ws.terminate();
+              return;
+            }
+            // 第一个 miss：再探一次（re-probe），仍无 pong 才在下一 tick 判死
+            ws.ping();
+          } else {
+            missedPings = 0;
+            isAlive = false;
+            ws.ping();
           }
-          isAlive = false;
-          ws.ping();
         } else {
           clearInterval(pingInterval);
         }

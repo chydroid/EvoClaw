@@ -82,7 +82,19 @@ export class GitOperations {
       };
       execFile(
         "git",
-        ["-C", this.cwd, ...args],
+        [
+          "-C",
+          this.cwd,
+          // ★ hermes 对齐（e2cc8fdfc2f「review diffs ignore a repo's color and
+          //   blank-line diff settings」）：-c 命令行级覆盖压过仓库/全局配置——
+          //   用户 repo 设了 color.ui/color.diff=always（Windows Git 常见）时，
+          //   diff/blame/log/numstat 输出会被 ANSI 包裹：diff() 原文喂模型是
+          //   [1m 碎片，parseNumstat 遇包裹行静默丢行 → 文件变更计数直接失真。
+          "-c", "color.ui=false",
+          "-c", "color.diff=false",
+          "-c", "diff.suppressBlankEmpty=false",
+          ...args,
+        ],
         {
           cwd: this.cwd,
           maxBuffer: this.maxBuffer,

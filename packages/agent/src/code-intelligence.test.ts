@@ -164,6 +164,23 @@ describe("GitOperations", () => {
     );
   });
 
+  it("run() 应注入 -c 覆盖：仓库 color/diff.suppressBlankEmpty 配置不污染输出（hermes e2cc8fdfc2f 同族）", async () => {
+    setGitMock("");
+    const git = new GitOperations({ cwd: tmpDir });
+    await git.diffStat();
+    const callArgs = vi.mocked(execFile).mock.calls.at(-1);
+    const args = (callArgs?.[1] as string[]) ?? [];
+    // -c 命令行级覆盖必须压在仓库/全局配置之上（diff/blame/numstat 全走 run()）
+    expect(args).toEqual([
+      "-C",
+      tmpDir,
+      "-c", "color.ui=false",
+      "-c", "color.diff=false",
+      "-c", "diff.suppressBlankEmpty=false",
+      "diff", "--numstat",
+    ]);
+  });
+
   it("git 命令失败时 reject 的 Error 应包含 stderr", async () => {
     // 重新 mock 让 cb 返回 err+stderr
     vi.mocked(execFile).mockImplementation(((...args: unknown[]) => {

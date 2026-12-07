@@ -27,6 +27,7 @@ import type {
 } from "@evoclaw/plugin-sdk";
 import type { CredentialPool } from "../credential-pool.js";
 import { normalizeFinishReason } from "../finish-reason.js";
+import { mintToolCallId } from "../tool-call-id.js";
 import * as crypto from "crypto";
 
 // ── Known Models ──────────────────────────────────────────
@@ -390,8 +391,10 @@ export class OpenAIProvider implements ProviderPlugin {
       .filter((tc): tc is ToolCall & { function: { name: string; arguments: string } } =>
         !!tc?.function?.name
       )
-      .map((tc) => ({
-        id: tc.id || `call_${Date.now()}`,
+      .map((tc, i) => ({
+        // R22B3：缺 id 兜底改单调计数器（旧 `call_${Date.now()}` 同一响应内多个
+        // 缺 id 调用撞同毫秒 → 同轮重复 id → 严格网关 400）
+        id: tc.id || mintToolCallId(i),
         type: "function" as const,
         function: {
           name: tc.function!.name,
