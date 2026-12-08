@@ -13,6 +13,7 @@ import { describe, it, expect, vi } from "vitest";
 import {
   MCPClientTransport,
   isMcpSessionExpiredError,
+  isMcpConnectionLostError,
   isMcpOutputSchemaValidationError,
   type DiscoveredTool,
 } from "./mcp-client-transport";
@@ -123,6 +124,72 @@ describe("MCPClientTransport.callTool：会话过期自动重连（R23F）", () 
     setTools(old, [{ name: "search", description: "", inputSchema: {} }]);
     await expect(old.callTool({ toolName: "search", args: {}, signal: new AbortController().signal }))
       .rejects.toThrow(/Server not initialized/);
+  });
+});
+
+describe("isMcpConnectionLostError（R24G）", () => {
+  it("「连接没了」的两条措辞判为连接丢失", () => {
+    expect(isMcpConnectionLostError(new Error('MCP server "srv" is not connected'))).toBe(true);
+    expect(isMcpConnectionLostError(new Error("Streamable HTTP error: Connection closed"))).toBe(true);
+  });
+
+  it("会话过期措辞不判连接丢失（两者同门但不同判据）", () => {
+    expect(isMcpConnectionLostError(new Error("Bad Request: No valid session ID provided"))).toBe(false);
+  });
+});
+
+describe("MCPClientTransport.callTool：连接丢失自动重连（R24G）", () => {
+  it("stdio 崩溃（connected=false）：只读工具经 hook 重连 + 重放一次", async () => {
+    const old = makeTransport("srv");
+    setClient(old, { callTool: vi.fn(), request: vi.fn() });
+    (old as unknown as { connected: boolean }).connected = false; // 模拟子进程崩溃/断连
+    setTools(old, [{ name: "search", description: "", inputSchema: {}, annotations: { readOnlyHint: true } }]);
+
+    const fresh = makeTransport("srv");
+    const freshCall = vi.fn(async (params: unknown) => {
+      const p = params as { name: string };
+      return { content: [{ type: "text", text: `replayed-${p.name}` }] };
+    });
+    setClient(fresh, { callTool: freshCall, request: vi.fn() });
+    setHook(old, async () => fresh);
+
+    const result = await old.callTool({ toolName: "search", args: {}, signal: new AbortController().signal });
+    expect(result).toEqual({ content: [{ type: "text", text: "replayed-search" }] });
+    expect(freshCall).toHaveBeenCalledTimes(1);
+  });
+
+  it("stdio 崩溃：写工具 at-most-once 不重放，原样抛出", async () => {
+    const old = makeTransport("srv");
+    setClient(old, { callTool: vi.fn(), request: vi.fn() });
+    (old as unknown as { connected: boolean }).connected = false;
+    setTools(old, [{ name: "write", description: "", inputSchema: {}, annotations: { readOnlyHint: false } }]);
+    const hook = vi.fn(async () => null);
+    setHook(old, hook);
+
+    await expect(old.callTool({ toolName: "write", args: {}, signal: new AbortController().signal }))
+      .rejects.toThrow(/is not connected/);
+    expect(hook).not.toHaveBeenCalled();
+  });
+
+  it("in-flight 期间 SDK reject「Connection closed」：只读工具重连 + 重放", async () => {
+    const old = makeTransport("srv");
+    setClient(old, {
+      callTool: vi.fn(async () => {
+        throw new Error("Streamable HTTP error: Connection closed");
+      }),
+      request: vi.fn(),
+    });
+    setTools(old, [{ name: "lookup", description: "", inputSchema: {}, annotations: { readOnlyHint: true } }]);
+
+    const fresh = makeTransport("srv");
+    setClient(fresh, {
+      callTool: vi.fn(async () => ({ content: [{ type: "text", text: "ok-after-reconnect" }] })),
+      request: vi.fn(),
+    });
+    setHook(old, async () => fresh);
+
+    const result = await old.callTool({ toolName: "lookup", args: {}, signal: new AbortController().signal });
+    expect(result).toEqual({ content: [{ type: "text", text: "ok-after-reconnect" }] });
   });
 });
 

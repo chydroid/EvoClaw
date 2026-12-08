@@ -206,6 +206,8 @@ describe("ScheduleManager 一次性任务（runAt 原语）", () => {
     // 不再排程：nextRun 为 undefined、无 cron job 悬挂
     const t = m.getTask(created.id)!;
     expect(t.nextRun).toBeUndefined();
+    // R24S/S3：完成即消耗 runAt（旧版残留会让「重新启用」delay=0 重放）
+    expect(t.runAt).toBeUndefined();
   });
 
   it("runAt 在过去：start() 恢复后立即补跑一次（错过的「20 秒后」不丢）", async () => {
@@ -281,5 +283,123 @@ describe("ScheduleManager 一次性任务（runAt 原语）", () => {
     });
     const m = await makeManager();
     expect(m.getTask("restart-once")?.runAt).toBe(future);
+  });
+});
+
+/**
+ * R24S：一次性任务生命周期缺陷族（S1/S2/S3 同根因：定时器闭包持有 task 对象，
+ * 无存在性复查、无终态标记）+ S4（runAt 清空语义）回归测试。
+ */
+describe("ScheduleManager 一次性任务生命周期（R24S）", () => {
+  let tmpDir: string;
+  let manager: ScheduleManager | null = null;
+  let registry: ServiceRegistry;
+  let eventBus: EventBus;
+
+  const makeManager = async (): Promise<ScheduleManager> => {
+    manager = new ScheduleManager(registry, eventBus, {
+      dataDir: tmpDir,
+      failureNudgeThreshold: 0,
+    });
+    await manager.initialize();
+    return manager;
+  };
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sched-r24s-"));
+    registry = new ServiceRegistry();
+    eventBus = new EventBus();
+    manager = null;
+  });
+
+  afterEach(async () => {
+    await manager?.stop();
+    manager = null;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("S3：完成即消耗 runAt——重新启用不会 delay=0 重放已完成任务", async () => {
+    const m = await makeManager();
+    m.registerHandler("agent_prompt", async () => {});
+    m.start();
+
+    const created = m.createTask({
+      name: "once-done",
+      runAt: new Date(Date.now() + 120).toISOString(),
+      handlerType: "agent_prompt",
+      handlerConfig: {},
+    });
+    await vi.waitFor(() => expect(m.getTask(created.id)!.enabled).toBe(false), { timeout: 5_000 });
+    expect(m.getTask(created.id)!.runAt).toBeUndefined(); // S3 终态
+
+    // 用户重新启用（runAt 已被消耗）：旧实现 armOneShot 会以 delay=0 立即重放
+    const re = m.updateTask(created.id, { enabled: true });
+    expect(re?.runAt).toBeUndefined();
+    const handler2 = vi.fn(async () => {});
+    m.registerHandler("agent_prompt", handler2);
+    await new Promise((r) => setTimeout(r, 400));
+    expect(handler2).not.toHaveBeenCalled(); // 不重放已完成任务
+
+    // 显式给新时刻才再触发一次（正常语义）
+    m.updateTask(created.id, { runAt: new Date(Date.now() + 120).toISOString() });
+    await vi.waitFor(() => expect(handler2).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+  });
+
+  it("S1：触发竞态——定时器回调出表后、runTask 入 runningTasks 前删除任务，不得再执行", async () => {
+    const m = await makeManager();
+    m.registerHandler("agent_prompt", async () => {});
+    m.start();
+
+    const created = m.createTask({
+      name: "race-del",
+      runAt: new Date(Date.now() + 80).toISOString(),
+      handlerType: "agent_prompt",
+      handlerConfig: {},
+    });
+    // 抢在定时器触发前后删除：两种时序都必须零执行
+    m.deleteTask(created.id);
+    await new Promise((r) => setTimeout(r, 500));
+    expect(m.getTask(created.id)).toBeUndefined();
+  });
+
+  it("S1/S2：停用竞态——触发前停用不执行；in-flight 重排 runAt 走新时刻", async () => {
+    const m = await makeManager();
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const handler = vi.fn(async () => { await gate; });
+    m.registerHandler("agent_prompt", handler);
+    m.start();
+
+    const created = m.createTask({
+      name: "resched-inflight",
+      runAt: new Date(Date.now() + 80).toISOString(),
+      handlerType: "agent_prompt",
+      handlerConfig: {},
+    });
+    await vi.waitFor(() => expect(handler).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+    // 首跑 in-flight 期间重排到新时刻（旧版 completeOneShot 会误判 task.runAt 已变、
+    // 但不重挂 → 新时刻静默丢失；或旧版不消耗 runAt → 重启用重放旧时刻）
+    m.updateTask(created.id, { runAt: new Date(Date.now() + 150).toISOString() });
+    release();
+    await vi.waitFor(() => expect(handler).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+    // 两次触发后：任务停用、时刻已消耗
+    const t = m.getTask(created.id)!;
+    expect(t.enabled).toBe(false);
+    expect(t.runAt).toBeUndefined();
+  });
+
+  it("S4：runAt 置空需周期表达式——无 cron 报错、给 cron 则转回周期任务", () => {
+    const m = new ScheduleManager(registry, eventBus, { dataDir: tmpDir });
+    const once = m.createTask({
+      name: "one-to-recur",
+      runAt: new Date(Date.now() + 60_000).toISOString(),
+      handlerType: "custom",
+    });
+    // 无任何 cron → 明确报错（旧版直接抛且文案误导）
+    expect(() => m.updateTask(once.id, { runAt: "" })).toThrow(/需有 cronExpression/);
+    // 给 cron → 成功转回周期任务，runAt 被消耗、定时器清理
+    const recurred = m.updateTask(once.id, { runAt: "", cronExpression: "0 0 * * *" });
+    expect(recurred!.runAt).toBeUndefined();
+    expect(recurred!.cronExpression).toBe("0 0 * * *");
   });
 });

@@ -71,12 +71,52 @@ export class ProcessManager {
       this.trimExited();
     });
 
+    // R24I（举一反三）：按**行**缓冲再回显——旧版每个 data chunk 直接
+    // `trim()` + 补 \n 写一行：chunk 在行中间切边就把一行拆成多行、
+    // 行内空白被吞（缩进丢失），调试日志完全不可读。此处累积到换行边界
+    // 才整行输出；进程结束时剩余残行（无尾换行）也要冲刷，不能丢。
+    const echoLine = (streamName: "stdout" | "stderr") => (buf: string) => {
+      let start = 0;
+      for (let i = 0; i < buf.length; i++) {
+        if (buf[i] === "\n") {
+          const line = buf.slice(start, i + 1);
+          if (streamName === "stdout") process.stdout.write(`[${name}] ${line}`);
+          else process.stderr.write(`[${name}] ${line}`);
+          start = i + 1;
+        }
+      }
+      return buf.slice(start);
+    };
+    let stdoutCarry = "";
+    const stdoutFlush = () => {
+      if (stdoutCarry) {
+        stdoutCarry = stdoutCarry.replace(/\n$/, "");
+        process.stdout.write(`[${name}] ${stdoutCarry}\n`);
+        stdoutCarry = "";
+      }
+    };
     childProcess.stdout?.on("data", (data: Buffer) => {
-      process.stdout.write(`[${name}] ${data.toString().trim()}\n`);
+      stdoutCarry = echoLine("stdout")(stdoutCarry + data.toString());
     });
 
+    let stderrCarry = "";
+    const stderrFlush = () => {
+      if (stderrCarry) {
+        stderrCarry = stderrCarry.replace(/\n$/, "");
+        process.stderr.write(`[${name}] ${stderrCarry}\n`);
+        stderrCarry = "";
+      }
+    };
     childProcess.stderr?.on("data", (data: Buffer) => {
-      process.stderr.write(`[${name}] ${data.toString().trim()}\n`);
+      stderrCarry = echoLine("stderr")(stderrCarry + data.toString());
+    });
+
+    // R24I：close 在 stdio 全部关闭后才触发（exit 之后）——冲刷残行
+    //（子进程最后一段可能不带 \n），此时 stdout/stderr 再无数据进来。
+    // 只做冲刷，不动 status / 不发事件（那是上面 exit 处理器的事）。
+    childProcess.on("close", () => {
+      stdoutFlush();
+      stderrFlush();
     });
 
     childProcess.stdout?.on("error", (err: Error) => {

@@ -241,6 +241,10 @@ export class LocalSandboxBackend implements ISandboxBackend {
           env: childEnv,
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true,
+          // R24A 举一反三（dev-tools.ts / browser-completion-tools.ts 同族）：
+          // 子进程自成进程组，超时/截断才能整树击杀——只杀顶层会把
+          // bash -c / node -e 的后代（python、sort 等）reparent 成孤儿。
+          detached: process.platform !== "win32",
         });
       } catch (err) {
         resolve(this.errorResult(`Failed to spawn process: ${err instanceof Error ? err.message : String(err)}`));
@@ -251,12 +255,30 @@ export class LocalSandboxBackend implements ISandboxBackend {
       let stderr = "";
       let timedOut = false;
       let truncated = false;
+      let killLaunched = false;
+
+      // R24A 举一反三：击杀整棵进程组（detached spawn 后 child.pid 即组 id）——
+      // 直接 child.kill 只杀顶层，孙进程（bash -c 派生的 python/sort）变孤儿。
+      const killGroup = (): void => {
+        if (killLaunched || !child.pid) return;
+        killLaunched = true;
+        try {
+          if (process.platform !== "win32") {
+            process.kill(-child.pid, "SIGKILL");
+          } else {
+            // win32 无进程组：退回直接杀（顶层退出的孙进程由系统回收）
+            child.kill("SIGKILL");
+          }
+        } catch {
+          try { child.kill("SIGKILL"); } catch { /* 已退出 */ }
+        }
+      };
 
       child.stdout?.on("data", (chunk: Buffer) => {
         if (stdout.length + chunk.length > opts.maxOutputBytes) {
           stdout += chunk.subarray(0, opts.maxOutputBytes - stdout.length);
           truncated = true;
-          child.kill("SIGKILL");
+          killGroup();
           return;
         }
         stdout += chunk.toString("utf-8");
@@ -266,7 +288,7 @@ export class LocalSandboxBackend implements ISandboxBackend {
         if (stderr.length + chunk.length > opts.maxOutputBytes) {
           stderr += chunk.subarray(0, opts.maxOutputBytes - stderr.length);
           truncated = true;
-          child.kill("SIGKILL");
+          killGroup();
           return;
         }
         stderr += chunk.toString("utf-8");
@@ -282,7 +304,7 @@ export class LocalSandboxBackend implements ISandboxBackend {
 
       const timer = setTimeout(() => {
         timedOut = true;
-        child.kill("SIGKILL");
+        killGroup();
       }, opts.timeoutMs);
       timer.unref?.();
 

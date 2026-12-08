@@ -35,4 +35,38 @@ describe("CrossProcessLock", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("R24I：锁龄超过 MAX_LOCK_HOLD_MS 即视为可抢占（活而卡死的持有者不再无限饿死）", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cpl-age-"));
+    const lockPath = path.join(dir, "hung.lock");
+    try {
+      // 伪造一把「owner 仍存活但持有已超 10min」的锁（acquiredAt 回扫的触发面）
+      fs.writeFileSync(
+        lockPath,
+        JSON.stringify({ pid: process.pid, token: "hung-token", acquiredAt: Date.now() - 11 * 60_000 }),
+      );
+      const lock = new CrossProcessLock(dir, "hung");
+      await lock.acquire(5000); // 旧实现会轮询到超时——锁龄判定让它立即抢占
+      lock.release();
+      expect(fs.existsSync(lockPath)).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("R24I：新鲜锁（owner 存活、未超龄）仍不可抢占（不误伤正常持有）", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cpl-fresh-"));
+    try {
+      const lockPath = path.join(dir, "f.lock");
+      fs.writeFileSync(
+        lockPath,
+        JSON.stringify({ pid: process.pid, token: "fresh-token", acquiredAt: Date.now() }),
+      );
+      const lock = new CrossProcessLock(dir, "f");
+      await expect(lock.acquire(300)).rejects.toThrow(/timed out/);
+      expect(fs.existsSync(lockPath)).toBe(true); // 未越权删除活锁
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

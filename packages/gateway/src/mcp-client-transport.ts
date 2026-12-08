@@ -188,9 +188,12 @@ export interface DiscoveredTool {
 // ── R23F：MCP 会话过期检测（hermes f0d79f0963f / 16a78304ac5 同族）──────────
 // 重启后的 Streamable-HTTP server 对旧 session id 答 400（TS SDK README 会话示例
 // "No valid session ID provided"；TS SDK 自身 guard "Server not initialized"）——
-// 这两条措辞即「会话丢失」判据。普通 400（invalid-params 等）不在此列：
-// 检测只在 HTTP 路径的消费点（callTool / 未连接兜底）生效，stdio 子进程崩溃走
-// 不同的 onclose 恢复，措辞面不重叠，无需 JSON-RPC code 复核。
+// 这两条措辞即「会话丢失」判据。普通 400（invalid-params 等）不在此列。
+//
+// R24G 举一反三（hermes handlers.py stdio-exit 同族）：stdio 子进程崩溃 / 手动
+// disconnect 是「连接丢失」的第二种形态（旧版把 stdio 崩溃单独留给人工 reconnect，
+// 注释还谎称「走不同的 onclose 恢复」——那套机制并不存在）。现把「传输已断」
+// 归并进可重连判据，经同一 reconnect 钩子 + 30s 冷却复活（stdio 重新 spawn 子进程）。
 
 const MCP_SESSION_EXPIRED_MARKERS = [
   "No valid session ID provided",
@@ -201,6 +204,22 @@ const MCP_SESSION_EXPIRED_MARKERS = [
 export function isMcpSessionExpiredError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? "");
   return MCP_SESSION_EXPIRED_MARKERS.some((m) => msg.includes(m));
+}
+
+// ── R24G：MCP 连接丢失（stdio 子进程崩溃 / 手动断连 / HTTP 连接断开）──────
+// 与上面「会话过期」同族但不同措辞面：transport 层的 connected=false 在下次
+// callTool 抛 "is not connected"（本类 top guard）；SDK 在 onclose 后把 in-flight
+// 请求 reject 成 "Connection closed"。两者都是「连接没了、可重连恢复」，
+// 归并进重连门（非普通 400 / 非 handler 逻辑错）。
+const MCP_CONNECTION_LOST_MARKERS = [
+  "is not connected",
+  "Connection closed",
+];
+
+/** 判定一个 MCP 调用失败是否为「连接丢失」(stdio 崩溃/断连，可重连恢复)。 */
+export function isMcpConnectionLostError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return MCP_CONNECTION_LOST_MARKERS.some((m) => msg.includes(m));
 }
 
 // ── R23G：MCP outputSchema 降级判定（hermes b4ddedee64a / 302725e0b78 同族）──
@@ -313,9 +332,6 @@ export class MCPClientTransport {
         this._stderrTail = () => ring.slice(-50).join("\n");
       }
     } else if (this.config.type === "sse") {
-      if (!this.config.url) {
-        throw new Error(`sse MCP server "${this.name}" requires "url"`);
-      }
       if (!this.config.url) {
         throw new Error(`sse MCP server "${this.name}" requires "url"`);
       }
@@ -435,6 +451,31 @@ export class MCPClientTransport {
     signal: AbortSignal;
   }, allowReplay: boolean): Promise<unknown> {
     if (!this.client || !this.connected) {
+      // R24G：连接丢失（stdio 子进程崩溃 / 手动 disconnect / HTTP 断连）——
+      // 旧版在此直接抛「is not connected」，stdio 崩溃后全工具永久死到人工
+      // POST /api/mcp reconnect（注释还谎称「走不同的 onclose 恢复」，那套机制并不存在）。
+      // 现与 R23F 会话过期同路：只读工具经重连钩子（30s 冷却）复活 + 原地重放一次；
+      // 写工具 at-most-once 不重放（崩溃的 stdio 可能已施加副作用，见 hermes 同族判据）。
+      if (allowReplay && this.reconnectHook) {
+        const tool = this.tools.find((t) => t.name === params.toolName);
+        const readOnly = tool?.annotations?.readOnlyHint !== false && !tool?.annotations?.destructiveHint;
+        if (readOnly) {
+          process.stderr.write(
+            `[MCPClient:${this.name}] connection lost for "${params.toolName}" (stdio crashed?) — reconnecting + replaying read-only call\n`,
+          );
+          try {
+            const fresh = await this.reconnectHook();
+            if (fresh) {
+              if (fresh === this) return this.callToolInternal(params, false);
+              return await fresh.callTool(params);
+            }
+          } catch (reconnErr) {
+            process.stderr.write(
+              `[MCPClient:${this.name}] reconnect after connection loss failed: ${reconnErr instanceof Error ? reconnErr.message : String(reconnErr)}\n`,
+            );
+          }
+        }
+      }
       throw new Error(`MCP server "${this.name}" is not connected`);
     }
     try {
@@ -444,19 +485,23 @@ export class MCPClientTransport {
         { signal: params.signal },
       );
     } catch (err) {
-      // ── R23F：会话过期 → 重连 + 只读工具重放一次 ──
-      if (allowReplay && this.reconnectHook && isMcpSessionExpiredError(err)) {
+      // ── R23F+R24G：会话过期 **或** 连接丢失（stdio 崩溃 in-flight reject）→ 重连 + 只读工具重放一次 ──
+      if (
+        allowReplay &&
+        this.reconnectHook &&
+        (isMcpSessionExpiredError(err) || isMcpConnectionLostError(err))
+      ) {
         const tool = this.tools.find((t) => t.name === params.toolName);
         const readOnly = tool?.annotations?.readOnlyHint !== false && !tool?.annotations?.destructiveHint;
         if (readOnly) {
           process.stderr.write(
-            `[MCPClient:${this.name}] session expired for "${params.toolName}" (server restarted?) — reconnecting + replaying read-only call\n`,
+            `[MCPClient:${this.name}] session expired / connection lost for "${params.toolName}" (server restarted?) — reconnecting + replaying read-only call\n`,
           );
           try {
             const fresh = await this.reconnectHook();
             if (fresh) {
               // 原地重连（hook 重连了本对象）：跳过会话过期重放门再走一次；
-              // 换了 transport 实例（未来形态）则委托新实例
+              // 换了 transport 实例（stdio 崩溃形态：reconnectServer 新 spawn）则委托新实例
               if (fresh === this) return this.callToolInternal(params, false);
               return await fresh.callTool(params);
             }

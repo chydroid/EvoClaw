@@ -23,6 +23,56 @@ export interface SSHSandboxResult {
   error?: string;
 }
 
+// ── R24A：远端进程组击杀（hermes d64bf481423 不变量）──────────────────────
+// 超时的前台命令若只杀本地 `ssh` 客户端：sshd 对无 pty 的会话不发信号，
+// 远端 shell 及其子树被 reparent 成孤儿永烧 CPU（hermes 在 MSYS2 宿主
+// 实测 python/sort 树数日存活）。治本：远端 shell 自记 PID 到 pidfile，
+// 超时/截断路径经**独立连接** fire-and-forget 跑进程组击杀脚本。
+
+/**
+ * 把 command 包一层「记录本 shell PID + .stop marker 竞态位」的执行组包装
+ * （hermes `record_exec_group` 单行同形）。
+ *
+ * 竞态（kill 先于 PID 落地）：shell 先写 PID 再查 marker；kill 先写 marker
+ * 再读 PID——后行者必见先行者的写。要么 kill 拿到 PID 杀掉，要么 shell 在
+ * 跑命令前退出 130（命令从未启动，无孤儿）。子 shell 包裹使 `exec`/EXIT
+ * trap 不影响 pidfile 清理。
+ */
+export function recordExecGroup(command: string, pidfile: string): string {
+  return (
+    `echo $$ > ${pidfile} 2>/dev/null; ` +
+    `[ -e ${pidfile}.stop ] && { rm -f ${pidfile} ${pidfile}.stop; exit 130; }; ` +
+    `(\n${command}\n); __evoclaw_rc=$?; rm -f ${pidfile}; exit $__evoclaw_rc`
+  );
+}
+
+/**
+ * 远端进程组击杀脚本（hermes `exec_group_kill_script` 同形，POSIX sh 兼容）：
+ * TERM 进程组 → 1s 宽限（10 × 0.1s）→ KILL。TERM 优先而非直接 KILL：
+ * kill 在远端自己的会话里跑（本地退出不截宽限），且 MSYS2 宿主上只有
+ * TERM 能带走原生孙进程（cmd.exe → ping.exe 的 Windows 父链不跟 MSYS 树，
+ * SIGKILL 只除 Cygwin stub，taskkill /T 从 shell 也够不着）。
+ * 找不到 PID（命令从未启动 / marker 竞态由 shell 侧兜住）安静退出。
+ *
+ * 与 hermes 一处差异（举一反三）：hermes 用 `kill -TERM -- "$t"` 双横线防
+ * 选项歧义，但 dash/busybox 的 kill 内建不认 `--`（`Illegal number: -`），
+ * 会把击杀脚本在 Alpine/最小 /bin/sh 远端上打崩。pid/pgid 本就是数字，无
+ * 选项歧义，故去掉 `--`，以裸负数目标 `kill -TERM -N` 表达「杀进程组 N」
+ * ——bash 与 dash 双兼容（本机 dash 实测：组 TERM 带走孙进程，`--` 则拒绝）。
+ */
+export function execGroupKillScript(pidfile: string): string {
+  return (
+    `: > ${pidfile}.stop; ` +
+    `p=$(cat ${pidfile} 2>/dev/null); [ -n "$p" ] || exit 0; ` +
+    `rm -f ${pidfile} ${pidfile}.stop; ` +
+    `g=$(ps -o pgid= -p "$p" 2>/dev/null | tr -d ' '); ` +
+    `if [ -n "$g" ]; then t="-$g"; else t="-$p"; fi; ` +
+    `kill -TERM "$t" 2>/dev/null || { t=$p; kill -TERM "$t" 2>/dev/null; } || exit 0; ` +
+    `for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$t" 2>/dev/null || exit 0; sleep 0.1; done; ` +
+    `kill -KILL "$t" 2>/dev/null; exit 0`
+  );
+}
+
 export class SSHSandbox {
   private host: string;
   private port: number;
@@ -30,6 +80,8 @@ export class SSHSandbox {
   private privateKey?: string;
   private password?: string;
   private available: boolean | null = null;
+  /** R24A：在途远端 kill 仍需要的 keyfile（kill 连接自身要认证，删早了 kill 静默失败） */
+  private pendingKeyFileDeletes = new Set<string>();
 
   constructor(config: SSHSandboxConfig) {
     this.host = config.host;
@@ -80,6 +132,11 @@ export class SSHSandbox {
 
     args.push(`${this.user}@${this.host}`);
 
+    // R24A：远端 shell 自记 PID 到 pidfile（hermes record_exec_group 同形）——
+    // 超时/截断杀本地 ssh 客户端不会波及无 pty 的远端会话（sshd 不发信号，
+    // 远端树 reparent 成孤儿），击杀需经独立连接跑 execGroupKillScript。
+    const pidfile = `/tmp/.evoclaw-exec-${crypto.randomBytes(8).toString("hex")}.pid`;
+
     if (options?.workdir) {
       // 白名单校验 workdir：只允许字母、数字、._/-，拒绝空路径和 ..
       const workdir = options.workdir;
@@ -103,13 +160,16 @@ export class SSHSandbox {
       command = `${envExports} && ${command}`;
     }
 
-    args.push(command);
+    args.push(recordExecGroup(command, pidfile));
+
+    const killArgs = this.buildKillArgs(keyFile, pidfile);
 
     try {
       const { stdout, stderr, exitCode, timedOut } = await this.runSSH(
         args,
         timeoutMs,
-        maxOutputBytes
+        maxOutputBytes,
+        () => this.launchRemoteKill(killArgs, keyFile)
       );
 
       return {
@@ -131,11 +191,70 @@ export class SSHSandbox {
         error: err instanceof Error ? err.message : String(err),
       };
     } finally {
-      // Clean up private key file to prevent credential leakage
+      // R24A：在途远端 kill 连接自身要 `-i` 这个 keyfile 认证，删早了 kill 静默失败
+      // （远端孤儿树复活）。延迟删除：仅当该 keyfile 被在途 kill 需要时挂 5s 定时器
+      //（对齐 hermes REMOTE_KILL_TIMEOUT_S 上限），其余立即删。
       if (keyFile) {
-        try { require("fs").unlinkSync(keyFile); } catch { /* best effort */ }
+        if (this.pendingKeyFileDeletes.has(keyFile)) {
+          this.pendingKeyFileDeletes.delete(keyFile);
+          const timer = setTimeout(() => {
+            try { require("fs").unlinkSync(keyFile); } catch { /* best effort */ }
+          }, 5000);
+          timer.unref?.();
+        } else {
+          try { require("fs").unlinkSync(keyFile); } catch { /* best effort */ }
+        }
       }
     }
+  }
+
+  /** R24A：击杀连接参数（独立 ssh 会话，fire-and-forget；pidfile 白名单已在构造时保证） */
+  private buildKillArgs(keyFile: string | undefined, pidfile: string): string[] {
+    const args: string[] = [
+      "-n",
+      "-o", "BatchMode=yes",
+      "-o", "StrictHostKeyChecking=accept-new",
+      "-o", `UserKnownHostsFile=${this.getKnownHostsFile()}`,
+      "-o", "ConnectTimeout=5",
+      "-o", "ServerAliveInterval=5",
+      "-o", "ServerAliveCountMax=2",
+      "-p", String(this.port),
+    ];
+    if (keyFile) args.push("-i", keyFile);
+    args.push(`${this.user}@${this.host}`);
+    args.push(execGroupKillScript(pidfile));
+    return args;
+  }
+
+  /**
+   * R24A：经**独立连接**发进程组击杀（hermes `launch_remote_kill` 同形）：
+   * 本地 ssh 客户端被 kill 后主会话已断，远端 shell 树需第二条连接进去杀。
+   * fire-and-forget：本地 detach（setsid 语义）+ 5s 有界 reaper——reaper 超支
+   * 直接本地 SIGKILL 击杀进程本身，绝不阻塞超时路径。密码认证形态 ssh
+   * BatchMode=yes 会拒连，此时击杀 best-effort 失败（孤儿留待会话回收），
+   * 不影响 execute 返回。
+   */
+  private launchRemoteKill(killArgs: string[], keyFile: string | undefined): void {
+    let killChild: ReturnType<typeof spawn>;
+    try {
+      killChild = spawn("ssh", killArgs, {
+        stdio: "ignore",
+        detached: true,
+        windowsHide: true,
+      });
+    } catch {
+      return;
+    }
+    killChild.on("error", () => { /* 连接失败：best effort 击杀，主路径不受影响 */ });
+    killChild.unref();
+    if (keyFile) {
+      this.pendingKeyFileDeletes.add(keyFile);
+    }
+    const reaper = setTimeout(() => {
+      try { killChild.kill("SIGKILL"); } catch { /* 已退出 */ }
+    }, 5000);
+    reaper.unref?.();
+    killChild.on("close", () => clearTimeout(reaper));
   }
 
   async runScript(
@@ -183,7 +302,8 @@ export class SSHSandbox {
   private runSSH(
     args: string[],
     timeoutMs: number,
-    maxOutputBytes: number
+    maxOutputBytes: number,
+    onKill?: () => void
   ): Promise<{ stdout: string; stderr: string; exitCode: number; timedOut: boolean }> {
     return new Promise((resolve, reject) => {
       const child = spawn("ssh", args, {
@@ -195,10 +315,21 @@ export class SSHSandbox {
       let stderr = "";
       let resolved = false;
       let timedOut = false;
+      let killLaunched = false;
+
+      const launchKill = () => {
+        // R24A：杀本地 ssh 客户端只断连不杀远端树（无 pty 时 sshd 不发信号）——
+        // 超时/截断两条路径都经独立连接补发远端进程组击杀（幂等：只发一次）。
+        if (!killLaunched && onKill) {
+          killLaunched = true;
+          onKill();
+        }
+      };
 
       const timeout = setTimeout(() => {
         if (!resolved) {
           timedOut = true;
+          launchKill();
           child.kill("SIGKILL");
         }
       }, timeoutMs);
@@ -208,6 +339,7 @@ export class SSHSandbox {
         stdout += data.toString("utf-8");
         if (stdout.length > maxOutputBytes) {
           stdout = stdout.slice(0, maxOutputBytes) + "\n[output truncated]";
+          launchKill();
           child.kill("SIGTERM");
         }
       });
@@ -216,6 +348,7 @@ export class SSHSandbox {
         stderr += data.toString("utf-8");
         if (stderr.length > maxOutputBytes) {
           stderr = stderr.slice(0, maxOutputBytes) + "\n[output truncated]";
+          launchKill();
           child.kill("SIGTERM");
         }
       });

@@ -8,6 +8,22 @@ import * as os from "os";
 import * as path from "path";
 import { ServiceRegistry, EventBus } from "@evoclaw/core";
 import { ScheduleManager, type ScheduledTask } from "./schedule-manager";
+import type { SchedulerExecutionStore } from "./execution-log-store";
+
+import type { SchedulerExecutionStore, SchedulerExecutionRecord, SchedulerExecutionStats } from "./execution-log-store";
+
+/** R24S/S6 测试桩：记录台账写入（免 SQLite 依赖，行为面等价） */
+class FakeExecStore {
+  rows: Array<{ taskId: string; status: "completed" | "failed" | "missed"; error?: string }> = [];
+  init(): void {}
+  recordExecution(opts: { taskId: string; status: "completed" | "failed" | "missed"; error?: string }): boolean {
+    this.rows.push({ taskId: opts.taskId, status: opts.status, error: opts.error });
+    return true;
+  }
+  query(): SchedulerExecutionRecord[] { return []; }
+  stats(): SchedulerExecutionStats { return { total: 0, completed: 0, failed: 0, missed: 0, failureRate: 0 }; }
+  prune(): number { return 0; }
+}
 
 const iso = (offsetMs = 0): string => new Date(Date.now() + offsetMs).toISOString();
 
@@ -246,5 +262,39 @@ describe("ScheduleManager P7（pendingSlot/配额/恢复）", () => {
 
     expect(task.timezone).toBe("America/New_York");
     expect(readTasks().find((t) => t.id === task.id)?.timezone).toBe("America/New_York");
+  });
+
+  it("S6：配额跳过的 tick 落台账（missed 行）——运维可见静默缺口", async () => {
+    const store = new FakeExecStore();
+    const m = new ScheduleManager(registry, eventBus, {
+      dataDir: tmpDir,
+      failureNudgeThreshold: 0,
+      executionStore: store as unknown as SchedulerExecutionStore,
+    });
+    const handler = vi.fn(async () => {});
+    m.registerHandler("custom", handler);
+
+    const task = m.createTask({
+      name: "quota-ledger",
+      cronExpression: "0 0 1 1 *",
+      handlerType: "custom",
+      enabled: false,
+      quota: { windowMs: 60_000, limit: 1 },
+    });
+
+    const first = await m.triggerScheduled(task.id);
+    expect(first.success).toBe(true);
+    const second = await m.triggerScheduled(task.id);
+    expect(second.success).toBe(false);
+    expect(second.error).toBe("Quota exceeded");
+
+    // 台账：成功行 completed + 跳过行 missed（旧代码跳过路径不落台账 → 缺口不可见）
+    expect(store.rows).toEqual([
+      { taskId: task.id, status: "completed", error: undefined },
+      { taskId: task.id, status: "missed", error: "Quota exceeded" },
+    ]);
+    // 跳过不碰失败计数（不是 handler 失败）
+    expect(m.getTask(task.id)!.failureStreak).toBe(0);
+    await m.stop();
   });
 });

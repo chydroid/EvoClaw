@@ -78,3 +78,66 @@ describe("R21C FileSystemManager 伪文件系统写拒绝（纵深防御）", ()
     }
   });
 });
+
+/**
+ * R24I 举一反三族回归：
+ *  - I2：operateAbsolute 的父树 realpath 判据（祖先目录是 symlink 不误伤，
+ *        文件级 symlink 调包仍拦）；
+ *  - I3：resolvePath 的 ".." 判定改按**段**（文件名含 .. 不再被拒）。
+ */
+describe("R24I FileSystemManager 符号链接/穿越判据", () => {
+  let dir: string;
+  let mgr2: FileSystemManager;
+
+  beforeAll(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "evoclaw-fsm-r24i-"));
+    mgr2 = new FileSystemManager(new ServiceRegistry(), new EventBus());
+    mgr2.setBasePath(dir);
+  });
+
+  afterAll(() => {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  });
+
+  it("I2：父目录是 symlink（/tmp→/private/tmp 同族形态）时普通文件不被误拒", async () => {
+    const realDir = path.join(dir, "realdir");
+    fs.mkdirSync(realDir);
+    const linkDir = path.join(dir, "linkdir");
+    fs.symlinkSync(realDir, linkDir, "dir");
+    const target = path.join(linkDir, "inner.txt");
+    // create：父链 realpath 后仍在父树内 → 放行
+    const res = await mgr2.operateAbsolute(target, "via-symlink-parent", "create");
+    expect(res.created).toBe(true);
+    expect(fs.readFileSync(path.join(realDir, "inner.txt"), "utf-8")).toBe("via-symlink-parent");
+  });
+
+  it("I2：文件级 symlink 调包（目标逃逸出父目录树）仍拒绝", async () => {
+    // 授权路径的父目录 realpath = realA；文件 symlink 指向 realB（realA 之外）
+    // → 实际写目标逃逸出父树，必须拦（「授权写 A 实际写 B」调包形态）
+    const realA = path.join(dir, "realA");
+    const realB = path.join(dir, "realB.txt");
+    fs.mkdirSync(realA);
+    fs.writeFileSync(realB, "real target outside parent tree");
+    const escape = path.join(realA, "swapped.txt");
+    fs.symlinkSync(realB, escape, "file");
+    await expect(mgr2.operateAbsolute(escape, "evil", "modify", true)).rejects.toThrow(
+      /outside its parent/,
+    );
+  });
+
+  it("I3：文件名含 .. 字样的合法相对路径不再被拒（段判定）", async () => {
+    // 旧版 includes("..") 子串判定会把 report..final.md、a..b.txt 这类文件名一并拒绝。
+    // 写入能成功 = 段判定已放行文件名里的 ..（这是行为面证明，最稳）。
+    await mgr2.writeFile("a..b.txt", "x");
+    expect(fs.readFileSync(path.join(dir, "a..b.txt"), "utf-8")).toBe("x");
+  });
+
+  it("I3：真正的 ../ 段逃逸仍拒绝", async () => {
+    await expect(mgr2.readFile("../escape.txt")).rejects.toThrow(/traversal/);
+    await expect(mgr2.readFile("a/../../escape.txt")).rejects.toThrow(/traversal/);
+  });
+});

@@ -83,6 +83,44 @@ describe("LocalSandboxBackend", () => {
     expect(result.durationMs).toBeGreaterThanOrEqual(400);
   });
 
+  // R24A 举一反三：detached spawn 后超时/截断须整组击杀——
+  // sh -c 的孙进程（sleep）若只杀顶层会 reparent 成孤儿烧 CPU。
+  it.skipIf(process.platform === "win32")("timeout 后孙进程随组覆灭（无孤儿）", async () => {
+    const { spawnSync } = await import("node:child_process");
+    // 唯一化时长，防 pgrep -f 匹配到并发测试的同形命令
+    const secs = `47.${Date.now() % 1000}`;
+    const result = await backend.execute(
+      ["sh", "-c", `sleep ${secs} & sleep ${secs} & wait`],
+      { timeoutMs: 400, workdir: os.tmpdir() },
+    );
+    expect(result.timedOut).toBe(true);
+    // 等组 KILL 生效
+    await new Promise((r) => setTimeout(r, 300));
+
+    // 方括号字面不命中自身 cmdline：pgrep -f "sleep 4[7].NNN" 只匹配真实 sleep
+    const alive = spawnSync("sh", ["-c", `pgrep -f "sleep 4[7].${secs.slice(4)}"`], {
+      encoding: "utf-8",
+    });
+    expect(alive.stdout.trim()).toBe("");
+  });
+
+  it.skipIf(process.platform === "win32")("截断后孙进程随组覆灭（无孤儿）", async () => {
+    const { spawnSync } = await import("node:child_process");
+    const secs = `48.${Date.now() % 1000}`;
+    const result = await backend.execute(
+      // 先狂打印触发截断，树里还挂着 sleep 孙进程
+      ["sh", "-c", `sleep ${secs} & sleep ${secs} & yes | head -c 10000`],
+      { timeoutMs: 5000, workdir: os.tmpdir(), maxOutputBytes: 100 },
+    );
+    expect(result.error).toContain("truncated");
+    await new Promise((r) => setTimeout(r, 300));
+
+    const alive = spawnSync("sh", ["-c", `pgrep -f "sleep 4[8].${secs.slice(4)}"`], {
+      encoding: "utf-8",
+    });
+    expect(alive.stdout.trim()).toBe("");
+  });
+
   it("maxOutputBytes 截断输出", async () => {
     // 输出 10000 字符，限制 100 字节
     const result = await backend.execute(

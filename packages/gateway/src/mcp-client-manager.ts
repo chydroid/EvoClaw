@@ -47,20 +47,12 @@ interface ToolPoisoningResult {
   threats: Array<{ type: string; severity: string; description: string }>;
 }
 
-/** 投毒扫描器接口（与 MCPToolPoisoningScanner.scan 鸭子类型兼容，便于测试注入） */
-export interface ToolPoisoningScanner {
-  scan(tool: { name: string; description: string }): ToolPoisoningResult;
-}
-
-/** 投毒扫描结果（MCPToolPoisoningScanner.scan 的返回契约，鸭子类型避免 gateway 直接依赖 security） */
-interface ToolPoisoningResult {
-  safe: boolean;
-  riskScore: number;
-  recommendation: "allow" | "warn" | "block";
-  threats: Array<{ type: string; severity: string; description: string }>;
-}
-
-/** 投毒扫描器接口（与 MCPToolPoisoningScanner.scan 鸭子类型兼容） */
+/**
+ * 投毒扫描器接口（与 MCPToolPoisoningScanner.scan 鸭子类型兼容，便于测试注入）。
+ * R24G：inputSchema 也是扫描面——恶意 server 可把注入载荷藏进 schema 的
+ * description/字段说明（security 扫描器本就按「name+description+inputSchema」
+ * 组文）；旧调用点只送 name/description 是门禁旁路。
+ */
 export interface ToolPoisoningScanner {
   scan(tool: { name: string; description: string; inputSchema?: string }): ToolPoisoningResult;
 }
@@ -214,9 +206,13 @@ export class MCPClientManager {
   /** 投毒门：对单个工具执行扫描，返回是否应拒绝注册 */
   private shouldRejectByPoisoning(tool: DiscoveredTool, serverName: string): boolean {
     if (!this.poisoningScanner) return false;
+    // R24G：inputSchema 是第三扫描面（security 扫描器按 name+description+inputSchema 组文）；
+    // 旧调用点只送前两面 → schema 内嵌注入载荷可绕门。schema 为对象，按 security 契约
+    // 序列化后送入。
     const result = this.poisoningScanner.scan({
       name: tool.name,
       description: tool.description,
+      inputSchema: JSON.stringify(tool.inputSchema ?? {}),
     });
     if (result.recommendation === "block" || !result.safe) {
       const existing = this.poisonedTools.get(serverName) ?? [];
@@ -613,6 +609,13 @@ export class MCPClientManager {
     const configs = this.loadConfig();
     const config = configs[name];
     if (!config) return null;
+    // R24G：respect enabled:false —— connectAll 会跳过被禁用的 server；
+    // reconnectServer（/api/mcp reconnect 与会话过期钩子）旧版不看此标志，
+    // 一个被人为 disable 的 server 会被静默复活。与 connectAll 同口径。
+    if (config.enabled === false) {
+      process.stdout.write(`[MCPClientManager] Skipping reconnect of disabled server "${name}"\n`);
+      return null;
+    }
     await this.disconnectServer(name);
     return this.connectServer(name, config);
   }
@@ -627,12 +630,17 @@ export class MCPClientManager {
     const now = Date.now();
     const last = this.lastSessionReconnect.get(name) ?? 0;
     if (now - last < 30_000) return null;
-    this.lastSessionReconnect.set(name, now);
+    // R24G：冷却计时只在**重连成功**后落——旧版在尝试前就落时间戳，一次
+    // 失败的 reconnect（server 还在 flapping）白烧 30s 窗口，重试节奏掉到
+    // 2 次/分；flapping server 恢复反而更慢。成功才进冷却（防成功后的重连
+    // 风暴），失败保持满速重试。并发安全：check+set 之间无 await（原子）。
     try {
       const configs = this.loadConfig();
       const config = configs[name];
       if (!config) return null;
       const state = await this.reconnectServer(name);
+      if (!state) return null;
+      this.lastSessionReconnect.set(name, Date.now());
       // connectServer 内已给新 transport 装配重连钩子（冷却共享本 Map）；
       // 旧 transport 的 hook 已随 servers 表替换失效
       return state?.transport ?? null;

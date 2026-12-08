@@ -48,6 +48,15 @@ export class CrossProcessLock {
   private static readonly LOCK_SUFFIX = ".lock";
   private static readonly DEFAULT_TIMEOUT_MS = 60_000;
   private static readonly POLL_INTERVAL_MS = 100;
+  /**
+   * R24I（举一反三）：锁最长持有年龄（回扫）。旧版 stale 判定只看 PID 存活——
+   * 一个「活但卡死」的持有者（withLock 内 deadlock、或挂在悬挂 NFS/WSL 挂载点上的
+   * 同步 FS 读）会让锁被**无限期**持有，所有其他进程的 acquire 都轮询到超时抛错，
+   * 永久饿死（acquiredAt 字段此前写了但没有任何消费者，等于死码）。现加一个
+   * 最大持有年龄：锁龄超过此值即视为可抢占的 stale（即便 owner 仍存活），
+   * 把「活而卡死」从无限饥饿降为有界（默认 10min，远超任何合法临界区）。
+   */
+  private static readonly MAX_LOCK_HOLD_MS = 10 * 60_000;
   /** 本次 acquire 持有的 token（用于 release 时避免误删同进程其他实例后来获得的锁） */
   private heldToken: string | null = null;
   /** 锁目录不可用（构造时探明：目录不存在且无法创建）→ acquire 立即上抛 ELOCKDIR */
@@ -117,7 +126,10 @@ export class CrossProcessLock {
         try {
           const raw = fsSync.readFileSync(this.lockPath, "utf-8");
           const data = JSON.parse(raw) as { pid: number; token?: string; acquiredAt: number };
-          if (!this.isProcessAlive(data.pid)) {
+          // R24I：stale 判定 = 「owner 已死」 **或** 「锁龄超过 MAX_LOCK_HOLD_MS」。
+          // 后者治「活而卡死」持有者（deadlock / 悬挂挂载）的无限期锁饥饿。
+          const lockAge = Number.isFinite(data.acquiredAt) ? Date.now() - data.acquiredAt : Infinity;
+          if (!this.isProcessAlive(data.pid) || lockAge > CrossProcessLock.MAX_LOCK_HOLD_MS) {
             // Stale lock — 带 token 的 CAS 抢占，避免 TOCTOU 竞态：
             // 两个进程同时判 stale 时，都尝试 rename 带特定 token 的锁文件，
             // 只有 token 匹配的那次 rename 成功；另一个的 rename 因文件已变化而失败。
@@ -289,11 +301,19 @@ async operateAbsolute(
   if (pseudoDeny) throw new Error(pseudoDeny);
   // 授权的是哪个路径就必须是哪个路径：realpath 后必须仍指向同一目标，
   // 防止用符号链接把一次「可写 A」的授权偷换成「实际写 B」。
+  // R24I（举一反三）：旧版比对「realpath(fullPath) !== fullPath」——一旦**祖先**
+  // 是文件系统根符号链接（macOS /tmp→/private/tmp、/var→/private/var）或父目录
+  // 本身是 symlink，即便写的是一个规整的普通文件也会误判为「符号链接偷换目标」
+  // 而拒绝。正确不变量是「解析后的目标仍落在解析后的**父目录**里」：把 fullPath
+  // 的父目录与自身都 realpath 成规范形，只拒绝目标**逃逸出父目录树**（真正的
+  // 文件级 symlink 调包），同目录内的普通文件 / 根 symlink 一律放行。
   if (fsSync.existsSync(fullPath)) {
+    const realParent = await fsSync.promises.realpath(path.dirname(fullPath));
     const real = await fsSync.promises.realpath(fullPath);
-    if (real !== fullPath && path.resolve(real) !== fullPath) {
+    const sameTree = real === realParent || real.startsWith(realParent + path.sep);
+    if (!sameTree) {
       throw new Error(
-        `Symbolic link target mismatch: authorized "${fullPath}" resolves to "${real}". Refusing to operate on a different target.`,
+        `Symbolic link target mismatch: authorized "${fullPath}" resolves to "${real}", outside its parent "${realParent}". Refusing to operate on a different target.`,
       );
     }
     // 符号链接偷换目标：realpath 后仍落在 /dev、/proc、/sys → 拒绝（词法检查
@@ -516,8 +536,10 @@ async modifyFile(relativePath: string, content: string): Promise<{ path: string;
       throw new Error(`Access denied: absolute paths are not allowed. Use relative paths within the workspace.`);
     }
 
-    // Block path traversal
-    if (normalized.includes("..")) {
+    // Block path traversal（R24I 举一反三：按**段**判，非子串——
+    // 旧版 includes("..") 把 report..final.md、a..b.txt 等合法文件名也拒了。
+    // 绝对路径上面已拒，剩下的相对段里只有严格等于 ".." 的段才是真逃逸。
+    if (normalized.split("/").includes("..")) {
       throw new Error(`Access denied: path traversal ("..") is not allowed.`);
     }
 

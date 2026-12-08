@@ -380,21 +380,67 @@ export class ScheduleManager {
    * 重启存活：loadTasks 恢复时由 start() 统一重挂（过去时刻立即触发、未来时刻挂定时器）。
    */
   private armOneShot(task: ScheduledTask): void {
+    // R24S：三重守门治本一次性任务「幽灵再触发」族（S1/S2 同根因）：
+    // 1. runningTasks 守卫——updateTask 在首跑 in-flight 时重挂定时器会变成
+    //    delay=0 的第二发（首跑的 .then(completeOneShot) 与新定时器双双触发）；
+    //    首跑结束后任务已被 completeOneShot 停用，无需再挂。
+    // 2. 定时器触发时复查任务仍存在——deleteTask/updateTask 与触发竞争时
+    //    （回调已出 oneShotTimers 表、runTask 尚未入 runningTasks 的窗口），
+    //    已删任务不得再执行（孤儿对象跑 handler + 台账/事件记账给不存在的任务）。
     if (!task.runAt || this.cronJobs.has(task.id) || this.oneShotTimers.has(task.id)) return;
+    if (this.runningTasks.has(task.id)) return;
     // R23A：经解析器（带偏移戳直接 parse、naive 按任务时区）——与 createTask 同源，
     // 即便磁盘上是旧版存下的 naive 值也按 task.timezone 解释，不裸 Date.parse 二次漂移
     const delay = Math.max(0, resolveOneShotRunAtMs(task.runAt, task.timezone) - Date.now());
     const timer = setTimeout(() => {
       this.oneShotTimers.delete(task.id);
-      void this.runTask(task, "manual").then(() => this.completeOneShot(task));
+      // R24S：删除/停用竞态守门（S1）——回调出表后 runTask 尚未入 runningTasks
+      // 的窗口内，deleteTask/updateTask(enabled:false) 都合法；已删/停用任务不得再执行。
+      const live = this.tasks.get(task.id);
+      if (!live || !live.enabled) return;
+      // firedRunAt 必须在触发时捕获（task 是活对象；in-flight 期间用户可能已改 runAt）
+      const firedRunAt = task.runAt;
+      void this.runTask(task, "manual").then(() => this.completeOneShot(task, firedRunAt));
     }, delay);
     timer.unref?.();
     this.oneShotTimers.set(task.id, timer);
   }
 
-  /** 一次性任务完成后停用并清除 runAt 排程字段（保留任务记录供 history 追溯，不删除）。 */
-  private completeOneShot(task: ScheduledTask): void {
+  /**
+   * 一次性任务完成后停用（保留任务记录供 history 追溯，不删除）。
+   * R24S/S3：清除 runAt 排程字段——注释早已承诺「清除」但旧代码没做：
+   * runAt 残留 + enabled 翻回 true（用户重新启用）会经 armOneShot 以 delay=0
+   * **立即重放已完成的任务**。终态语义：完成即消耗掉 runAt，再触发须显式给新时刻。
+   *
+   * @param firedRunAt 本次触发的 runAt。若首跑 in-flight 期间用户 updateTask 改了
+   *   runAt（重排语义），则**不**消耗新时刻——任务保持 enabled 并在新时刻重挂。
+   */
+  private completeOneShot(task: ScheduledTask, firedRunAt?: string): void {
+    // R24S：任务在首跑 in-flight 期间被删除 → 不触碰孤儿对象、不发事件、不落盘
+    if (!this.tasks.has(task.id)) return;
+
+    // R24S/S3：首跑 in-flight 期间用户重排了 runAt（仍是一次性、给了新时刻）：
+    // 旧时刻已被本次跑消耗，runningTasks 此刻已清，可安全重挂新时刻。
+    if (firedRunAt !== undefined && task.runAt && task.runAt !== firedRunAt && !task.cronExpression) {
+      if (task.enabled) this.armOneShot(task);
+      return;
+    }
+
+    // R24S：首跑 in-flight 期间用户把任务转回了周期任务（runAt 清空 + cron 生效）：
+    // updateTask 已重挂 cron；这里只消耗掉一次性时刻，不动 enabled、不停 cron
+    //（旧代码的无条件停用会误杀用户刚转好的周期任务——S3 族的同根延伸）。
+    if (task.cronExpression) {
+      task.runAt = undefined;
+      this.saveTasks();
+      return;
+    }
+
+    // 正常终态：一次性跑完 → 停用 + 消耗 runAt
+    //（旧代码不清 runAt：runAt 残留 + enabled 翻回 true 会经 armOneShot
+    // 以 delay=0 **立即重放已完成任务**。再触发须显式给新时刻。）
     task.enabled = false;
+    task.runAt = undefined;
+    task.nextRun = undefined;
     task.updatedAt = new Date();
     this.stopTask(task.id);
     this.saveTasks();
@@ -423,23 +469,33 @@ export class ScheduleManager {
 
     // 一次性原语：runAt 变更（含删除）时按 createTask 同门校验 ISO 时间戳
     let pinnedUpdateRunAt: string | undefined;
+    let clearRunAt = false;
     if (updates.runAt !== undefined) {
       const raw = updates.runAt;
       if (!raw) {
-        throw new Error(`Invalid runAt: "${raw}"（需 ISO 时间戳；置 undefined/"" 转回周期任务需同时给 cronExpression）`);
+        // R24S/S4："" 是文档承诺的「转回周期任务」路径——旧代码在此直接抛错，
+        // 且「需同时给 cronExpression」的提示其实救不了（抛在前、cron 判断在后），
+        // 模型被错误文案引导反复重试同一失败调用。现：清空 runAt，任务必须
+        // 有周期表达式（现存或本次更新提供）否则明确报「无调度原语」。
+        const cronAfterUpdate = updates.cronExpression ?? task.cronExpression;
+        if (!cronAfterUpdate) {
+          throw new Error(`runAt 置空转回周期任务需有 cronExpression（本次给或任务现存）`);
+        }
+        clearRunAt = true;
+      } else {
+        // R23A：naive 戳按「本次更新后的有效时区」解释（updates.timezone 优先，回落任务现存时区），
+        // 对齐 createTask 与 hermes zone_for_job；绝对戳原样
+        const ms = resolveOneShotRunAtMs(raw, updates.timezone ?? task.timezone);
+        if (!Number.isFinite(ms)) {
+          throw new Error(`Invalid runAt: "${raw}"（需 ISO 时间戳；无偏移时刻按任务时区读）`);
+        }
+        if (ms - Date.now() > 30 * 24 * 60 * 60_000) {
+          throw new Error(`runAt 距现在超过 30 天：${raw}（一次性任务上限）`);
+        }
+        // 钉死绝对时刻（Z 形）：落盘 / armOneShot / 台账不再经时区二次解释
+        pinnedUpdateRunAt = new Date(ms).toISOString();
+        task.nextRun = new Date(ms);
       }
-      // R23A：naive 戳按「本次更新后的有效时区」解释（updates.timezone 优先，回落任务现存时区），
-      // 对齐 createTask 与 hermes zone_for_job；绝对戳原样
-      const ms = resolveOneShotRunAtMs(raw, updates.timezone ?? task.timezone);
-      if (!Number.isFinite(ms)) {
-        throw new Error(`Invalid runAt: "${raw}"（需 ISO 时间戳；无偏移时刻按任务时区读）`);
-      }
-      if (ms - Date.now() > 30 * 24 * 60 * 60_000) {
-        throw new Error(`runAt 距现在超过 30 天：${raw}（一次性任务上限）`);
-      }
-      // 钉死绝对时刻（Z 形）：落盘 / armOneShot / 台账不再经时区二次解释
-      pinnedUpdateRunAt = new Date(ms).toISOString();
-      task.nextRun = new Date(ms);
     }
 
     // 批次①：IANA 时区校验（与 createTask 双门同验，防 update 旁路静默平移）
@@ -454,6 +510,14 @@ export class ScheduleManager {
     // R23A：runAt 以钉死的绝对时刻覆盖 raw naive 串（与 createTask 落盘形态一致）
     if (pinnedUpdateRunAt !== undefined) {
       safeUpdates.runAt = pinnedUpdateRunAt;
+    }
+    // R24S/S4：runAt 清空（转回周期任务）——safeUpdates 里的 runAt: "" 必须删掉，
+    // 否则 Object.assign 会把它写回 task（runAt 残留会让「重新启用」经 armOneShot
+    // 以 delay=0 立即重放已完成任务，S3 族），改直接删 task.runAt 键。
+    if (clearRunAt) {
+      delete safeUpdates.runAt;
+      delete task.runAt;
+      task.nextRun = undefined;
     }
     // 批次①：凭据门禁——handlerConfig 变更时同 createTask 双门同验（防 update 旁路）
     if (updates.handlerConfig) {
@@ -589,15 +653,19 @@ export class ScheduleManager {
     }
   }
 
-  /** 投递闭环：把一次运行终态写入 SQLite 台账（best-effort，缺 store 或写失败均不阻断）。 */
-  private recordExecution(taskId: string, result: TaskRunResult): void {
+  /**
+   * 投递闭环：把一次运行终态写入 SQLite 台账（best-effort，缺 store 或写失败均不阻断）。
+   * @param statusOverride R24S/S6：非 handler 终态的记账（如配额 skipped tick → "missed" 行），
+   *   缺省按 result.success 推导 completed/failed。
+   */
+  private recordExecution(taskId: string, result: TaskRunResult, statusOverride?: "missed"): void {
     if (!this.executionStore) return;
     try {
       this.executionStore.recordExecution({
         taskId,
         runAt: result.runAt,
         completedAt: new Date(),
-        status: result.success ? "completed" : "failed",
+        status: statusOverride ?? (result.success ? "completed" : "failed"),
         durationMs: result.duration,
         error: result.error,
         outputSummary:
@@ -952,6 +1020,10 @@ export class ScheduleManager {
         duration: 0,
         error: "Quota exceeded",
       };
+      // R24S/S6：配额跳过的 tick 也落台账（missed 行）——旧代码在记账前 return，
+      // 运维在 getExecutionHistory/台账里看不见这些静默缺口（任务停摆 vs 记账不对称）。
+      // 不碰 failureStreak/errorCount（跳过不是 handler 失败）。
+      this.recordExecution(task.id, result, "missed");
       this.eventBus.publish(
         "scheduler.task_skipped",
         { taskId: task.id, name: task.name, reason: "quota", quota: task.quota },
@@ -966,9 +1038,12 @@ export class ScheduleManager {
     // P7：派发前持久认领窗口（at-most-once）。同步落盘，崩溃后可据此恢复一次。
     // 手动 run-now 不写认领窗口——它不代表一个「计划发生时刻」，写了会让重启误补跑。
     if (trigger === "scheduled") {
-      const scheduledAt = (task.nextRun ?? new Date()).toISOString();
+      // R24S/S7：catch-up 补跑（reconcile 写的 pendingSlot 带 recovered 标记、scheduledAt
+      // 是真实错过槽位时刻）——旧代码无条件覆写成 nextRun(now)，崩溃恢复会把补跑认领
+      // 时刻误记为 now（at-most-once 台账漂移）。保留其 scheduledAt 只换 owner/stamp。
+      const preserved = task.pendingSlot?.recovered ? task.pendingSlot.scheduledAt : undefined;
       task.pendingSlot = {
-        scheduledAt,
+        scheduledAt: preserved ?? (task.nextRun ?? new Date()).toISOString(),
         stampedAt: new Date().toISOString(),
         owner: process.pid,
       };
