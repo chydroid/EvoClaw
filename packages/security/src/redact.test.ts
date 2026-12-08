@@ -122,6 +122,13 @@ describe("redactObject", () => {
     const result = redactObject(obj, 0);
     expect(result).toBe(obj);
   });
+
+  it("★ R23E：数字形态的敏感键值同样打码（凭据被 JSON 装载成 number 不漏放）", () => {
+    const obj = { access_key: 9182736455463728, port: 8080 };
+    const result = redactObject(obj);
+    expect(result.access_key).toBe("[REDACTED:credential]");
+    expect(result.port).toBe(8080); // 非敏感键数字原样保留
+  });
 });
 
 describe("redactUrlCredentials", () => {

@@ -195,6 +195,14 @@ export interface SessionPersistenceDeps {
   pluginManager?: PluginManager | null;
   /** 压缩触发原因（钩子载荷）：auto=token 超限，manual=斜杠命令，byte_guard=字节守卫。 */
   compactionReason?: "auto" | "manual" | "overflow" | "byte_guard";
+  /**
+   * R23K：会话所属 agentId 解析器（可选）。SessionManager 树（sessions/<agentId>/<sid>）
+   * 的写入端用它把轮次归属到真实 agent（ACP/路由 agent 如 "acp-agent"）——
+   * 此前 persistEarlyReturn 硬编码 "default"，与 chat() 入口按 context.agentId
+   * 写 user 轮的路径写进**两棵不同的树**，重启后按真实 agentId 重载看不到。
+   * 未提供时回落 "default"（既有行为不变）。
+   */
+  agentIdForSession?: (sessionId: string) => string;
 }
 
 /** Compute the file path for a session's JSONL persistence file */
@@ -306,7 +314,9 @@ export function persistEarlyReturn(
   // Note: user turn was already persisted at chat() entry, so only persist assistant turn
   if (deps.sessionManager) {
     try {
-      const agentId = "default";
+      // R23K：按会话真实 agentId 归属（此前硬编码 "default"，非 default agent
+      // 的早返回轮次写错树；未装配解析器时保持 "default" 旧行为）
+      const agentId = deps.agentIdForSession?.(sessionId) ?? "default";
       deps.sessionManager.getOrCreateSession(agentId, sessionId);
       deps.sessionManager.appendTurn(agentId, sessionId, {
         turnIndex: 0, role: "assistant", content: assistantReply, timestamp: new Date().toISOString(),

@@ -212,6 +212,10 @@ export function containsSecret(text: string): boolean {
  * 脱敏对象中的敏感字段（递归）。
  * 字段名匹配 /key|secret|token|password|passwd|credential/i 的字符串值会被脱敏。
  *
+ * ★ R23E（hermes 5a75ee30e49 同族）：凭据以 **number** 形态存在时同样打码
+ *   （JSON/YAML 装载器把 18 位数字凭据解析成 number，字符串专属门会漏放）：
+ *   敏感键名下的有限 number（整数）整体打码，不做前后缀保留（整数无法安全切前缀）。
+ *
  * @param obj 待脱敏的对象
  * @param depth 最大递归深度（默认 5）
  */
@@ -229,8 +233,12 @@ export function redactObject<T>(obj: T, depth = 5): T {
   if (typeof obj === "object" && obj instanceof Object) {
     const result: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(obj as Record<string, unknown>)) {
-      if (typeof value === "string" && /key|secret|token|password|passwd|credential|authorization/i.test(key)) {
+      const sensitiveKey = /key|secret|token|password|passwd|credential|authorization/i.test(key);
+      if (sensitiveKey && typeof value === "string") {
         result[key] = maskSecret(value);
+      } else if (sensitiveKey && typeof value === "number" && Number.isFinite(value)) {
+        // 数字形态凭据（API id / 长数字密钥）：整体打码
+        result[key] = "[REDACTED:credential]";
       } else {
         result[key] = redactObject(value, depth - 1);
       }

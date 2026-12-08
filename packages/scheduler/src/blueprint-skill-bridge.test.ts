@@ -248,11 +248,26 @@ describe("exportBlueprintToSkillMd", () => {
 
     expect(md).toContain("name: exported-skill");
     expect(md).toContain('schedule: "0 9 * * *"');
-    expect(md).toContain('deliver: "notify"');
+    // R23B：默认 deliver（notify）不回写——该行是死字段，避免导出不生效的假面
+    expect(md).not.toContain('deliver:');
+    expect(md).not.toContain("投递:");
     expect(md).toContain("model: \"claude-sonnet\"");
     expect(md).toContain("provider: \"anthropic\"");
     expect(md).toContain('enabled_toolsets: ["file", "web"]');
     expect(md).toContain("# exported-skill");
+  });
+
+  it("非默认 deliver 保留回写（hermes 兼容面）", () => {
+    const spec: BlueprintSpec = {
+      skillName: "custom-deliver",
+      schedule: "0 9 * * *",
+      deliver: "origin",
+      prompt: "Do something",
+      noAgent: false,
+    };
+    const task = { description: "Test task" } as any;
+    const md = exportBlueprintToSkillMd(task, spec);
+    expect(md).toContain('deliver: "origin"');
   });
 
   it("导出后可被 parseBlueprintFromSkillMd 重新解析", () => {

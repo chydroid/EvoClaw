@@ -98,6 +98,51 @@ describe("SessionManager", () => {
       const result = sm.deleteSession("agent-1", "nonexistent");
       expect(result).toBe(false);
     });
+
+    // ── R23H 回归：路径穿越防线 + 归档会话原地复活 ──
+
+    it("R23H: `..` sessionId 不得逃出会话目录（删除拒绝，不误删 agent 目录）", () => {
+      const victim = sm.createSession("agent-1", { sessionId: "victim" });
+      const victimDir = path.join(config.sessionsDir, "agent-1", "victim");
+      expect(fs.existsSync(victimDir)).toBe(true);
+
+      // 穿越到父目录（agent-1 目录）的删除请求必须被拒
+      expect(sm.deleteSession("agent-1", "..")).toBe(false);
+      expect(fs.existsSync(victimDir)).toBe(true); // 受害者仍在
+      // 穿越到 sessionsDir 根同样被拒
+      expect(sm.deleteSession("agent-1", "../agent-1")).toBe(false);
+      expect(fs.existsSync(victimDir)).toBe(true);
+    });
+
+    it("R23H: 自定义 sessionId 含 `..` 时 createSession 拒绝创建（不出界建目录）", () => {
+      expect(() => sm.createSession("agent-1", { sessionId: "../escape" })).toThrow(/路径逃逸/);
+      expect(fs.existsSync(path.join(config.sessionsDir, "escape"))).toBe(false);
+    });
+
+    it("R23H: archived 会话再次 getOrCreate 时原地复活（元数据链保留，不冲掉 title/turnCount）", () => {
+      const session = sm.createSession("agent-1", { sessionId: "to-arch" });
+      sm.appendTurn("agent-1", session.sessionId, {
+        turnIndex: 0, role: "user", content: "hello", timestamp: new Date().toISOString(),
+      });
+      sm.archiveSession("agent-1", session.sessionId, "test");
+      let meta = sm.loadSessionMeta("agent-1", session.sessionId);
+      expect(meta!.status).toBe("archived");
+      expect(meta!.turnCount).toBe(1);
+
+      const revived = sm.getOrCreateSession("agent-1", session.sessionId);
+      expect(revived.status).toBe("active");
+      expect(revived.turnCount).toBe(1); // 计数保留（旧行为会冲回 0）
+      expect(revived.predecessorSessionId).toBe(meta!.predecessorSessionId);
+    });
+
+    it("R23H: 正常 sessionId 的删除/读取路径不受影响", () => {
+      const s = sm.createSession("agent-1", { sessionId: "ok" });
+      sm.appendTurn("agent-1", s.sessionId, {
+        turnIndex: 0, role: "user", content: "x", timestamp: new Date().toISOString(),
+      });
+      expect(sm.loadSessionMeta("agent-1", s.sessionId)?.turnCount).toBe(1);
+      expect(sm.deleteSession("agent-1", s.sessionId)).toBe(true);
+    });
   });
 
   describe("Transcript I/O", () => {

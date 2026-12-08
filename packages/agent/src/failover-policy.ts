@@ -712,6 +712,11 @@ const MESSAGE_RULES: readonly MessageRule[] = [
   //   CONTEXT_OVERFLOW_PATTERNS 措辞，使其成为超集——否则 classifier 判
   //   type=context_overflow、policy 却判 unclassified，reason 欠具体）
   [/context.length.exceeded|request_too_large|input.exceeds.the.maximum.number.of.tokens|input.token.count.exceeds|input.is.too.long|maximum.context.length|too.many.tokens|token.limit|context.window|reduce.the.length|prompt.is.too.long|prompt.exceeds.max.length|max_model_len/, "context_overflow"],
+  // ★ R23D（hermes 871072e10a4 同族，与 classifier CONTEXT_OVERFLOW_PATTERNS 同源）：
+  //   溢出只命名在结构化 error.code（OpenAI context_length_exceeded /
+  //   Consus/Mesh 网关 context_window_exceeded）而 message 被网关换成泛文案
+  //   → 也判 context_overflow。只匹配 "code" 键值，避免散文误判
+  [/"code"\s*:\s*["']?context_(?:length|window)_exceeded["']?/i, "context_overflow"],
   // ★ 2026-12 R14（hermes `5a501e5eeb2`）：逐 provider 输入溢出措辞（DeepInfra /
   //   HF TGI / DashScope / SiliconFlow）——与 classifier CONTEXT_OVERFLOW_PATTERNS
   //   同源；422 路由（TGI 校验错）经 4xx 泛化兜底也能拿到 context_overflow 而非 format。
@@ -719,7 +724,12 @@ const MESSAGE_RULES: readonly MessageRule[] = [
   // 图片过大（hermes `_IMAGE_TOO_LARGE_PATTERNS`）
   [/image.exceeds|image.too.large|image_too_large|image.size.exceeds|image.dimensions.exceed/, "image_too_large"],
   // 请求体过大
-  [/request.entity.too.large|payload.too.large|error.code:.?413/, "payload_too_large"],
+  // ★ R23D（hermes 33c9cb3dc79 同族）：请求体字节数才算 payload cap——
+  //   裸 "body exceeds N bytes" 也读 **response** 限制（"response: body exceeds …"
+  //   走压缩改不了响应上限），必须点名请求体（OpenCode Go 的 "decoded body" /
+  //   泛指 "request body"）才归 payload_too_large。
+  //   词内分隔符容错（点/空格/下划线/连字符）——既有测试断言裸空格形态
+  [/\brequest[.\s_-]*entity[.\s_-]*too[.\s_-]*large|\bpayload[.\s_-]*too[.\s_-]*large|\berror[.\s_-]*code[.\s_-]*:?413|\b(?:decoded|request) body exceeds \d+ bytes/i, "payload_too_large"],
   // 限流（★ 2026-11-29 F1 归族：补 quota.exceeded / please.wait / retry.after
   //   的宽松形态——classifier 早已把这些措辞判 rate_limit，本表缺席会让
   //   reason=unclassified 与 type=rate_limit 相反）

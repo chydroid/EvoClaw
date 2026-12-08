@@ -126,6 +126,12 @@ const CONTEXT_OVERFLOW_PATTERNS = [
   /too.many.tokens/i,
   /token.limit/i,
   /ollama.error.*context.length.exceeded/i,
+  // ★ R23D（hermes 871072e10a4 同族）：溢出**只**命名在结构化 error.code
+  //   （OpenAI "context_length_exceeded"、Consus/Mesh 等网关 "context_window_exceeded"）
+  //   而 message 被网关换成泛泛文案时，也必须判溢出——此前落 4xx 兜底
+  //   format_error 跳过 provider，丢掉唯一可行的压缩恢复路径。只匹配
+  //   `"code"` 键的值，避免把散文里提到的词误判
+  /"code"\s*:\s*["']?context_(?:length|window)_exceeded["']?/i,
 ];
 
 // ── ★ 2026-12 R14（hermes `5a501e5eeb2` 逐 provider 溢出措辞族）──
@@ -263,6 +269,11 @@ const PAYLOAD_TOO_LARGE_PATTERNS = [
   /body.*too.large/i,
   /413/i,
   /content.length.exceeds/i,
+  // ★ R23D（hermes 45182c70238/33c9cb3dc79 同族）：请求体字节数 cap
+  //   （OpenCode Go "decoded body exceeds 50331648 bytes"，400 包壳）→
+  //   压缩重试。必须点名**请求**体——裸 "body exceeds" 也会读响应限制
+  //   （"response: body exceeds …"），压请求体修不了响应上限
+  /\b(?:decoded|request) body exceeds \d+ bytes/i,
 ];
 
 /** OpenRouter upstream 429 模式（不轮换健康 key，因为上游 provider 已限流） */

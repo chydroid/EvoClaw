@@ -45,7 +45,12 @@ export interface BlueprintSpec {
   skillName: string;
   /** cron 表达式（必填） */
   schedule: string;
-  /** 投递方式（默认 "notify"） */
+  /**
+   * 投递声明（hermes 蓝图兼容字段，默认 "notify"）。
+   * R23B：EvoClaw 无 cron 输出出站推送通道（结果经 scheduler history /
+   * 执行台账拉取），本字段**不接入行为**（createTask 无 deliver 参数）——
+   * 仅为解析 hermes 风格 SKILL.md 的兼容保留；导出时不再回写（防假面）。
+   */
   deliver: string;
   /** 任务提示词 */
   prompt: string;
@@ -286,6 +291,9 @@ export function registerBlueprintSuggestion(
  */
 export function exportBlueprintToSkillMd(task: ScheduledTask, spec: BlueprintSpec): string {
   const toolsets = spec.enabledToolsets ? `\n      enabled_toolsets: [${spec.enabledToolsets.map((t) => `"${t}"`).join(", ")}]` : "";
+  // R23B：deliver 仅为 hermes 兼容保留（不接入行为），非默认值才回写（避免导出
+  // 出一行不生效的 "投递: notify" 假面）
+  const deliverLine = spec.deliver && spec.deliver !== "notify" ? `\n      deliver: "${spec.deliver}"` : "";
   const modelLine = spec.model ? `\n      model: "${spec.model}"` : "";
   const providerLine = spec.provider ? `\n      provider: "${spec.provider}"` : "";
   const noAgentLine = spec.noAgent ? "\n      no_agent: true" : "";
@@ -296,8 +304,7 @@ description: ${task.description || spec.skillName}
 metadata:
   hermes:
     blueprint:
-      schedule: "${spec.schedule}"
-      deliver: "${spec.deliver}"
+      schedule: "${spec.schedule}"${deliverLine}
       prompt: "${spec.prompt.replace(/"/g, '\\"')}"${modelLine}${providerLine}${noAgentLine}${toolsets}
 ---
 # ${spec.skillName}
@@ -307,7 +314,6 @@ metadata:
 ## 调度
 
 - Cron: \`${spec.schedule}\`
-- 投递: \`${spec.deliver}\`
 
 ## 任务定义
 

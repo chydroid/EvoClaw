@@ -576,7 +576,7 @@ export function registerSchedulerTools(
         },
         runAt: {
           type: "string",
-          description: "★ 一次性任务触发时刻（create / update 用）：ISO 时间戳（绝对时刻，如 2026-12-04T12:00:00Z）。到点触发一次后自动停用。给了 runAt/delayMs 即无需 cronExpression。",
+          description: "★ 一次性任务触发时刻（create / update 用）：ISO 时间戳。带 Z/±HH:MM 为绝对时刻（如 2026-12-04T12:00:00Z）；无偏移墙上钟按任务时区读（create 未给 timezone 时回落 EVOCLAW_TIMEZONE / Asia-Shanghai）。到点触发一次后自动停用。给了 runAt/delayMs 即无需 cronExpression。",
           required: false,
         },
         description: { type: "string", description: "Task description（create 用）", required: false },

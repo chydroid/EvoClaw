@@ -525,6 +525,23 @@ describe("fix-1: Payload too large errors", () => {
     const result = classifyLLMError(undefined, "payload too large");
     expect(result.type).toBe(LLMErrorType.PAYLOAD_TOO_LARGE);
   });
+
+  // R23D（hermes 45182c70238 同族）：请求体字节数 cap 措辞归 payload_too_large
+  it("R23D: 'decoded body exceeds N bytes'（OpenCode Go 400 包壳）归 payload_too_large", () => {
+    const result = classifyLLMError(400, "decoded body exceeds 50331648 bytes");
+    expect(result.type).toBe(LLMErrorType.PAYLOAD_TOO_LARGE);
+    expect(result.shouldCompact).toBe(true);
+  });
+
+  it("R23D: 'request body exceeds N bytes' 同归 payload_too_large", () => {
+    const result = classifyLLMError(400, "request body exceeds 10485760 bytes");
+    expect(result.type).toBe(LLMErrorType.PAYLOAD_TOO_LARGE);
+  });
+
+  it("R23D: 裸 'body exceeds' 不得误判 payload cap（可能读响应限制）", () => {
+    const result = classifyLLMError(400, "body exceeds limit");
+    expect(result.type).not.toBe(LLMErrorType.PAYLOAD_TOO_LARGE);
+  });
 });
 
 describe("fix-1: Provider policy blocked errors", () => {

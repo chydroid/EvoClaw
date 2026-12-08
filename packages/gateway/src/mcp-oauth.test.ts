@@ -123,6 +123,16 @@ describe("Token 存储", () => {
     expect(loadToken(badPath)).toBeNull();
   });
 
+  it("R23M：权限过于宽松的 token 文件拒绝读取（返回 null，不读作已登出）", () => {
+    const tokenPath = path.join(tempDir, "insecure.json");
+    saveToken(tokenPath, { access_token: "tok", token_type: "Bearer" });
+    // 放宽到 0o644（含 group/other 读权限）→ 安全门拒绝读取
+    fs.chmodSync(tokenPath, 0o644);
+    expect(loadToken(tokenPath)).toBeNull();
+    fs.chmodSync(tokenPath, 0o600);
+    expect(loadToken(tokenPath)!.access_token).toBe("tok");
+  });
+
   it("deleteToken 删除文件", () => {
     const tokenPath = path.join(tempDir, "to-delete.json");
     saveToken(tokenPath, {

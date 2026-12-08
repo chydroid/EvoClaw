@@ -31,9 +31,14 @@ describe("transcript-redactor", () => {
       expect(out.a.b[0].password).toBe("[REDACTED]");
     });
 
-    it("非字符串值不会被打码", () => {
-      const out = redactValueDeep({ password: 12345, ok: true }) as Record<string, unknown>;
-      expect(out.password).toBe(12345);
+    it("★ R23E：数字形态的敏感键值同样打码（凭据被装载器解析成 number 不再漏放）", () => {
+      const out = redactValueDeep({ password: 123456789012345678, ok: true }) as Record<string, unknown>;
+      expect(out.password).toBe("[REDACTED]");
+      expect(out.ok).toBe(true);
+      // 非敏感键的数字原样保留（计量口径不受影响）
+      const out2 = redactValueDeep({ tokenCount: 42, usage: 3.14 }) as Record<string, unknown>;
+      expect(out2.tokenCount).toBe(42);
+      expect(out2.usage).toBe(3.14);
     });
   });
 

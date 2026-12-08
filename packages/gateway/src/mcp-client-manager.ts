@@ -90,6 +90,8 @@ export class MCPClientManager {
   private servers = new Map<string, ServerState>();
   /** per-name 的 in-flight 连接 Promise，序列化同名 server 的并发连接，避免 TOCTOU 竞态。 */
   private connectInflight = new Map<string, Promise<ServerState>>();
+  /** R23F：会话过期重连冷却（name → 上次触发时间戳），30s 内不重复重连防故障风暴。 */
+  private lastSessionReconnect = new Map<string, number>();
   private configPath: string;
   private mcpGateway: MCPGateway | null = null;
   private agentExecutor: {
@@ -379,6 +381,11 @@ export class MCPClientManager {
     };
     this.servers.set(name, state);
 
+    // R23F：装配会话过期重连钩子——transport callTool 撞到「server 重启、旧
+    // session 400 拒答」时经此重连 + 只读调用原地重放一次（hermes
+    // f0d79f0963f 同族；写工具保持 at-most-once 不重放）。带 30s 冷却防故障循环。
+    transport.setReconnectHook(() => this.maybeReconnectForSession(name));
+
     process.stdout.write(
       `[MCPClientManager] Server "${name}" connected with ${tools.length} tool(s): ${tools.map((t) => t.name).join(", ")}\n`,
     );
@@ -608,6 +615,33 @@ export class MCPClientManager {
     if (!config) return null;
     await this.disconnectServer(name);
     return this.connectServer(name, config);
+  }
+
+  /**
+   * R23F：会话过期重连（由 transport.setReconnectHook 注入，callTool 撞到
+   * 「server 重启、旧 session 400 拒答」时触发）。带 30s 冷却：server 持续
+   * 故障时只读调用会连续撞错，无冷却的重连风暴会把故障放大成 DoS。
+   * @returns 重连成功的新 transport；失败/冷却中返回 null（调用方原样抛出）
+   */
+  private async maybeReconnectForSession(name: string): Promise<MCPClientTransport | null> {
+    const now = Date.now();
+    const last = this.lastSessionReconnect.get(name) ?? 0;
+    if (now - last < 30_000) return null;
+    this.lastSessionReconnect.set(name, now);
+    try {
+      const configs = this.loadConfig();
+      const config = configs[name];
+      if (!config) return null;
+      const state = await this.reconnectServer(name);
+      // connectServer 内已给新 transport 装配重连钩子（冷却共享本 Map）；
+      // 旧 transport 的 hook 已随 servers 表替换失效
+      return state?.transport ?? null;
+    } catch (err) {
+      process.stderr.write(
+        `[MCPClientManager] session-expiry reconnect for "${name}" failed: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+      return null;
+    }
   }
 
   /** 获取配置文件路径 */

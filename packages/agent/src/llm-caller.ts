@@ -1449,6 +1449,13 @@ export interface LLMCallerDeps {
   // When aborted, tryCallLLM stops dispatching new tool rounds and returns the best
   // reply accumulated so far (or a cancellation notice if nothing was produced yet).
   abortSignal?: AbortSignal;
+  /**
+   * R23K：会话所属 agentId 解析器（可选）。assistant 轮持久化用它归属到正确的
+   * agent 会话目录——此前硬编码 "default"，ACP/路由 agent（如 "acp-agent"）的
+   * 轮次被写进 default 树，重启后 reloadSessionHistory（按真实 agentId 读）看不到。
+   * 由 AgentModelExecutor 装配（其 _currentAgentBySession 已持有该映射）。
+   */
+  agentIdForSession?: (sessionId: string) => string;
 }
 
 // ── Helper: tool cache ──
@@ -2982,6 +2989,8 @@ function getSessionPersistenceDeps(deps: LLMCallerDeps): SessionPersistenceDeps 
     // P2 接线：压缩前后派发 before/after_compaction 插件钩子
     pluginManager: deps.pluginManager,
     compactionReason: "auto",
+    // R23K：SessionManager 树写入端归属到真实 agent（persistEarlyReturn 等）
+    agentIdForSession: deps.agentIdForSession,
     // LLM 摘要生成器：调用 callLLMOnce 用第一个 provider 生成摘要。
     // 对标 Hermes ContextCompressor 的辅助 LLM 调用（auxiliary.compression）。
     llmSummarizer: async (prompt: string): Promise<string> => {
@@ -5301,8 +5310,10 @@ export async function tryCallLLM(
       const persistDirectAssistantTurn = (reply: string): void => {
         try {
           if (deps.sessionManager) {
-            deps.sessionManager.getOrCreateSession("default", sessionId);
-            deps.sessionManager.appendTurn("default", sessionId, {
+            // R23K：按会话真实 agentId 归属（此前硬编码 "default"，ACP/路由 agent 的轮次被写错树）
+            const persistAgentId = deps.agentIdForSession?.(sessionId) ?? "default";
+            deps.sessionManager.getOrCreateSession(persistAgentId, sessionId);
+            deps.sessionManager.appendTurn(persistAgentId, sessionId, {
               turnIndex: 0, role: "assistant", content: reply, timestamp: new Date().toISOString(),
             });
           }
@@ -8311,7 +8322,8 @@ if (deps.contextPruningManager && !prunerNoop) {
           if (deps.pluginManager?.hasHooks("before_tool_call")) {
             const { blocked, blockReason, cancelled, merged } = await deps.pluginManager.runHooksMerged({
               type: "before_tool_call",
-              context: { sessionId, agentId: "default", channel: "web-ui" },
+              // R23K：按会话真实 agentId（此前硬编码 "default"）
+              context: { sessionId, agentId: deps.agentIdForSession?.(sessionId) ?? "default", channel: "web-ui" },
               toolName,
               params: args,
             });
@@ -9102,7 +9114,7 @@ if (deps.contextPruningManager && !prunerNoop) {
             try {
               const { merged } = await deps.pluginManager.runHooksMerged({
                 type: "after_tool_call",
-                context: { sessionId, agentId: "default", channel: "web-ui" },
+                context: { sessionId, agentId: deps.agentIdForSession?.(sessionId) ?? "default", channel: "web-ui" },
                 toolName,
                 params: args,
                 result: (() => { try { return JSON.parse(toolResult); } catch { return toolResult; } })(),
@@ -10171,10 +10183,12 @@ if (deps.contextPruningManager && !prunerNoop) {
 
         if (deps.sessionManager) {
           try {
-            const agentId = "default";
-            deps.sessionManager.getOrCreateSession(agentId, sessionId);
+            // R23K：按会话真实 agentId 归属（此前硬编码 "default"——ACP/路由 agent
+            // 的终轮 assistant 持久化写进 default 树，重启后按真实 agentId 读不到）
+            const persistAgentId = deps.agentIdForSession?.(sessionId) ?? "default";
+            deps.sessionManager.getOrCreateSession(persistAgentId, sessionId);
             asyncLog(`[AgentModelExecutor] Persisting thinking trace: ${trace.size} step(s), round=${trace.round}, provider=${provider.name}, replyChars=${finalReply.length}\n`);
-            deps.sessionManager.appendTurn(agentId, sessionId, {
+            deps.sessionManager.appendTurn(persistAgentId, sessionId, {
               turnIndex: 0, role: "assistant", content: finalReply, timestamp: new Date().toISOString(),
               // 持久化真实工具调用（历史实现是 llm_tools 占位符，导致会话恢复后
               // 模型看不到上一轮做过什么）。参数与结果均经脱敏。
@@ -10241,7 +10255,7 @@ if (deps.contextPruningManager && !prunerNoop) {
 
         const ledgerEnd = deps.getEventLedger();
         if (ledgerEnd) {
-          ledgerEnd.append("session_end", { toolsExecuted: anyToolExecuted, totalTokens: totalTokensUsed, durationMs: Date.now() - startTime }, { agentId: "default", sessionId });
+          ledgerEnd.append("session_end", { toolsExecuted: anyToolExecuted, totalTokens: totalTokensUsed, durationMs: Date.now() - startTime }, { agentId: deps.agentIdForSession?.(sessionId) ?? "default", sessionId });
         }
 
         // ── Execution checkpoint: mark completed ──

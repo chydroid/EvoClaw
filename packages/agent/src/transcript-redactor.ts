@@ -83,7 +83,9 @@ export const REDACTED_PLACEHOLDER = "[REDACTED]";
 /**
  * 递归脱敏任意值：
  * - 字符串：走通用脱敏（覆盖散文中的凭据）
- * - 对象：键名命中敏感词则整体打码，否则递归
+ * - 对象：键名命中敏感词则整体打码（字符串值打 [REDACTED]；
+ *   ★ R23E：数字形态的敏感键值——凭据被 JSON/YAML 装载器解析成 number
+ *   （如 18 位 API id）——同样整体打码，不保留任何数值片段）
  * - 其它：原样返回
  */
 export function redactValueDeep(value: unknown): unknown {
@@ -93,6 +95,8 @@ export function redactValueDeep(value: unknown): unknown {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       if (isSensitiveKey(k) && typeof v === "string" && v.length > 0) {
+        out[k] = REDACTED_PLACEHOLDER;
+      } else if (isSensitiveKey(k) && typeof v === "number" && Number.isFinite(v)) {
         out[k] = REDACTED_PLACEHOLDER;
       } else {
         out[k] = redactValueDeep(v);

@@ -124,25 +124,54 @@ export function generateClientId(serverUrl: string): string {
 // ─── Token 存储 ────────────────────────────────────────────
 
 /**
+ * R23M（hermes 494e0076f15 同族）：token 文件**存在但读不了**（EACCES/EIO/
+ * EMFILE）不得读作「无 token」——此前的 catch-all 把所有读失败都吞成 null，
+ * OAuth 流程随后走 fresh-client 新注册路径（client_id 虽由 URL 确定性生成，
+ * 但刷新 token 与已存储 grant 的绑定关系被静默丢弃，且真实故障不可见）。
+ * 现在：ENOENT（真不存在）/ 解析不出合法 token 仍返回 null；其它读失败
+ * 抛错并点名文件，由调用方 fail-closed。
+ */
+export class OAuthTokenReadError extends Error {
+  constructor(tokenPath: string, cause: unknown) {
+    super(`Cannot read MCP OAuth token file ${tokenPath}: ${cause instanceof Error ? cause.message : String(cause)}`);
+    this.name = "OAuthTokenReadError";
+  }
+}
+
+/**
  * 从磁盘加载 token（安全权限 0o600）。
- * 返回 null 表示无 token 或文件不存在。
+ * 返回 null 表示无 token（文件不存在）或文件内容无合法 token；
+ * 文件存在但不可读时抛 OAuthTokenReadError（不读作「已登出」）。
  */
 export function loadToken(tokenPath: string): OAuthTokenStorage | null {
+  if (!fs.existsSync(tokenPath)) return null; // 真不存在：无 token
+  let stat: import("fs").Stats;
   try {
-    // 验证文件权限
-    const stat = fs.statSync(tokenPath);
-    if ((stat.mode & 0o077) !== 0) {
-      // 权限过于宽松，拒绝读取
-      console.warn(`[MCP OAuth] Token file ${tokenPath} has insecure permissions (${stat.mode.toString(8)})`);
-      return null;
-    }
-    const raw = fs.readFileSync(tokenPath, "utf-8");
-    const data = JSON.parse(raw) as OAuthTokenStorage;
-    if (!data.access_token) return null;
-    return data;
-  } catch {
+    stat = fs.statSync(tokenPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw new OAuthTokenReadError(tokenPath, err);
+  }
+  if ((stat.mode & 0o077) !== 0) {
+    // 权限过于宽松，拒绝读取（既有安全语义，保持）
+    console.warn(`[MCP OAuth] Token file ${tokenPath} has insecure permissions (${stat.mode.toString(8)})`);
     return null;
   }
+  let raw: string;
+  try {
+    raw = fs.readFileSync(tokenPath, "utf-8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw new OAuthTokenReadError(tokenPath, err);
+  }
+  let data: OAuthTokenStorage;
+  try {
+    data = JSON.parse(raw) as OAuthTokenStorage;
+  } catch {
+    return null; // 损坏文件：既有语义（视为无 token，重新走认证）
+  }
+  if (!data.access_token) return null;
+  return data;
 }
 
 /**

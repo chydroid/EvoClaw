@@ -726,10 +726,11 @@ export class CompactionManager {
 
   private persistCompaction(compaction: CompactionSummary): void {
     try {
-      const filePath = path.join(
-        this.config.dataDir,
-        `${compaction.parentSessionId}.json`,
-      );
+      const filePath = this.resolveCompactionFile(compaction.parentSessionId);
+      if (!filePath) {
+        process.stderr.write(`[CompactionManager] Refusing to persist compaction for session "${compaction.parentSessionId}": path escapes data dir\n`);
+        return;
+      }
 
       let existing: CompactionSummary[] = [];
       if (fs.existsSync(filePath)) {
@@ -749,6 +750,20 @@ export class CompactionManager {
     }
   }
 
+  /**
+   * R23I：压缩链文件路径解析（路径穿越防线）。
+   * sessionId 来自 /api/chat body（不经 URL 归一化）——`../..` 形态此前可让
+   * 压缩链写到 data/compactions 之外。与 SessionManager `resolveSessionDir`
+   * 同口径：归一化后必须仍在 dataDir 之内，否则拒绝。
+   */
+  private resolveCompactionFile(sessionId: string): string | null {
+    if (!sessionId) return null;
+    const root = path.resolve(this.config.dataDir);
+    const resolved = path.resolve(root, `${sessionId}.json`);
+    if (resolved !== root && !resolved.startsWith(root + path.sep)) return null;
+    return resolved;
+  }
+
   /** Load compaction chain from disk (memory-first: 不覆盖已有的内存数据) */
   loadCompactionChain(sessionId: string): CompactionSummary[] {
     // 内存优先：若内存中已有该会话的压缩链，直接返回，不使用磁盘数据覆盖
@@ -757,8 +772,8 @@ export class CompactionManager {
       return cached;
     }
     try {
-      const filePath = path.join(this.config.dataDir, `${sessionId}.json`);
-      if (fs.existsSync(filePath)) {
+      const filePath = this.resolveCompactionFile(sessionId);
+      if (filePath && fs.existsSync(filePath)) {
         const data = JSON.parse(fs.readFileSync(filePath, "utf-8"));
         if (Array.isArray(data)) {
           this.compactions.delete(sessionId);
@@ -783,8 +798,8 @@ export class CompactionManager {
   clearCompactions(sessionId: string): void {
     this.compactions.delete(sessionId);
     try {
-      const filePath = path.join(this.config.dataDir, `${sessionId}.json`);
-      if (fs.existsSync(filePath)) {
+      const filePath = this.resolveCompactionFile(sessionId);
+      if (filePath && fs.existsSync(filePath)) {
         fs.unlinkSync(filePath);
       }
     } catch (err) {

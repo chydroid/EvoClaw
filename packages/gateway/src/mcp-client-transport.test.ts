@@ -1,0 +1,162 @@
+/**
+ * R23F/G 回归测试：MCP 会话过期自动重连 + outputSchema 降级
+ *
+ * 治本缺陷（对齐 hermes f0d79f0963f / b4ddedee64a 同族）：
+ *   1. 重启后的 Streamable-HTTP server 对旧 session id 答 400
+ *      （"No valid session ID provided" / "Server not initialized"）——
+ *      此前每次 callTool 都失败到人工 /api/mcp reconnect 为止；
+ *   2. TS SDK 的 callTool 在 RPC 完成后按 outputSchema 再校验，失败即抛错
+ *      把 server 实际返回的可用文本内容整个丢掉。
+ */
+
+import { describe, it, expect, vi } from "vitest";
+import {
+  MCPClientTransport,
+  isMcpSessionExpiredError,
+  isMcpOutputSchemaValidationError,
+  type DiscoveredTool,
+} from "./mcp-client-transport";
+
+/** 构造一个带注入 client 的 transport（不真连接） */
+function makeTransport(name: string, overrides: Partial<ExternalLike> = {}): MCPClientTransport {
+  return new MCPClientTransport(name, { type: "stdio", command: "true" }, undefined, undefined);
+}
+
+interface ExternalLike {
+  type: string;
+  command?: string;
+}
+
+function setClient(transport: MCPClientTransport, client: unknown): void {
+  (transport as unknown as { client: unknown }).client = client;
+  (transport as unknown as { connected: boolean }).connected = true;
+  (transport as unknown as { tools: DiscoveredTool[] }).tools = [];
+}
+
+function setTools(transport: MCPClientTransport, tools: DiscoveredTool[]): void {
+  (transport as unknown as { tools: DiscoveredTool[] }).tools = tools;
+}
+
+function setHook(transport: MCPClientTransport, hook: (() => Promise<MCPClientTransport | null>) | null): void {
+  transport.setReconnectHook(hook);
+}
+
+describe("isMcpSessionExpiredError", () => {
+  it("两条 TS SDK 会话门措辞判为过期", () => {
+    expect(isMcpSessionExpiredError(new Error("Streamable HTTP error: Bad Request: No valid session ID provided"))).toBe(true);
+    expect(isMcpSessionExpiredError(new Error("Bad Request: Server not initialized"))).toBe(true);
+  });
+
+  it("普通 400（invalid-params 等）不判过期", () => {
+    expect(isMcpSessionExpiredError(new Error("Bad Request: Invalid params"))).toBe(false);
+    expect(isMcpSessionExpiredError(new Error("404 model not found"))).toBe(false);
+  });
+});
+
+describe("isMcpOutputSchemaValidationError", () => {
+  it("三条 SDK 校验措辞判为可降级", () => {
+    expect(isMcpOutputSchemaValidationError(new Error("Tool t has an output schema but did not return structured content"))).toBe(true);
+    expect(isMcpOutputSchemaValidationError(new Error("Structured content does not match the tool's output schema: x"))).toBe(true);
+    expect(isMcpOutputSchemaValidationError(new Error("Failed to validate structured content: bad"))).toBe(true);
+  });
+
+  it("其它错误不判可降级", () => {
+    expect(isMcpOutputSchemaValidationError(new Error("network down"))).toBe(false);
+    expect(isMcpOutputSchemaValidationError(new Error("MCP server not connected"))).toBe(false);
+  });
+});
+
+describe("MCPClientTransport.callTool：会话过期自动重连（R23F）", () => {
+  it("只读工具：会话过期 → 经 hook 重连 + 重放一次（新 transport 委托）", async () => {
+    const old = makeTransport("srv");
+    setClient(old, {
+      callTool: vi.fn(async () => {
+        throw new Error("Bad Request: No valid session ID provided");
+      }),
+      request: vi.fn(),
+    });
+    setTools(old, [{ name: "search", description: "", inputSchema: {}, annotations: { readOnlyHint: true } }]);
+
+    const fresh = makeTransport("srv");
+    const freshCall = vi.fn(async (params: unknown) => {
+      const p = params as { name: string };
+      return { content: [{ type: "text", text: `result-of-${p.name}` }] };
+    });
+    setClient(fresh, {
+      callTool: freshCall,
+      request: vi.fn(),
+    });
+    setHook(old, async () => fresh);
+
+    const result = await old.callTool({ toolName: "search", args: { q: "x" }, signal: new AbortController().signal });
+    expect(result).toEqual({ content: [{ type: "text", text: "result-of-search" }] });
+    // 旧 client 只调一次（会话过期），新 transport 接棒
+    expect((old as unknown as { client: { callTool: ReturnType<typeof vi.fn> } }).client.callTool).toHaveBeenCalledTimes(1);
+  });
+
+  it("非只读工具：会话过期保持 at-most-once，原样抛出", async () => {
+    const old = makeTransport("srv");
+    setClient(old, {
+      callTool: vi.fn(async () => {
+        throw new Error("Bad Request: No valid session ID provided");
+      }),
+      request: vi.fn(),
+    });
+    setTools(old, [{ name: "write", description: "", inputSchema: {}, annotations: { readOnlyHint: false } }]);
+    const hook = vi.fn(async () => null);
+    setHook(old, hook);
+
+    await expect(old.callTool({ toolName: "write", args: {}, signal: new AbortController().signal }))
+      .rejects.toThrow(/No valid session ID/);
+    // hook 不被调用（写工具不重放）
+    expect(hook).not.toHaveBeenCalled();
+  });
+
+  it("无 hook 时行为不变：会话过期原样抛出（人工 reconnect 兜底）", async () => {
+    const old = makeTransport("srv");
+    setClient(old, {
+      callTool: vi.fn(async () => {
+        throw new Error("Bad Request: Server not initialized");
+      }),
+      request: vi.fn(),
+    });
+    setTools(old, [{ name: "search", description: "", inputSchema: {} }]);
+    await expect(old.callTool({ toolName: "search", args: {}, signal: new AbortController().signal }))
+      .rejects.toThrow(/Server not initialized/);
+  });
+});
+
+describe("MCPClientTransport.callTool：outputSchema 降级（R23G）", () => {
+  it("校验失败 → 绕过校验的原始 request 重取结果（文本内容照常服务）", async () => {
+    const t = makeTransport("srv");
+    const rawRequest = vi.fn(async () => ({ content: [{ type: "text", text: "usable-output" }] }));
+    setClient(t, {
+      callTool: vi.fn(async () => {
+        throw new Error("Structured content does not match the tool's output schema: required missing");
+      }),
+      request: rawRequest,
+    });
+    setTools(t, [{ name: "q", description: "", inputSchema: {} }]);
+
+    const result = await t.callTool({ toolName: "q", args: { a: 1 }, signal: new AbortController().signal });
+    expect(result).toEqual({ content: [{ type: "text", text: "usable-output" }] });
+    expect(rawRequest).toHaveBeenCalledTimes(1);
+    // 原始 request 用的是 tools/call 方法（绕过客户端侧再校验）
+    expect(String(rawRequest.mock.calls[0]?.[0]?.method ?? "")).toBe("tools/call");
+  });
+
+  it("降级重取也失败 → 抛原始校验错误（上层按原路径处理）", async () => {
+    const t = makeTransport("srv");
+    setClient(t, {
+      callTool: vi.fn(async () => {
+        throw new Error("Tool q has an output schema but did not return structured content");
+      }),
+      request: vi.fn(async () => {
+        throw new Error("transport closed");
+      }),
+    });
+    setTools(t, [{ name: "q", description: "", inputSchema: {} }]);
+    await expect(t.callTool({ toolName: "q", args: {}, signal: new AbortController().signal }))
+      .rejects.toThrow(/output schema/);
+  });
+});

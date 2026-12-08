@@ -1,6 +1,9 @@
 /**
  * 一次性任务原语（runAt/delayMs 治本）测试：
  * 「20 秒后做 X」不再被硬凑成周期任务 + sleep——到点触发一次后自动停用。
+ *
+ * R23A 增量：naive（无偏移）runAt 按任务时区解释（对齐 hermes 480722fe98d
+ * jobs_time.zone_for_job），落盘钉死为绝对 Z 形，重启重挂不再二次解释。
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
@@ -8,7 +11,112 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { ServiceRegistry, EventBus } from "@evoclaw/core";
-import { ScheduleManager, type ScheduledTask } from "./schedule-manager";
+import { ScheduleManager, resolveOneShotRunAtMs, type ScheduledTask } from "./schedule-manager";
+
+describe("resolveOneShotRunAtMs（R23A：naive 一次性戳按任务时区解释）", () => {
+  const savedTz = process.env.EVOCLAW_TIMEZONE;
+  afterEach(() => {
+    if (savedTz === undefined) delete process.env.EVOCLAW_TIMEZONE;
+    else process.env.EVOCLAW_TIMEZONE = savedTz;
+  });
+
+  it("绝对戳（Z 尾）不受时区影响", () => {
+    const ms = resolveOneShotRunAtMs("2026-12-04T09:00:00Z", "Asia/Hong_Kong");
+    expect(ms).toBe(Date.parse("2026-12-04T09:00:00Z"));
+  });
+
+  it("显式 ±偏移戳原样 parse", () => {
+    expect(resolveOneShotRunAtMs("2026-12-04T09:00:00+08:00", "America/Los_Angeles")).toBe(
+      Date.parse("2026-12-04T09:00:00+08:00"),
+    );
+  });
+
+  it("naive 戳按指定时区解释（HK +08，冬令 UTC+8）", () => {
+    expect(resolveOneShotRunAtMs("2026-12-04T09:00:00", "Asia/Hong_Kong")).toBe(
+      Date.parse("2026-12-04T01:00:00Z"),
+    );
+    expect(resolveOneShotRunAtMs("2026-12-04T09:00:00", "America/Los_Angeles")).toBe(
+      Date.parse("2026-12-04T17:00:00Z"), // PST = UTC-8
+    );
+  });
+
+  it("naive 戳回落链：无 task 时区 → EVOCLAW_TIMEZONE → Asia/Shanghai", () => {
+    const shanghai = resolveOneShotRunAtMs("2026-12-04T09:00:00");
+    expect(shanghai).toBe(Date.parse("2026-12-04T01:00:00Z")); // 默认 Asia/Shanghai +08
+    process.env.EVOCLAW_TIMEZONE = "America/New_York";
+    const ny = resolveOneShotRunAtMs("2026-12-04T09:00:00");
+    expect(ny).toBe(Date.parse("2026-12-04T14:00:00Z")); // EST = UTC-5
+  });
+
+  it("DST 边界收敛：naive 02:30 在跳过该墙上钟的时区仍给出确定时刻", () => {
+    // 2026-03-08 美国春季拨钟：02:00–03:00 墙上钟不存在（gap）
+    // 单偏移求值在 gap 处 = 按后段偏移平移（ZonedDateTime gap-shift）→ 03:30 EDT = 07:30Z
+    const ms = resolveOneShotRunAtMs("2026-03-08T02:30:00", "America/New_York");
+    expect(Number.isFinite(ms)).toBe(true);
+    expect(ms).toBe(Date.parse("2026-03-08T07:30:00Z"));
+  });
+
+  it("fall-back 歧义墙上钟取较早一次（fold=0）", () => {
+    // 2026-11-01 美国秋季拨钟：01:30 墙上钟出现两次（05:30Z EDT 与 06:30Z EST）
+    // 单偏移求值在 fall-back 处收敛到较早一次 → 05:30Z
+    const ms = resolveOneShotRunAtMs("2026-11-01T01:30:00", "America/New_York");
+    expect(ms).toBe(Date.parse("2026-11-01T05:30:00Z"));
+  });
+
+  it("不可解析输入返回 NaN", () => {
+    expect(Number.isNaN(resolveOneShotRunAtMs("not-a-date"))).toBe(true);
+  });
+});
+
+describe("ScheduleManager 一次性任务 runAt 时区落盘（R23A）", () => {
+  let tmpDir: string;
+  let registry: ServiceRegistry;
+  let eventBus: EventBus;
+
+  const tasksFile = (): string => path.join(tmpDir, "tasks.json");
+
+  const readTasks = (): ScheduledTask[] =>
+    JSON.parse(fs.readFileSync(tasksFile(), "utf-8")) as ScheduledTask[];
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sched-oneshot-"));
+    registry = new ServiceRegistry();
+    eventBus = new EventBus();
+  });
+
+  it("naive runAt + task.timezone：落盘钉死为 Z 形（重启重挂不二次解释）", () => {
+    const m = new ScheduleManager(registry, eventBus, { dataDir: tmpDir });
+    const task = m.createTask({
+      name: "tz-once",
+      runAt: "2026-12-04T09:00:00",
+      timezone: "Asia/Hong_Kong",
+      handlerType: "custom",
+    });
+    expect(task.runAt).toBe("2026-12-04T01:00:00.000Z");
+    expect(task.nextRun?.toISOString()).toBe("2026-12-04T01:00:00.000Z");
+    expect(readTasks()[0].runAt).toBe("2026-12-04T01:00:00.000Z");
+  });
+
+  it("绝对 runAt 原样落盘（Z 形不变形）", () => {
+    const m = new ScheduleManager(registry, eventBus, { dataDir: tmpDir });
+    const abs = "2026-12-04T09:00:00Z";
+    const task = m.createTask({ name: "abs-once", runAt: abs, handlerType: "custom" });
+    expect(task.runAt).toBe("2026-12-04T09:00:00.000Z");
+  });
+
+  it("updateTask naive runAt 按「本次有效时区」钉死落盘", () => {
+    const m = new ScheduleManager(registry, eventBus, { dataDir: tmpDir });
+    m.createTask({ name: "rec", cronExpression: "0 0 1 1 *", handlerType: "custom" });
+    const task = m.listTasks()[0]!;
+    const updated = m.updateTask(task.id, {
+      runAt: "2026-12-04T09:00:00",
+      timezone: "America/Los_Angeles",
+    })!;
+    expect(updated.runAt).toBe("2026-12-04T17:00:00.000Z");
+    // 落盘即 Z 形，重启读盘不再解释
+    expect(readTasks()[0].runAt).toBe("2026-12-04T17:00:00.000Z");
+  });
+});
 
 describe("ScheduleManager 一次性任务（runAt 原语）", () => {
   let tmpDir: string;

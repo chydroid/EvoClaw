@@ -146,6 +146,11 @@ export class SessionManager {
     predecessorSessionId?: string;
   }): SessionInfo {
     const sessionId = options?.sessionId ?? this.generateSessionId();
+    // R23H：穿越防线——自定义 sessionId 的归一化目录必须仍在 sessionsDir 之内
+    // （与 JSONL 层 sessionFilePath 的 sanitize 双门同口径；防 `..` 建目录/写文件出界）
+    if (options?.sessionId && this.resolveSessionDir(agentId, sessionId) === null) {
+      throw new Error(`Invalid session ID: "${sessionId}"（路径逃逸会话目录，拒绝创建）`);
+    }
     const now = new Date().toISOString();
 
     const session: SessionInfo = {
@@ -162,19 +167,25 @@ export class SessionManager {
 
     // Create session directory
     const agentDir = this.getAgentDir(agentId);
+    // R23H：目录/meta/transcript 已存在时**不覆盖**（getOrCreateSession 对
+    // 非 active 会话先原地复活再走此路——若此处写全新 session.json 会把
+    // turnCount/compactionCount/predecessor/successor/title 冲掉）
     if (!fs.existsSync(agentDir)) {
       fs.mkdirSync(agentDir, { recursive: true });
     }
 
-    // Create session metadata
-    this.writeSessionMeta(session);
+    const metaPath = this.getSessionMetaPath(agentId, sessionId);
+    if (!fs.existsSync(metaPath)) {
+      this.writeSessionMeta(session);
+    }
 
-    // Create empty transcript
     const transcriptPath = this.getTranscriptPath(agentId, sessionId);
-    try {
-      fs.writeFileSync(transcriptPath, "", "utf-8");
-    } catch (err) {
-      process.stderr.write(`[SessionManager] Failed to create empty transcript: ${err instanceof Error ? err.message : String(err)}\n`);
+    if (!fs.existsSync(transcriptPath)) {
+      try {
+        fs.writeFileSync(transcriptPath, "", "utf-8");
+      } catch (err) {
+        process.stderr.write(`[SessionManager] Failed to create empty transcript: ${err instanceof Error ? err.message : String(err)}\n`);
+      }
     }
 
     // Cache
@@ -188,7 +199,16 @@ export class SessionManager {
   getOrCreateSession(agentId: string, sessionId?: string): SessionInfo {
     if (sessionId) {
       const existing = this.loadSessionMeta(agentId, sessionId);
-      if (existing && existing.status === "active") {
+      if (existing) {
+        if (existing.status !== "active") {
+          // R23H：archived/compacted/error 的会话再次被写入时**原地复活**，
+          // 而不是「重建全新 meta」（旧行为会把 turnCount/compactionCount/
+          // predecessor/successor/title 全部冲掉——ACP unlink 归档后下一条
+          // 消息即触发）。对齐「归档不删除」不变量：只翻状态位，元数据链保留。
+          const reactivated: SessionInfo = { ...existing, status: "active" };
+          this.updateSessionMeta(reactivated);
+          return reactivated;
+        }
         return existing;
       }
     }
@@ -270,7 +290,12 @@ export class SessionManager {
     // 防止删除正在写入的会话文件导致状态不一致。
     const result = this.withLock(agentId, sessionId, () => {
       try {
-        const sessionDir = path.join(this.getAgentDir(agentId), sessionId);
+        // R23H：穿越防线——归一化后必须仍在 sessionsDir 之内（防 `..` 递归删全库）
+        const sessionDir = this.resolveSessionDir(agentId, sessionId);
+        if (!sessionDir) {
+          process.stderr.write(`[SessionManager] Refusing to delete session "${sessionId}": path escapes sessions dir\n`);
+          return false;
+        }
         if (!fs.existsSync(sessionDir)) {
           process.stderr.write(`[SessionManager] Session ${sessionId} not found for deletion\n`);
           return false;
@@ -311,7 +336,12 @@ export class SessionManager {
   async deleteSessionAsync(agentId: string, sessionId: string): Promise<boolean> {
     const result = await this.withLockAsync(agentId, sessionId, () => {
       try {
-        const sessionDir = path.join(this.getAgentDir(agentId), sessionId);
+        // R23H：穿越防线（与同步版 deleteSession 同门）
+        const sessionDir = this.resolveSessionDir(agentId, sessionId);
+        if (!sessionDir) {
+          process.stderr.write(`[SessionManager] Refusing to delete session "${sessionId}": path escapes sessions dir\n`);
+          return false;
+        }
         if (!fs.existsSync(sessionDir)) {
           process.stderr.write(`[SessionManager] Session ${sessionId} not found for deletion\n`);
           return false;
@@ -503,7 +533,10 @@ export class SessionManager {
       fs.mkdirSync(lockDir, { recursive: true });
     }
 
-    const lockPath = path.join(lockDir, `${sessionId}.lock`);
+    // R23H：锁文件名与 JSONL 层 sessionFilePath 同 sanitize 纪律（sessionId 里的
+    // `..`/`/` 此前可让锁文件逃出 .locks 目录）——锁是并发护栏，撞名合并可接受
+    const lockName = sessionId.replace(/[^a-zA-Z0-9_-]/g, "_") || "empty";
+    const lockPath = path.join(lockDir, `${lockName}.lock`);
     const pid = process.pid;
     const startedAt = Date.now();
 
@@ -598,7 +631,10 @@ export class SessionManager {
       fs.mkdirSync(lockDir, { recursive: true });
     }
 
-    const lockPath = path.join(lockDir, `${sessionId}.lock`);
+    // R23H：锁文件名与 JSONL 层 sessionFilePath 同 sanitize 纪律（sessionId 里的
+    // `..`/`/` 此前可让锁文件逃出 .locks 目录）——锁是并发护栏，撞名合并可接受
+    const lockName = sessionId.replace(/[^a-zA-Z0-9_-]/g, "_") || "empty";
+    const lockPath = path.join(lockDir, `${lockName}.lock`);
     const pid = process.pid;
     const startedAt = Date.now();
 
@@ -722,7 +758,7 @@ export class SessionManager {
     const lock = this.activeLocks.get(sessionId);
     if (lock) return lock.processId;
 
-    const lockPath = path.join(this.getLockDir(), `${sessionId}.lock`);
+    const lockPath = path.join(this.getLockDir(), `${sessionId.replace(/[^a-zA-Z0-9_-]/g, "_") || "empty"}.lock`);
     if (!fs.existsSync(lockPath)) return null;
 
     try {
@@ -948,6 +984,28 @@ export class SessionManager {
   }
 
   // ─── Internal Helpers ─────────────────────────────────────────────────────
+
+  /**
+   * 会话目录解析（R23H 治本：路径穿越防线）。
+   * agentId/sessionId 任一含 `..` 或绝对路径形态时，join 后可能逃出
+   * sessionsDir（如 `DELETE /api/sessions/default/..` → sessionDir 落回
+   * data/sessions 本身 → rmdirRecursive 递归删掉**全部** agent 目录）。
+   * 与 JSONL 层 `sessionFilePath` 的 sanitize+startsWith 双门同口径：
+   * 归一化后必须仍在 sessionsDir 之内，否则拒绝。
+   */
+  private resolveSessionDir(agentId: string, sessionId: string): string | null {
+    if (!agentId || !sessionId) return null;
+    const root = path.resolve(this.config.sessionsDir);
+    const agentDir = path.resolve(root, agentId);
+    const resolved = path.resolve(agentDir, sessionId);
+    // agentId 不得逃出 root 本身（`..` 形式 → agentDir 落在 root 之外/即 root）
+    if (agentDir === root || !agentDir.startsWith(root + path.sep)) return null;
+    // 会话目录必须**严格**位于 agentDir 之内：`..`/`../agent-1` 等归一化到
+    // 父目录的形态（agentDir 或 root）全部拒绝——那会被 rmdirRecursive 递归
+    // 删掉整个 agent 树/全库（本防线要治的正是此形态）
+    if (!resolved.startsWith(agentDir + path.sep)) return null;
+    return resolved;
+  }
 
   private getAgentDir(agentId: string): string {
     return path.join(this.config.sessionsDir, agentId);

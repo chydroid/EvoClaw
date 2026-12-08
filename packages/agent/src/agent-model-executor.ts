@@ -620,9 +620,24 @@ export class AgentModelExecutor {
         role: t.role,
         content: t.content,
       };
-      // Preserve tool_calls for assistant messages to maintain conversation context
-      if (t.role === "assistant" && (t as any).tool_calls) {
-        entry.tool_calls = (t as any).tool_calls;
+      // Preserve tool_calls for assistant messages to maintain conversation context.
+      // ★ R23J：SessionManager 的 SessionTurn 存的是 camelCase `toolCalls`
+      // （session-manager.ts:86），旧读法 `(t as any).tool_calls` 恒 undefined
+      // → 重启后 assistant 工具调用从未恢复进对话历史（注释说的意图静默失效）。
+      // 两种键形都收（JSONL 重载路径历史上写过 snake_case），映射为出站 wire 形
+      if (t.role === "assistant") {
+        const src = t as unknown as { toolCalls?: Array<{ id: string; name: string; arguments?: Record<string, unknown> }>; tool_calls?: Array<{ id: string; name: string; arguments?: Record<string, unknown> | string }> };
+        const rawCalls = src.toolCalls ?? src.tool_calls;
+        if (Array.isArray(rawCalls) && rawCalls.length > 0) {
+          entry.tool_calls = rawCalls.map((c) => ({
+            id: c.id,
+            type: "function",
+            function: {
+              name: c.name,
+              arguments: typeof c.arguments === "string" ? c.arguments : JSON.stringify(c.arguments ?? {}),
+            },
+          }));
+        }
       }
       return entry as any;
     }));
@@ -1468,6 +1483,9 @@ export class AgentModelExecutor {
       // finish_reason 的摘要结果生成器——截断摘要（max_tokens 切断）在
       // session-persistence 侧视同失败（回退规则摘要 + 失败记账），不再静默入库。
       llmSummarizerOutcome: (prompt: string) => this.invokeSummaryLLM(prompt),
+      // R23K：会话 → agentId 动态解析（persistEarlyReturn 的 SessionManager 写入
+      // 归属到真实 agent 树；未装配时回落 "default" 保持旧行为）
+      agentIdForSession: (sid: string) => this._currentAgentBySession.get(sid) ?? "default",
     };
   }
 
@@ -1550,6 +1568,10 @@ export class AgentModelExecutor {
       //   把构建时刻的 traceId 写死进缓存——传函数，调用点按入参 sessionId
       //   每次动态解析（llm-caller 侧已适配，见其 resolveTraceId）。
       currentTraceId: (sid: string) => this._currentTraceIds.get(sid),
+      // R23K：会话 → agentId 动态解析（与 currentTraceId 同一「按入参解析、不钉死
+      // 在缓存构建时刻」纪律）。llm-caller 的 assistant 轮持久化 / 插件钩子 context
+      // 据此归属到真实 agent 会话树（此前硬编码 "default"）。
+      agentIdForSession: (sid: string) => this._currentAgentBySession.get(sid) ?? "default",
       recordStaleContext: this.staleContextManager ? (sessionId: string, toolName: string) => this.staleContextManager!.recordToolResult(sessionId, toolName) : undefined,
       getSteerMessage: this.steerManager ? (sessionId: string) => this.steerManager!.formatSteerMessage(sessionId) : undefined,
       semanticIntentClassifier: this.semanticQuickReply,

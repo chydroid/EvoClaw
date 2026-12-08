@@ -544,7 +544,11 @@ export class KanbanBoard {
       // 重开/解除阻塞：清空领取与完成痕迹，重新进入依赖调度
       sets.push("assigned_agent = NULL", "claimed_at = NULL", "completed_at = NULL", "error = NULL");
     } else if (to === "ready" || to === "in_progress") {
-      if (options.assignTo) {
+      // R23L：assignTo 只对 in_progress 生效（「请求修改给某人」→ 立即归属）。
+      // ready 的语义是「可领取」——领取归属在 claim 时经乐观锁落定，
+      // ready 态写 assignTo 随后又被本分支置 NULL（自相抵消，旧实现把
+      // 调用方请求的归属静默吃掉，owner 无法 heartbeat、领取也被排除）
+      if (to === "in_progress" && options.assignTo) {
         sets.push("assigned_agent = ?", "claimed_at = ?");
         params.push(options.assignTo, ts);
       }

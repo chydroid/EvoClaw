@@ -15,8 +15,9 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { CreateMessageRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { CreateMessageRequestSchema, CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { buildMcpSafeEnv } from "@evoclaw/security";
+import { OAuthTokenReadError } from "./mcp-oauth.js";
 import {
   createSamplingHandler,
   type McpSamplingConfig,
@@ -109,7 +110,14 @@ export function createMcpAuthFetch(
   };
 
   return async (input, init) => {
-    const token = await provider.getToken().catch(() => null);
+    // R23D（hermes 494e0076f15 同族）：token 文件存在但不可读（EACCES/EIO/EMFILE）
+    // 不得读作「无 token」——否则 OAuth 走 fresh-client 路径、静默丢弃已存 grant。
+    // OAuthTokenReadError 向上抛（连接失败、错误点名文件），其它 getToken 故障保持
+    // 既有 catch→null（无 token 合法语义：从未认证）。
+    const token = await provider.getToken().catch((err: unknown) => {
+      if (err instanceof OAuthTokenReadError) throw err;
+      return null;
+    });
     const response = await baseFetch(input, await buildInit(init, token));
     if (response.status !== 401) return response;
 
@@ -173,6 +181,43 @@ export interface DiscoveredTool {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  /** R23F：工具注解（readOnlyHint 等——会话过期重连后只重放只读调用） */
+  annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; [k: string]: unknown };
+}
+
+// ── R23F：MCP 会话过期检测（hermes f0d79f0963f / 16a78304ac5 同族）──────────
+// 重启后的 Streamable-HTTP server 对旧 session id 答 400（TS SDK README 会话示例
+// "No valid session ID provided"；TS SDK 自身 guard "Server not initialized"）——
+// 这两条措辞即「会话丢失」判据。普通 400（invalid-params 等）不在此列：
+// 检测只在 HTTP 路径的消费点（callTool / 未连接兜底）生效，stdio 子进程崩溃走
+// 不同的 onclose 恢复，措辞面不重叠，无需 JSON-RPC code 复核。
+
+const MCP_SESSION_EXPIRED_MARKERS = [
+  "No valid session ID provided",
+  "Server not initialized",
+];
+
+/** 判定一个 MCP 调用失败是否为「server 重启后会话丢失」（可重连恢复）。 */
+export function isMcpSessionExpiredError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return MCP_SESSION_EXPIRED_MARKERS.some((m) => msg.includes(m));
+}
+
+// ── R23G：MCP outputSchema 降级判定（hermes b4ddedee64a / 302725e0b78 同族）──
+// TS SDK 的 callTool 在 RPC **已完成**后仍按工具声明的 outputSchema 校验
+// structuredContent，失败即抛 McpError——把 server 实际返回的可用文本内容整个丢掉。
+// 降级语义：捕获这三条措辞后，绕过校验的原始 request 重取结果（数据本身不变，
+// 只跳过客户端侧再校验），文本内容照常返回。
+const OUTPUT_SCHEMA_DEGRADE_MARKERS = [
+  /has an output schema but did not return structured content/i,
+  /does not match the tool['’]?s output schema/i,
+  /failed to validate structured content/i,
+];
+
+/** 判定一个 MCP 调用失败是否为 outputSchema 校验/缺失（可降级为原样服务内容）。 */
+export function isMcpOutputSchemaValidationError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return OUTPUT_SCHEMA_DEGRADE_MARKERS.some((re) => re.test(msg));
 }
 
 /**
@@ -345,28 +390,102 @@ export class MCPClientTransport {
       name: t.name,
       description: t.description ?? "",
       inputSchema: (t.inputSchema as Record<string, unknown>) ?? { type: "object", properties: {} },
+      // R23F：annotations 决定会话过期重连后哪些调用可安全重放（readOnlyHint）
+      ...(t.annotations ? { annotations: t.annotations as DiscoveredTool["annotations"] } : {}),
     }));
     return this.tools;
   }
 
   /**
+   * R23F：注入会话过期重连钩子（由 MCPClientManager 在 connect 后装配）。
+   * callTool 撞到「server 重启、旧 session 失效」时经此钩子重连并取回**新**
+   * transport；未注入时行为不变（抛出原错误，人工 /api/mcp reconnect 兜底）。
+   * 返回 null = 重连失败/冷却中，调用方保持原样抛出。
+   */
+  private reconnectHook: (() => Promise<MCPClientTransport | null>) | null = null;
+
+  setReconnectHook(hook: (() => Promise<MCPClientTransport | null>) | null): void {
+    this.reconnectHook = hook;
+  }
+
+  /**
    * 调用工具（满足 MCPGateway.callTool 的鸭子类型检查）。
    * @returns 工具输出（MCP CallToolResult 格式）
+   *
+   * R23F/G（hermes f0d79f0963f + b4ddedee64a 同族）：
+   * - 会话过期（server 重启，旧 session 400 拒答）→ 经 reconnectHook 重连 +
+   *   仅**只读**工具（annotations.readOnlyHint !== false）原地重放**一次**；
+   *   写工具保持 at-most-once（原样抛出，下轮调用自然到达新会话）。
+   * - outputSchema 校验/缺失（RPC 已完成，可用文本内容被 SDK 校验抛错丢弃）
+   *   → 绕过 SDK 校验的原始 request 重取结果（数据不变，只跳过客户端侧
+   *   再校验），文本内容照常服务，不判调用失败。
    */
   async callTool(params: {
     toolName: string;
     args: Record<string, unknown>;
     signal: AbortSignal;
   }): Promise<unknown> {
+    return this.callToolInternal(params, true);
+  }
+
+  /** callTool 的内层实现（allowReplay 防重放递归：重连后的新 transport 再撞会话过期只再重连一次） */
+  private async callToolInternal(params: {
+    toolName: string;
+    args: Record<string, unknown>;
+    signal: AbortSignal;
+  }, allowReplay: boolean): Promise<unknown> {
     if (!this.client || !this.connected) {
       throw new Error(`MCP server "${this.name}" is not connected`);
     }
-    const result = await this.client.callTool(
-      { name: params.toolName, arguments: params.args },
-      undefined,
-      { signal: params.signal },
-    );
-    return result;
+    try {
+      return await this.client.callTool(
+        { name: params.toolName, arguments: params.args },
+        undefined,
+        { signal: params.signal },
+      );
+    } catch (err) {
+      // ── R23F：会话过期 → 重连 + 只读工具重放一次 ──
+      if (allowReplay && this.reconnectHook && isMcpSessionExpiredError(err)) {
+        const tool = this.tools.find((t) => t.name === params.toolName);
+        const readOnly = tool?.annotations?.readOnlyHint !== false && !tool?.annotations?.destructiveHint;
+        if (readOnly) {
+          process.stderr.write(
+            `[MCPClient:${this.name}] session expired for "${params.toolName}" (server restarted?) — reconnecting + replaying read-only call\n`,
+          );
+          try {
+            const fresh = await this.reconnectHook();
+            if (fresh) {
+              // 原地重连（hook 重连了本对象）：跳过会话过期重放门再走一次；
+              // 换了 transport 实例（未来形态）则委托新实例
+              if (fresh === this) return this.callToolInternal(params, false);
+              return await fresh.callTool(params);
+            }
+          } catch (reconnErr) {
+            process.stderr.write(
+              `[MCPClient:${this.name}] reconnect after session expiry failed: ${reconnErr instanceof Error ? reconnErr.message : String(reconnErr)}\n`,
+            );
+          }
+        }
+        // 非只读工具：保持 at-most-once，原样抛出（下轮调用走新会话）
+      }
+
+      // ── R23G：outputSchema 降级 —— 绕过 SDK 校验的原始 request 重取结果 ──
+      if (isMcpOutputSchemaValidationError(err)) {
+        process.stderr.write(
+          `[MCPClient:${this.name}] tool "${params.toolName}" outputSchema validation degraded — serving its content unvalidated\n`,
+        );
+        try {
+          return await this.client.request(
+            { method: "tools/call", params: { name: params.toolName, arguments: params.args } },
+            CallToolResultSchema,
+            { signal: params.signal },
+          );
+        } catch {
+          throw err; // 绕过重取也失败：抛原始措辞（上层按原路径处理）
+        }
+      }
+      throw err;
+    }
   }
 
   /** 是否已连接 */

@@ -61,28 +61,60 @@ function schemaAllowsNull(schema: JsonSchema | undefined): boolean {
 
 /**
  * 获取 schema 的主类型。
+ *
+ * R23C（对齐 hermes b7da5e8d78d _union_branch_types）：无顶层 type 的
+ * anyOf/oneOf 联合体此前只取**第一个**可判分支（anyOf[boolean, array] 误判成
+ * boolean、JSON 字符串数组被腐蚀成 true/false；anyOf[integer, string] 把
+ * "007" 这类合法字符串改坏）。改为：
+ *   - 各分支均声明明确标量/容器类型时，去重成类型列表（null 分支剥除）交给
+ *     转换器逐分支尝试（与 type-list 既有机制一致）；
+ *   - 任一分支接受 string → 保守返回 null（字符串已是合法值，不做解释）；
+ *   - 嵌套联合体 / $ref 分支 / 无类型分支 → 保守返回 null（不动值）。
  */
-function getSchemaType(schema: JsonSchema | undefined): string | null {
+function getSchemaTypes(schema: JsonSchema | undefined): string[] | null {
   if (!schema || typeof schema !== "object") return null;
 
   const type = schema.type;
-  if (typeof type === "string") return type;
+  if (typeof type === "string") {
+    return type === "null" ? null : [type];
+  }
   if (Array.isArray(type)) {
-    // 取第一个非 null 类型
-    for (const t of type) {
-      if (t !== "null") return t as string;
-    }
-    return type[0] as string;
+    const nonNull = type.filter((t) => t !== "null") as string[];
+    return nonNull.length > 0 ? nonNull : ["null"];
   }
 
-  // 从 anyOf/oneOf 推断
+  // 无顶层 type：从 anyOf/oneOf 推导各分支类型（去重）
   for (const key of ["anyOf", "oneOf"]) {
     const subSchemas = schema[key];
-    if (Array.isArray(subSchemas)) {
-      for (const sub of subSchemas) {
-        const subType = getSchemaType(sub as JsonSchema);
-        if (subType && subType !== "null") return subType;
+    if (!Array.isArray(subSchemas)) continue;
+    const branchTypes: string[] = [];
+    let conservative = false;
+    for (const sub of subSchemas) {
+      const subSchema = sub as JsonSchema | undefined;
+      const t = subSchema && typeof subSchema === "object" ? subSchema.type : undefined;
+      if (typeof t === "string") {
+        if (t === "string") {
+          // 字符串分支接受任意原文 → 整体保守（与 hermes 一致，避免误解释）
+          conservative = true;
+          break;
+        }
+        if (t !== "null") branchTypes.push(t);
+      } else if (Array.isArray(t)) {
+        const nonNull = (t as unknown[]).filter((x) => x !== "null") as string[];
+        if (nonNull.length === 0) continue; // 纯 null 分支
+        if ((t as unknown[]).includes("string")) {
+          conservative = true;
+          break;
+        }
+        branchTypes.push(...nonNull);
+      } else if (subSchema && typeof subSchema === "object" && subSchema.type === undefined) {
+        // 嵌套联合体 / 无类型分支（含 $ref）→ 无法安全判定，整体保守
+        conservative = true;
+        break;
       }
+    }
+    if (!conservative && branchTypes.length > 0) {
+      return [...new Set(branchTypes)];
     }
   }
 
@@ -126,40 +158,106 @@ export function coerceValue(value: unknown, schema: JsonSchema | undefined): Coe
     return { value, coerced: false, warning: "null value but schema does not allow null" };
   }
 
-  const targetType = getSchemaType(schema);
-  if (!targetType) {
+  const targetTypes = getSchemaTypes(schema);
+  if (!targetTypes) {
     return { value, coerced: false };
   }
 
   // 已经是正确类型
   // 注意：typeof 对 array 返回 "object"，需要特殊处理
-  if (targetType === "array" && Array.isArray(value)) {
+  if (targetTypes.includes("array") && Array.isArray(value)) {
     return coerceArrayItems(value, schema);
   }
-  if (targetType === "object" && typeof value === "object" && value !== null && !Array.isArray(value)) {
+  if (targetTypes.includes("object") && typeof value === "object" && value !== null && !Array.isArray(value)) {
     return coerceObjectProperties(value as Record<string, unknown>, schema);
   }
-  if (targetType !== "object" && targetType !== "array" && typeof value === targetType) {
+  if (targetTypes.length === 1 && targetTypes[0] !== "object" && targetTypes[0] !== "array" && typeof value === targetTypes[0]) {
     return { value, coerced: false };
   }
 
   // 类型转换
-  switch (targetType) {
-    case "integer":
-      return coerceToInteger(value);
-    case "number":
-      return coerceToNumber(value);
-    case "boolean":
-      return coerceToBoolean(value);
-    case "string":
-      return coerceToString(value);
-    case "array":
-      return coerceToArray(value, schema);
-    case "object":
-      return coerceToObject(value);
-    default:
-      return { value, coerced: false };
+  if (targetTypes.length === 1) {
+    switch (targetTypes[0]) {
+      case "integer":
+        return coerceToInteger(value);
+      case "number":
+        return coerceToNumber(value);
+      case "boolean":
+        return coerceToBoolean(value);
+      case "string":
+        return coerceToString(value);
+      case "array":
+        return coerceToArray(value, schema);
+      case "object":
+        return coerceToObject(value);
+      default:
+        return { value, coerced: false };
+    }
   }
+
+  // 多类型联合体（R23C：type-less anyOf/oneOf 去糖成类型列表）：
+  // 只对**字符串**值逐分支尝试（hermes 语义：coercion 只修 string-typed args；
+  // 原生值若已被某分支接受即原样保留，不做跨类型改写——原生 number 42 对
+  // ["integer","string"] 保持 42，不得被 string 分支腐蚀成 "42"）。
+  // 原生容器仍走既有归一（JSON 字符串元素展开）。
+  if (targetTypes.length > 1) {
+    if (typeof value === "string") {
+      for (const t of targetTypes) {
+        let result: CoerceResult;
+        switch (t) {
+          case "integer": result = coerceToInteger(value); break;
+          case "number": result = coerceToNumber(value); break;
+          case "boolean": result = coerceToBoolean(value); break;
+          case "string": result = { value, coerced: false }; break; // 字符串分支接受原文，原样即成功
+          case "array": result = coerceToArray(value, schema); break;
+          case "object": result = coerceToObject(value); break;
+          default: result = { value, coerced: false };
+        }
+        // 只接受「值确实变化且无 warning」的转换（值变化即转换成功——
+        // coerceArrayItems 对已合规数组返回 coerced:false，不能只看该标志）；
+        // 失败分支静默落到下一个。值变化时如实置 coerced（供统计/日志）。
+        if (result.value !== value && !result.warning) {
+          return result.coerced ? result : { ...result, coerced: true };
+        }
+      }
+      // 全分支无有效转换：保留原字符串（值本身对某个分支合法，不制造 warning 噪声）
+      return { value, coerced: false };
+    }
+    if (Array.isArray(value)) {
+      return targetTypes.includes("array") ? coerceArrayItems(value, schema) : { value, coerced: false };
+    }
+    if (typeof value === "object" && value !== null) {
+      return targetTypes.includes("object") ? coerceObjectProperties(value as Record<string, unknown>, schema) : { value, coerced: false };
+    }
+    // 原生 number/boolean：任一分支类型与之兼容即保留原值（不跨类型改写）
+    if (typeof value === "number") {
+      if (targetTypes.includes("number") || (targetTypes.includes("integer") && Number.isInteger(value))) {
+        return { value, coerced: false };
+      }
+    }
+    if (typeof value === "boolean" && targetTypes.includes("boolean")) {
+      return { value, coerced: false };
+    }
+    return { value, coerced: false };
+  }
+
+  return { value, coerced: false };
+}
+
+/**
+ * R23C（对齐 hermes dc9afec5048 精度族）：字符串整数字面量超出 2^53 时
+ * JS number 无法精确表示（Discord snowflake / Telegram id 等）——parseInt/
+ * parseFloat 会静默腐蚀成舍入值。此时保留原字符串（值在 handler 眼里仍精确），
+ * 不做数值化。
+ */
+function isUnsafeBigIntLiteral(str: string): boolean {
+  const digits = str.trim().replace(/^[+-]/, "");
+  if (!/^\d+$/.test(digits)) return false;
+  // MAX_SAFE_INTEGER = 9007199254740991（16 位）；位数更少必然安全，
+  // 等位数字串做字典序比较即数值比较（不引入 BigInt，保持零依赖路径）
+  if (digits.length < 16) return false;
+  if (digits.length > 16) return true;
+  return digits > "9007199254740991";
 }
 
 function coerceToInteger(value: unknown): CoerceResult {
@@ -170,6 +268,10 @@ function coerceToInteger(value: unknown): CoerceResult {
     return { value: Math.trunc(value), coerced: true };
   }
   if (typeof value === "string") {
+    // 大整数字面量（>2^53）不做数值化——number 会丢精度（保留精确字符串）
+    if (isUnsafeBigIntLiteral(value)) {
+      return { value, coerced: false, warning: "integer literal exceeds 2^53; kept as exact string (JS number would corrupt it)" };
+    }
     const parsed = parseInt(value, 10);
     if (!isNaN(parsed)) {
       return { value: parsed, coerced: true };

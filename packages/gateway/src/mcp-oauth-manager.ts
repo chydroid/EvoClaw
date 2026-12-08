@@ -166,13 +166,32 @@ export class McpOAuthManager {
 
   /**
    * 检查 MCP server 的认证状态。
+   * R23M：token 文件存在但不可读时不再静默读作「无 token」——
+   * status=error + lastError 点名文件（与 hermes 494e0076f15 同族）。
    */
   getStatus(serverUrl: string): OAuthServerState {
     const cached = this.states.get(serverUrl);
     if (cached) return cached;
 
     const tokenPath = getTokenPath(this.dataDir, serverUrl);
-    const token = loadToken(tokenPath);
+    let token: ReturnType<typeof loadToken>;
+    try {
+      token = loadToken(tokenPath);
+    } catch (err) {
+      // 存在但不可读（EACCES/EIO/EMFILE）：fail-closed 报 error，不读作已登出
+      token = null;
+      const msg = err instanceof Error ? err.message : String(err);
+      const state: OAuthServerState = {
+        serverUrl,
+        status: "error",
+        hasToken: false,
+        hasRefreshToken: false,
+        needsRefresh: false,
+        lastError: msg,
+      };
+      this.states.set(serverUrl, state);
+      return state;
+    }
 
     const state: OAuthServerState = {
       serverUrl,

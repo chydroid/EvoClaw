@@ -79,6 +79,10 @@ export interface ScheduledTask {
    * ISO 时间戳。设置后该任务在 runAt 触发**一次**并自动停用（不再周期重排），
    * 等价 hermes one_shot / 相对延迟语义。cronExpression 可留空（""）。
    * 与周期任务互斥：同时给了 runAt 时以 runAt 为准。
+   *
+   * R23A：接受绝对（带 Z/±HH:MM）或 naive（无偏移）两种形——
+   * naive 按任务 `timezone`（回落 EVOCLAW_TIMEZONE / "Asia/Shanghai"）解释，
+   * 落盘时钉死为绝对 Z 形（`resolveOneShotRunAtMs`），重启重挂不再二次解释。
    */
   runAt?: string;
   /**
@@ -100,6 +104,61 @@ export interface ScheduledTask {
 
 /** P7：pendingSlot 超过该时长即视为过期（owner 可能假活/停滞） */
 const PENDING_SLOT_TTL_MS = 300_000;
+
+// ─── R23A（对齐 hermes 480722fe98d jobs_time.zone_for_job）─────────────────
+// 一次性任务 naive 墙上钟戳按任务固定时区读；带偏移（Z / ±HH:MM）戳为绝对时刻不受影响。
+const DEFAULT_SCHEDULER_TZ = "Asia/Shanghai";
+
+/** IANA 时区在 probeUtc 时刻相对 UTC 的偏移（ms，东为正）。纯 Intl，无三方依赖。 */
+function zoneOffsetMs(tz: string, probeUtc: number): number {
+  const dtf = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    hour12: false,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  const parts = dtf.formatToParts(new Date(probeUtc));
+  const get = (type: Intl.DateTimeFormatPartTypes): number =>
+    Number(parts.find((p) => p.type === type)?.value ?? 0);
+  // en-US hour12:false 个别 ICU 构建午夜回 "24"，% 24 归零
+  const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour") % 24, get("minute"), get("second"));
+  return asUtc - probeUtc;
+}
+
+/**
+ * R23A：解析一次性任务 runAt（治本 naive 戳按 host 本地时区误读）。
+ * - 带偏移 / Z（绝对时刻，如 2026-12-04T18:30:00Z）：直接 parse，时区不介入。
+ * - 无偏移（naive 墙上钟，如 2026-12-04T09:00:00）：按
+ *   `zone || EVOCLAW_TIMEZONE || "Asia/Shanghai"` 解释（与周期任务 node-cron
+ *   回落链一致）——对齐 hermes「pinned 时区读 naive one-shot」。
+ * - naive 且时区名不可识别（如 EVOCLAW_TIMEZONE 配错）：回落 host 本地 parse
+ *   （与 node-cron 静默回退同语义；显式指定 task.timezone 已被 createTask 校验）。
+ * @returns 绝对时刻 ms；不可解析时 NaN（调用方同既有 Invalid 门判定）
+ */
+export function resolveOneShotRunAtMs(runAt: string, zone?: string): number {
+  const trimmed = runAt.trim();
+  if (/[zZ]$|[+-]\d{2}:?\d{2}$/.test(trimmed)) {
+    return Date.parse(trimmed);
+  }
+  // 纯日期（"2026-12-04"）：ECMA 语义 = UTC 零点，不经时区介入（与 Date.parse 一致）
+  if (!trimmed.includes(":")) return Date.parse(trimmed);
+  const naiveAsUtc = Date.parse(trimmed + "Z");
+  if (!Number.isFinite(naiveAsUtc)) return NaN;
+  const tz = zone || process.env.EVOCLAW_TIMEZONE || DEFAULT_SCHEDULER_TZ;
+  try {
+    // 单次偏移求值（探测点 = 墙上钟当 UTC）：常规墙上钟精确；
+    // 两个 DST corner（每年各 1h 窗口）取标准语义：
+    //   不存在墙上钟（gap）→ 按后段偏移平移（= Java/Python ZonedDateTime gap-shift）
+    //   歧义墙上钟（fall-back 两次出现）→ 取较早一次（fold=0）
+    return naiveAsUtc - zoneOffsetMs(tz, naiveAsUtc);
+  } catch {
+    return Date.parse(trimmed);
+  }
+}
 
 export interface TaskRunResult {
   taskId: string;
@@ -239,19 +298,26 @@ export class ScheduleManager {
      * 一次性任务原语（「20 秒后做 X」治本）：ISO 时间戳，到点触发一次后自动停用。
      * 给了 runAt 即可省略 cronExpression（存 ""，周期相关计算按「非周期」跳过）；
      * 同时给了 cronExpression 与 runAt 时以 runAt 为准（一次性语义，防周期重排）。
+     * R23A：带 Z/±HH:MM 为绝对时刻；无偏移（naive）按 timezone（回落
+     * EVOCLAW_TIMEZONE / "Asia/Shanghai"）解释，落盘钉死为 Z 形。
      */
     runAt?: string;
   }): ScheduledTask {
     const hasRunAt = options.runAt !== undefined;
+    let pinnedRunAt: string | undefined;
     if (hasRunAt) {
-      const runAtMs = Date.parse(options.runAt as string);
+      // R23A：naive 戳按 options.timezone（任务固定时区）解释，绝对戳原样
+      const runAtMs = resolveOneShotRunAtMs(options.runAt as string, options.timezone);
       if (!Number.isFinite(runAtMs)) {
-        throw new Error(`Invalid runAt: "${options.runAt}"（需 ISO 时间戳，如 2026-12-04T18:30:00Z）`);
+        throw new Error(`Invalid runAt: "${options.runAt}"（需 ISO 时间戳，如 2026-12-04T18:30:00Z；无偏移时刻按任务时区读）`);
       }
       // 允许过去时刻（创建后立即触发补跑），但拒绝过远的未来（防挂死定时器）
       if (runAtMs - Date.now() > 30 * 24 * 60 * 60_000) {
         throw new Error(`runAt 距现在超过 30 天：${options.runAt}（一次性任务上限）`);
       }
+      // 钉死绝对时刻（Z 形）：重启重挂/台账读取不再经时区二次解释（对齐 hermes
+      // jobs_time 落盘即 instant；naive 输入只在创建时解释一次）
+      pinnedRunAt = new Date(runAtMs).toISOString();
     } else if (!options.cronExpression || !cron.validate(options.cronExpression)) {
       throw new Error(`Invalid cron expression: ${options.cronExpression ?? ""}`);
     }
@@ -280,14 +346,14 @@ export class ScheduleManager {
       failureStreak: 0,
       maxRetries: options.maxRetries ?? 3,
       retryDelayMs: options.retryDelayMs ?? 60000,
-      nextRun: hasRunAt ? new Date(options.runAt as string) : this.calculateNextRun(options.cronExpression as string),
+      nextRun: hasRunAt ? new Date(pinnedRunAt!) : this.calculateNextRun(options.cronExpression as string),
       createdAt: new Date(),
       updatedAt: new Date(),
       ...(options.timezone ? { timezone: options.timezone } : {}),
       ...(options.quota ? { quota: options.quota } : {}),
       ...(options.catchUp !== undefined ? { catchUp: options.catchUp } : {}),
       ...(options.graceMinutes !== undefined ? { graceMinutes: options.graceMinutes } : {}),
-      ...(hasRunAt ? { runAt: options.runAt } : {}),
+      ...(hasRunAt ? { runAt: pinnedRunAt! } : {}),
     };
 
     this.tasks.set(id, task);
@@ -300,7 +366,7 @@ export class ScheduleManager {
 
     this.eventBus.publish(
       "scheduler.task_created",
-      { taskId: id, name: task.name, cronExpression: task.cronExpression, ...(hasRunAt ? { runAt: options.runAt } : {}) },
+      { taskId: id, name: task.name, cronExpression: task.cronExpression, ...(hasRunAt ? { runAt: pinnedRunAt! } : {}) },
       "schedule-manager"
     );
 
@@ -315,7 +381,9 @@ export class ScheduleManager {
    */
   private armOneShot(task: ScheduledTask): void {
     if (!task.runAt || this.cronJobs.has(task.id) || this.oneShotTimers.has(task.id)) return;
-    const delay = Math.max(0, Date.parse(task.runAt) - Date.now());
+    // R23A：经解析器（带偏移戳直接 parse、naive 按任务时区）——与 createTask 同源，
+    // 即便磁盘上是旧版存下的 naive 值也按 task.timezone 解释，不裸 Date.parse 二次漂移
+    const delay = Math.max(0, resolveOneShotRunAtMs(task.runAt, task.timezone) - Date.now());
     const timer = setTimeout(() => {
       this.oneShotTimers.delete(task.id);
       void this.runTask(task, "manual").then(() => this.completeOneShot(task));
@@ -354,14 +422,23 @@ export class ScheduleManager {
     }
 
     // 一次性原语：runAt 变更（含删除）时按 createTask 同门校验 ISO 时间戳
+    let pinnedUpdateRunAt: string | undefined;
     if (updates.runAt !== undefined) {
-      const ms = updates.runAt ? Date.parse(updates.runAt) : NaN;
+      const raw = updates.runAt;
+      if (!raw) {
+        throw new Error(`Invalid runAt: "${raw}"（需 ISO 时间戳；置 undefined/"" 转回周期任务需同时给 cronExpression）`);
+      }
+      // R23A：naive 戳按「本次更新后的有效时区」解释（updates.timezone 优先，回落任务现存时区），
+      // 对齐 createTask 与 hermes zone_for_job；绝对戳原样
+      const ms = resolveOneShotRunAtMs(raw, updates.timezone ?? task.timezone);
       if (!Number.isFinite(ms)) {
-        throw new Error(`Invalid runAt: "${updates.runAt}"（需 ISO 时间戳；置 undefined/"" 转回周期任务需同时给 cronExpression）`);
+        throw new Error(`Invalid runAt: "${raw}"（需 ISO 时间戳；无偏移时刻按任务时区读）`);
       }
       if (ms - Date.now() > 30 * 24 * 60 * 60_000) {
-        throw new Error(`runAt 距现在超过 30 天：${updates.runAt}（一次性任务上限）`);
+        throw new Error(`runAt 距现在超过 30 天：${raw}（一次性任务上限）`);
       }
+      // 钉死绝对时刻（Z 形）：落盘 / armOneShot / 台账不再经时区二次解释
+      pinnedUpdateRunAt = new Date(ms).toISOString();
       task.nextRun = new Date(ms);
     }
 
@@ -374,6 +451,10 @@ export class ScheduleManager {
     const safeUpdates = Object.fromEntries(
       Object.entries(updates).filter(([k]) => k !== "__proto__" && k !== "constructor" && k !== "prototype")
     );
+    // R23A：runAt 以钉死的绝对时刻覆盖 raw naive 串（与 createTask 落盘形态一致）
+    if (pinnedUpdateRunAt !== undefined) {
+      safeUpdates.runAt = pinnedUpdateRunAt;
+    }
     // 批次①：凭据门禁——handlerConfig 变更时同 createTask 双门同验（防 update 旁路）
     if (updates.handlerConfig) {
       this.assertCredentialsClean(task.name, updates.handlerConfig);
