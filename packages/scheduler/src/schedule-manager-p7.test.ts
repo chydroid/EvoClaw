@@ -8,8 +8,6 @@ import * as os from "os";
 import * as path from "path";
 import { ServiceRegistry, EventBus } from "@evoclaw/core";
 import { ScheduleManager, type ScheduledTask } from "./schedule-manager";
-import type { SchedulerExecutionStore } from "./execution-log-store";
-
 import type { SchedulerExecutionStore, SchedulerExecutionRecord, SchedulerExecutionStats } from "./execution-log-store";
 
 /** R24S/S6 测试桩：记录台账写入（免 SQLite 依赖，行为面等价） */
@@ -262,6 +260,102 @@ describe("ScheduleManager P7（pendingSlot/配额/恢复）", () => {
 
     expect(task.timezone).toBe("America/New_York");
     expect(readTasks().find((t) => t.id === task.id)?.timezone).toBe("America/New_York");
+  });
+
+  it("R25：repeatCount 耗尽即终态停用（hermes repeat 预算门，成功/失败都计数）", async () => {
+    const m = await makeManager();
+    const handler = vi.fn(async () => {});
+    m.registerHandler("custom", handler);
+
+    const task = m.createTask({
+      name: "repeat",
+      cronExpression: "0 0 1 1 *",
+      handlerType: "custom",
+      enabled: false,
+      repeatCount: 2,
+      maxRetries: 0, // 失败路径不重试（默认 3 次 × 60s 退避会把测试拖到超时）
+      retryDelayMs: 1,
+    });
+
+    // 调度触发两次（成功/失败各一次——失败也烧预算，hermes _advance_after_run 语义）
+    const r1 = await m.triggerScheduled(task.id);
+    expect(r1.success).toBe(true);
+    const failer = vi.fn(async () => { throw new Error("boom"); });
+    m.registerHandler("custom", failer);
+    const r2 = await m.triggerScheduled(task.id);
+    expect(r2.success).toBe(false);
+
+    const after = m.getTask(task.id)!;
+    expect(after.repeatCompleted).toBe(2);
+    expect(after.enabled).toBe(false); // 预算耗尽 → 终态停用（记录保留）
+    expect(after.runCount).toBe(2);
+
+    // 预算耗尽后的调度 tick：不再执行 handler（预算门前置短路）
+    const r3 = await m.triggerScheduled(task.id);
+    expect(r3.success).toBe(false);
+    expect(r3.error).toBe("Repeat budget exhausted");
+    expect(failer).toHaveBeenCalledTimes(1);
+    expect(m.getTask(task.id)!.runCount).toBe(2);
+    await m.stop();
+  });
+
+  it("R25：手动 executeTask（extra fire）不烧 repeat 预算（hermes 手动 extra fire 语义）", async () => {
+    const m = await makeManager();
+    const handler = vi.fn(async () => {});
+    m.registerHandler("custom", handler);
+
+    const task = m.createTask({
+      name: "repeat-extra",
+      cronExpression: "0 0 1 1 *",
+      handlerType: "custom",
+      enabled: true, // manager 未 start()，不挂 cron；语义 = 活任务
+      repeatCount: 1,
+    });
+
+    // 手动 run-now 两次：extra fire，不占预算
+    const manual1 = await m.executeTask(task.id);
+    expect(manual1.success).toBe(true);
+    const manual2 = await m.executeTask(task.id);
+    expect(manual2.success).toBe(true);
+    expect(m.getTask(task.id)!.repeatCompleted).toBe(0);
+    expect(m.getTask(task.id)!.enabled).toBe(true); // 任务仍活（预算未动）
+
+    // 调度触发才烧预算
+    const sched = await m.triggerScheduled(task.id);
+    expect(sched.success).toBe(true);
+    const after = m.getTask(task.id)!;
+    expect(after.repeatCompleted).toBe(1);
+    expect(after.enabled).toBe(false); // 一次调度运行 = 预算 1 耗尽 → 停用
+    await m.stop();
+  });
+
+  it("R25：repeatCount 改动/重新启用重置计数（hermes re-arm 语义）", async () => {
+    const m = await makeManager();
+    m.registerHandler("custom", vi.fn(async () => {}));
+
+    const task = m.createTask({
+      name: "repeat-readjust",
+      cronExpression: "0 0 1 1 *",
+      handlerType: "custom",
+      enabled: false,
+      repeatCount: 1,
+    });
+    await m.triggerScheduled(task.id);
+    expect(m.getTask(task.id)!.enabled).toBe(false);
+
+    // 停用→重新启用 = 重新排程，计数重置
+    const reEnabled = m.updateTask(task.id, { enabled: true });
+    expect(reEnabled?.enabled).toBe(true);
+    expect(m.getTask(task.id)!.repeatCompleted).toBe(0);
+
+    // 改 repeatCount 同样重置
+    const bumped = m.updateTask(task.id, { repeatCount: 5 });
+    expect(bumped?.repeatCount).toBe(5);
+    expect(m.getTask(task.id)!.repeatCompleted).toBe(0);
+
+    // 非法值拒绝
+    expect(() => m.updateTask(task.id, { repeatCount: 0 })).toThrow(/Invalid repeatCount/);
+    await m.stop();
   });
 
   it("S6：配额跳过的 tick 落台账（missed 行）——运维可见静默缺口", async () => {

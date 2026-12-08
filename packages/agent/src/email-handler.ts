@@ -199,6 +199,19 @@ export async function handleEmailOperation(
 ): Promise<EarlyReturnResult | null> {
   const lowerMsg = message.toLowerCase();
 
+  // ★ 2026-12-08（R25 T4 实证）：「请创建一个定时任务：明天上午9点半给我发送一条…邮件」
+  //   被本 handler 劫持——isEmailOp 命中「发…邮件」语义后直接跑**即时**收件箱整理，
+  //   回复「定时任务功能还在完善中」，scheduler 工具从未进入 LLM 视野，任务没创建。
+  //   带**调度意图**的消息（定时/周期/相对延迟/未来时刻）必须放行给 LLM + scheduler
+  //   复合工具（agent_prompt/shell 等 handler 到点执行），邮箱 handler 只兜「现在做」的
+  //   收件箱类操作。判据与 llm-caller 的 scheduler 工具组关键词同源（定时/cron/每N/
+  //   每隔/N后/明天/后天/下周）。
+  const SCHEDULE_INTENT_RE =
+    /定时|计划任务|cron|每\s*(?:天|周|月|年|小时|分钟|秒|个工作日)|每隔|隔\s*\d+\s*(?:秒|分钟|小时|天)|\d+\s*(?:秒|分钟|小时|天|周)后|明天|后天|下周|\bdaily\b|\bweekly\b/i;
+  if (SCHEDULE_INTENT_RE.test(message)) {
+    return null;
+  }
+
   // Check if this is an email operation
   const emailKeywords = [
     "整理邮件", "整理邮箱", "查看邮件", "读取邮件", "邮件摘要",

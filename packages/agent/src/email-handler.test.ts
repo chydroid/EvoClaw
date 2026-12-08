@@ -135,4 +135,26 @@ describe("handleEmailOperation — 自然语言收件箱整理", () => {
     expect(result?.reply).toContain("未找到邮箱账号 nobody@example.com");
     expect(calls.map((c) => c.action)).toEqual(["list_accounts"]);
   });
+
+  // ★ 2026-12-08 R25 T4 实证：「创建一个定时任务：明天上午9点半给我发一封…邮件」
+  //   曾被本 handler 劫持成**即时**收件箱整理（scheduler 从未进入 LLM 视野）。
+  //   带调度意图（定时/明天/N 后…）的消息必须放行给 LLM + scheduler 工具。
+  it.each([
+    "请创建一个定时任务：明天上午9点半给我发送一条总结昨天工作内容的邮件。",
+    "请设置一个定时任务，每隔10分钟检查一次磁盘空间。",
+    "帮我设个定时任务，每天上午8点提醒我看邮件。",
+    "30秒后提醒我喝水。",
+  ])("★ R25 调度意图「%s」不应被邮件 handler 拦截", async (message) => {
+    const { handler, calls } = fakeEmailBackend();
+    const result = await handleEmailOperation(buildDeps(handler), message);
+    expect(result, `应放行给 LLM+scheduler：「${message}」`).toBeNull();
+    expect(calls).toHaveLength(0);
+  });
+
+  it("不带调度意图的即时邮件操作仍走确定性 handler（回归护栏）", async () => {
+    const { handler, calls } = fakeEmailBackend();
+    const result = await handleEmailOperation(buildDeps(handler), "帮我看看邮件");
+    expect(result).not.toBeNull();
+    expect(calls.some((c) => c.action === "inbox_summary")).toBe(true);
+  });
 });

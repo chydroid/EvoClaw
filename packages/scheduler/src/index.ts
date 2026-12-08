@@ -5,6 +5,20 @@ export type {
   ScheduleStats,
 } from "./schedule-manager";
 
+// R25（对标 hermes cron/jobs.py parse_schedule）：自然语言 schedule 串 → cron/interval/once/timestamp
+export {
+  parseNlSchedule,
+  intervalMinutesToCron,
+  parseClockTime,
+  naturalDayTimeToCron,
+} from "./schedule-parser";
+export type {
+  ParsedNlSchedule,
+  NlParseResult,
+  NlParseOk,
+  NlParseError,
+} from "./schedule-parser";
+
 // CronSuggestionManager — 建议式定时任务系统（对标 hermes cron/suggestions.py）
 // consent-first：系统建议自动化任务，用户主动接受后才创建
 export { CronSuggestionManager } from "./cron-suggestions";

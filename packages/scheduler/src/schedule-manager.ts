@@ -86,6 +86,15 @@ export interface ScheduledTask {
    */
   runAt?: string;
   /**
+   * R25（对标 hermes repeat）：周期任务最大**调度**运行次数，到点自动停用
+   * （保留任务记录供 history/台账追溯，不删除）。
+   * 一次性任务（runAt）天然一次，该字段被忽略。缺省 = 不限（forever）。
+   * 与 quota（窗口内频次）正交：repeatCount 是总次数上限，quota 是滑动窗口限频。
+   */
+  repeatCount?: number;
+  /** R25：repeatCount 已消耗的**调度**运行次数（跨重启持久；手动 extra fire 与阶梯重试不计数） */
+  repeatCompleted?: number;
+  /**
    * ③（对标 hermes unreachable_retry）：瞬态网络失败的阶梯重试（仅 recurring、仅零副作用的
    * 瞬态错误）。存下次重试时刻（ISO）+ 剩余步数；表达式指纹变化即失效。
    */
@@ -294,6 +303,8 @@ export class ScheduleManager {
     catchUp?: boolean;
     /** ③：补跑宽限窗口覆盖（分钟）；0 = 永不补跑（真值，非 unset） */
     graceMinutes?: number;
+    /** R25（对标 hermes repeat）：周期任务最大调度运行次数，到点自动停用；缺省 = 不限 */
+    repeatCount?: number;
     /**
      * 一次性任务原语（「20 秒后做 X」治本）：ISO 时间戳，到点触发一次后自动停用。
      * 给了 runAt 即可省略 cronExpression（存 ""，周期相关计算按「非周期」跳过）；
@@ -331,6 +342,13 @@ export class ScheduleManager {
     // 批次①：凭据门禁（阻断 critical/high）
     this.assertCredentialsClean(options.name, options.handlerConfig ?? {});
 
+    // R25：repeatCount 仅周期任务生效且须为正整数（hermes normalize_repeat_value 同门）
+    if (options.repeatCount !== undefined) {
+      if (!Number.isInteger(options.repeatCount) || options.repeatCount < 1) {
+        throw new Error(`Invalid repeatCount: ${options.repeatCount}（需正整数；一次性任务天然一次，无需设置）`);
+      }
+    }
+
     const id = `task-${crypto.randomUUID()}`;
     const task: ScheduledTask = {
       id,
@@ -353,6 +371,11 @@ export class ScheduleManager {
       ...(options.quota ? { quota: options.quota } : {}),
       ...(options.catchUp !== undefined ? { catchUp: options.catchUp } : {}),
       ...(options.graceMinutes !== undefined ? { graceMinutes: options.graceMinutes } : {}),
+      // R25：repeatCount 仅周期任务有意义（一次性任务天然一次，字段忽略）
+      ...(options.repeatCount !== undefined && !hasRunAt ? {
+        repeatCount: options.repeatCount,
+        repeatCompleted: 0,
+      } : {}),
       ...(hasRunAt ? { runAt: pinnedRunAt! } : {}),
     };
 
@@ -453,7 +476,7 @@ export class ScheduleManager {
 
   updateTask(
     taskId: string,
-    updates: Partial<Pick<ScheduledTask, "name" | "cronExpression" | "description" | "handlerType" | "handlerConfig" | "enabled" | "maxRetries" | "retryDelayMs" | "timezone" | "quota" | "catchUp" | "graceMinutes" | "runAt">>
+    updates: Partial<Pick<ScheduledTask, "name" | "cronExpression" | "description" | "handlerType" | "handlerConfig" | "enabled" | "maxRetries" | "retryDelayMs" | "timezone" | "quota" | "catchUp" | "graceMinutes" | "runAt" | "repeatCount">>
   ): ScheduledTask | null {
     const task = this.tasks.get(taskId);
     if (!task) return null;
@@ -522,6 +545,16 @@ export class ScheduleManager {
     // 批次①：凭据门禁——handlerConfig 变更时同 createTask 双门同验（防 update 旁路）
     if (updates.handlerConfig) {
       this.assertCredentialsClean(task.name, updates.handlerConfig);
+    }
+    // R25：repeatCount 更新门（hermes normalize_repeat_value 同语义：缺省 = 不限）。
+    // 改动 repeatCount 或「停用→重新启用」= 重新排程（hermes re-arm 语义），计数重置。
+    if (updates.repeatCount !== undefined) {
+      if (!Number.isInteger(updates.repeatCount) || updates.repeatCount < 1) {
+        throw new Error(`Invalid repeatCount: ${updates.repeatCount}（需正整数；缺省 = 不限）`);
+      }
+      task.repeatCompleted = 0;
+    } else if (wasEnabled === false && updates.enabled === true && task.repeatCount !== undefined) {
+      task.repeatCompleted = 0;
     }
     Object.assign(task, safeUpdates, { updatedAt: new Date() });
 
@@ -1003,11 +1036,31 @@ export class ScheduleManager {
     }
   }
 
-  private async runTask(task: ScheduledTask, trigger: "scheduled" | "manual" = "scheduled"): Promise<TaskRunResult> {
+  private async runTask(
+    task: ScheduledTask,
+    trigger: "scheduled" | "manual" | "ladder" = "scheduled",
+  ): Promise<TaskRunResult> {
     // 防止同一任务并发执行（cron tick 可能在前一次运行未完成时再次触发）
     if (this.runningTasks.has(task.id)) {
       process.stderr.write(`[ScheduleManager] Task "${task.name}" (${task.id}) already running, skipping this tick\n`);
       return { taskId: task.id, runAt: new Date(), success: false, duration: 0, error: "Already running" };
+    }
+
+    // R25（对标 hermes repeat 预算门）：有限 repeatCount 的周期任务，调度/阶梯触发
+    // 耗尽预算即终态停用（手动 extra fire 不占预算，与 quota 门同侧）。
+    const repeatRemaining =
+      trigger === "scheduled" && task.repeatCount !== undefined
+        ? task.repeatCount - (task.repeatCompleted ?? 0)
+        : null;
+    if (repeatRemaining !== null && repeatRemaining <= 0) {
+      this.retireRepeatingTask(task);
+      return {
+        taskId: task.id,
+        runAt: new Date(),
+        success: false,
+        duration: 0,
+        error: "Repeat budget exhausted",
+      };
     }
 
     // P7：配额门——仅调度触发消耗配额；手动 run-now 是 EXTRA fire（批次①，对标 hermes
@@ -1052,7 +1105,7 @@ export class ScheduleManager {
 
     let result: TaskRunResult;
     try {
-      result = await this.runTaskInner(task);
+      result = await this.runTaskInner(task, trigger === "scheduled");
     } finally {
       this.runningTasks.delete(task.id);
       // 正常路径 recordResult 已清除；异常路径在此兜底，避免窗口永久悬挂
@@ -1071,7 +1124,7 @@ export class ScheduleManager {
     return result;
   }
 
-  private async runTaskInner(task: ScheduledTask): Promise<TaskRunResult> {
+  private async runTaskInner(task: ScheduledTask, countRepeat = true): Promise<TaskRunResult> {
     const startTime = Date.now();
     const runAt = new Date();
 
@@ -1084,7 +1137,7 @@ export class ScheduleManager {
         duration: Date.now() - startTime,
         error: `No handler registered for handlerType: ${task.handlerType}`,
       };
-      this.recordResult(task, result);
+      this.recordResult(task, result, countRepeat);
       return result;
     }
 
@@ -1106,7 +1159,7 @@ export class ScheduleManager {
           output: output ?? undefined,
         };
 
-        this.recordResult(task, result);
+        this.recordResult(task, result, countRepeat);
 
         // R19C：透传 agent_prompt 的 silent 判定（handler 输出 { reply, silent }）——
         // 学习闭环（task_completed → rememberCronRun）据此跳过静默 tick，
@@ -1155,7 +1208,7 @@ export class ScheduleManager {
       error: lastError?.message || "Max retries exceeded",
     };
 
-    this.recordResult(task, result);
+    this.recordResult(task, result, countRepeat);
 
     await this.eventBus.publish(
       "scheduler.task_failed",
@@ -1192,10 +1245,43 @@ export class ScheduleManager {
     return true;
   }
 
-  private recordResult(task: ScheduledTask, result: TaskRunResult): void {
+  /**
+   * R25（对标 hermes _advance_after_run）：repeatCount 耗尽 → 终态停用（保留记录供
+   * history/台账追溯，不删除；重启用 = 用户显式更新，重复重置计数后重挂）。
+   * 与 completeOneShot 同形态：清排程字段 + 停 cron + 落盘 + 事件。
+   */
+  private retireRepeatingTask(task: ScheduledTask): void {
+    if (!this.tasks.has(task.id)) return;
+    task.enabled = false;
+    task.nextRun = undefined;
+    task.updatedAt = new Date();
+    this.stopTask(task.id);
+    this.saveTasks();
+    this.eventBus.publish(
+      "scheduler.repeat_budget_exhausted",
+      {
+        taskId: task.id, name: task.name,
+        repeatCount: task.repeatCount, repeatCompleted: task.repeatCompleted ?? 0,
+      },
+      "schedule-manager",
+    );
+  }
+
+  private recordResult(task: ScheduledTask, result: TaskRunResult, countRepeat = true): void {
     // P7：运行结束（成功/失败）即释放认领窗口
     task.pendingSlot = undefined;
     task.runCount++;
+    // R25（hermes _advance_after_run 语义）：repeat.completed 每次**计划**槽位运行计一次
+    //（成功或失败都计——失败也烧掉该槽位的预算；阶梯重试是已计数槽位的补跑，
+    // hermes is_retry_run 不计；手动 extra fire 不经此路，天然不计）。
+    if (countRepeat && task.repeatCount !== undefined) {
+      task.repeatCompleted = (task.repeatCompleted ?? 0) + 1;
+      // R25（hermes _advance_after_run）：预算耗尽即终态停用——保留记录供
+      // history/台账追溯，不删除；下一个调度 tick 的预算门是双保险。
+      if (task.repeatCompleted >= task.repeatCount) {
+        this.retireRepeatingTask(task);
+      }
+    }
     task.lastRun = result.runAt;
     // 一次性任务（runAt，无周期表达式）不重排 nextRun；周期任务照旧
     task.nextRun = task.cronExpression ? this.calculateNextRun(task.cronExpression) : undefined;

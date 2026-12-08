@@ -6,6 +6,7 @@ import type { ParsedEmail } from "@evoclaw/email";
 import {
   evaluateMonitorChange,
   hasMonitorSource,
+  parseNlSchedule,
   type MonitorState,
   type ScheduleManager,
   type ScheduledTask,
@@ -321,8 +322,8 @@ export function registerSchedulerTools(
   /** 原 scheduler_create */
   const handleSchedulerCreate = async (params: Record<string, unknown>) => {
     const name = String(params.name || "");
-    const cronExpression = String(params.cronExpression || "");
-    const runAt = params.runAt !== undefined && params.runAt !== "" ? String(params.runAt) : undefined;
+    let cronExpression = String(params.cronExpression || "");
+    let runAt = params.runAt !== undefined && params.runAt !== "" ? String(params.runAt) : undefined;
     // ★ 相对延迟原语（「20 秒后」正路）：delayMs/inMs 二选一，服务端算出 runAt，
     //   模型不必手算 ISO 时间戳（此前会算错/用周期任务凑）。给了 delay 即一次性。
     const delayRaw = params.delayMs !== undefined ? params.delayMs : params.inMs;
@@ -331,6 +332,23 @@ export function registerSchedulerTools(
       delayMs = Number(delayRaw);
       if (!Number.isFinite(delayMs) || delayMs < 0) {
         return { success: false, error: `delayMs/inMs 需为非负毫秒数（「20 秒后」= 20000），收到 ${String(delayRaw)}` };
+      }
+    }
+    // ★ R25（对标 hermes parse_schedule 服务端解析）：自然语言 schedule 串原样传入，
+    //   服务端解析成 cron/一次性 runAt/延迟——模型**不要**手算 ISO 时间戳或 cron 表达式。
+    //   支持的形态见 parseNlSchedule 头注释（EN 五形 + CJK 追加形态）。
+    //   显式给定的 cronExpression/runAt/delayMs 优先于 schedule（用户/模型已定好的原语）。
+    let schedule: string | undefined;
+    if (params.schedule !== undefined && params.schedule !== "") {
+      schedule = String(params.schedule);
+    }
+    // R25：repeatCount（hermes repeat）——周期任务最大调度运行次数，到点自动停用；
+    // 缺省 = 不限（forever）。一次性任务忽略该参数。
+    let repeatCount: number | undefined;
+    if (params.repeatCount !== undefined && params.repeatCount !== "") {
+      repeatCount = Number(params.repeatCount);
+      if (!Number.isInteger(repeatCount) || repeatCount < 1) {
+        return { success: false, error: `repeatCount 需为正整数（「只跑 5 次」= 5；缺省 = 不限），收到 ${String(params.repeatCount)}` };
       }
     }
     const description = String(params.description || "");
@@ -353,6 +371,26 @@ export function registerSchedulerTools(
     if (!name) {
       return { success: false, error: "scheduler create 缺少必填参数：name" };
     }
+    // ★ R25（对标 hermes parse_schedule）：自然语言 schedule 服务端解析。
+    // 模型传原话（「每周一上午9点」「in 30m」「30分钟后」「明天上午9点半」「0 9 * * *」），
+    // 服务端落回既有原语：周期 → cronExpression；一次性延迟 → delayMs；
+    // 一次性定点 → runAt。显式原语（cronExpression/runAt/delayMs）优先，schedule 补位。
+    const hasExplicitPrimitives = cronExpression !== "" || runAt !== undefined || delayMs !== undefined;
+    if (schedule !== undefined && !hasExplicitPrimitives) {
+      const parsed = parseNlSchedule(schedule, Date.now());
+      if (parsed.ok) {
+        const p = parsed.parsed;
+        if (p.kind === "cron" || p.kind === "interval") {
+          cronExpression = p.cronExpression;
+        } else if (p.kind === "once") {
+          delayMs = p.delayMs;
+        } else {
+          runAt = p.runAtIso;
+        }
+      } else {
+        return { success: false, error: `schedule 解析失败：${parsed.error}。请原样传自然语言 schedule，或服务端直给 cronExpression/runAt/delayMs。` };
+      }
+    }
     // ★ 相对延迟原语：delayMs/inMs → 服务端算出 runAt（模型不必手算 ISO 时间戳）。
     // 给了 delay 即一次性，优先于 runAt/cronExpression。
     const effectiveRunAt: string | undefined =
@@ -365,7 +403,7 @@ export function registerSchedulerTools(
       // ★ R17（v40-t5 实证）：缺参错误必须说清**缺哪个**——模型此前拿到
       // 「name and cronExpression are required」后盲猜补全，浪费一轮。
       const missing = "cronExpression";
-      const example = ` 例：cronExpression="*/5 * * * *"（每 5 分钟）；一次性/相对延迟用 delayMs（「20 秒后」= 20000）或 runAt（ISO 时间戳）。handlerConfig 是 JSON **字符串**，不是对象。`;
+      const example = ` 例：schedule="每周一上午9点"（自然语言原样传入，服务端解析）；或 cronExpression="*/5 * * * *"（每 5 分钟）；一次性/相对延迟用 delayMs（「20 秒后」= 20000）或 runAt（ISO 时间戳）。handlerConfig 是 JSON **字符串**，不是对象。`;
       return { success: false, error: `scheduler create 缺少必填参数：${missing}。${example}` };
     }
     // 安全：shell 类型任务需审批告警并阻止明显危险命令（registerSchedulerTools 无 permissionManager，故仅告警+黑名单拦截）
@@ -390,10 +428,13 @@ export function registerSchedulerTools(
         description, handlerType, handlerConfig,
         ...(catchUp !== undefined ? { catchUp } : {}),
         ...(graceMinutes !== undefined ? { graceMinutes } : {}),
+        // R25（对标 hermes repeat）：周期任务最大调度运行次数，到点自动停用；缺省 = 不限
+        ...(repeatCount !== undefined ? { repeatCount } : {}),
       });
       return {
         success: true, taskId: task.id, name: task.name, nextRun: task.nextRun,
         ...(effectiveRunAt ? { runAt: task.runAt, oneShot: true } : {}),
+        ...(repeatCount !== undefined && !effectiveRunAt ? { repeatCount } : {}),
       };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
@@ -427,6 +468,15 @@ export function registerSchedulerTools(
     }
     if (params.runAt !== undefined && params.runAt !== "") {
       updates.runAt = String(params.runAt);
+    }
+    // R25（对标 hermes repeat）：repeatCount 更新门——改动即重置计数（重新排程语义）；
+    // 一次性任务（runAt）天然一次，忽略该参数
+    if (params.repeatCount !== undefined && params.repeatCount !== "") {
+      const rc = Number(params.repeatCount);
+      if (!Number.isInteger(rc) || rc < 1) {
+        return { success: false, error: `repeatCount 需为正整数（「只跑 5 次」= 5；缺省 = 不限），收到 ${String(params.repeatCount)}` };
+      }
+      updates.repeatCount = rc;
     }
     // ③：可靠性旋钮（可选；缺省不动任务现值）
     if (params.catchUp === true || params.catchUp === false) {
@@ -552,9 +602,9 @@ export function registerSchedulerTools(
       description:
         "复合定时任务工具（composite scheduler tool），通过 action 参数选择具体操作，默认 list。" +
         "actions: " +
-        "create（创建定时任务，必填 name；周期任务给 cronExpression；一次性/相对延迟任务给 delayMs（「20 秒后」= 20000）或 runAt（ISO 时间戳），到点触发一次后自动停用；handlerType: email_check, report_generate, browser_action, system_cleanup, custom, shell, agent_prompt；For shell handler, handlerConfig should be {\"command\":\"pnpm test\",\"cwd\":\"/path\",\"timeout\":60000}；For agent_prompt handler（定时起新 agent 会话跑自然语言任务）, handlerConfig should be {\"prompt\":\"开发一个简单的网页模板\"}；agent_prompt 可加 monitor 源 {\"monitorScript\":\"...\"} 或 {\"monitorUrl\":\"https://...\"}——每 tick 先跑源，输出不变则静默抑制 agent run，变了才注入 diff 触发；shell/monitorScript 任务会做危险命令黑名单拦截与告警）； " +
+        "create（创建定时任务，必填 name；周期任务给 cronExpression；一次性/相对延迟任务给 delayMs（「20 秒后」= 20000）或 runAt（ISO 时间戳），到点触发一次后自动停用；★ 自然语言 schedule（把用户原话原样传入，服务端解析，**不要手算时间戳/cron**）：「每周一上午9点」「30分钟后」「明天上午9点半」「in 30m」「0 9 * * *」；repeatCount 限制周期任务最大运行次数（缺省 = 不限）；handlerType: email_check, report_generate, browser_action, system_cleanup, custom, shell, agent_prompt；For shell handler, handlerConfig should be {\"command\":\"pnpm test\",\"cwd\":\"/path\",\"timeout\":60000}；For agent_prompt handler（定时起新 agent 会话跑自然语言任务）, handlerConfig should be {\"prompt\":\"开发一个简单的网页模板\"}；agent_prompt 可加 monitor 源 {\"monitorScript\":\"...\"} 或 {\"monitorUrl\":\"https://...\"}——每 tick 先跑源，输出不变则静默抑制 agent run，变了才注入 diff 触发；shell/monitorScript 任务会做危险命令黑名单拦截与告警）； " +
         "list（默认，列出所有定时任务及统计）； " +
-        "update（更新任务：enabled 开关、cronExpression、runAt、handlerConfig；shell 任务更新时重新检查危险命令）； " +
+        "update（更新任务：enabled 开关、cronExpression、runAt、repeatCount（改动即重置计数；一次性任务忽略）、handlerConfig；shell 任务更新时重新检查危险命令）； " +
         "delete（删除任务，区分任务不存在与删除成功）； " +
         "execute（立即执行指定任务）； " +
         "history（查看执行历史，可按 taskId 过滤，limit 默认 20）； " +
@@ -568,7 +618,17 @@ export function registerSchedulerTools(
           required: false, default: "list",
         },
         name: { type: "string", description: "Task name（create 用，必填）", required: false },
-        cronExpression: { type: "string", description: "周期任务的 cron expression (e.g. '0 9 * * *')。一次性任务（给了 delayMs/runAt）时省略。（create / update 用）", required: false },
+        cronExpression: { type: "string", description: "周期任务的 cron expression (e.g. '0 9 * * *')。给了自然语言 schedule（服务端解析）或一次性任务（delayMs/runAt）时省略。（create / update 用）", required: false },
+        schedule: {
+          type: "string",
+          description: "★ R25 自然语言 schedule（create 用，对标 hermes parse_schedule）：把用户原话原样传入，服务端解析成调度原语——**不要手算 ISO 时间戳或 cron 表达式**。支持形态：周期间隔「30分钟」/「every 2h」/「2h」；一次性延迟「30分钟后」/「in 30m」（elapsed 语义，服务端算时刻）；周期日/时刻「每周一上午9点」/「every monday 9am」/「工作日9点」；cron「0 9 * * *」原样；一次性定点「明天上午9点半」/ ISO 时间戳（naive 按任务时区读）。给了 schedule 即无需 cronExpression/delayMs/runAt。",
+          required: false,
+        },
+        repeatCount: {
+          type: "number",
+          description: "★ 周期任务最大调度运行次数（create / update 用，对标 hermes repeat）：「每天提醒 5 次」= 5，到点自动停用（保留记录供 history 追溯）。缺省 = 不限（forever）。一次性任务天然一次，忽略该参数。",
+          required: false,
+        },
         delayMs: {
           type: "number",
           description: "★ 相对延迟原语（create 用）：「N 毫秒后执行一次」，如「20 秒后」= 20000。服务端据此算出一次性任务触发时刻，到点触发一次后自动停用。给了 delayMs 即无需 cronExpression。",

@@ -3118,7 +3118,20 @@ const TOOL_GROUPS: Record<string, ToolGroupDef> = {
   },
   scheduler: {
     tools: ["scheduler"],
-    keywords: ["schedule", "定时", "cron", "调度", "定期", "计划任务", "死信", "dlq", "重试队列", "失败重试", "投递失败"],
+    // R25（NL 定时任务族，v44 压测实证）：「N 分钟后/每天/明天/提醒」等 CJK
+    // 自然语言定时表达此前不命中本组（关键词表只有 定时/cron/定期），scheduler
+    // 工具被静默裁剪 → 模型自造方案（shell sleep/周期任务硬凑），T4 类任务死循环。
+    // 词均带「时间→触发动作」的调度语义；纯话题（「我每天都写代码」）误激活的代价
+    // 只是多一个工具在手上（模型不会凭空建任务），漏激活的代价是整类功能不可达——
+    // 取宽不取窄。
+    keywords: [
+      "schedule", "定时", "cron", "调度", "定期", "计划任务",
+      "死信", "dlq", "重试队列", "失败重试", "投递失败",
+      // R25 CJK 追加：周期/相对延迟/相对日词 三类 NL 调度形态
+      "每天", "每日", "每周", "每个月", "每隔", "隔天", "每周一", "每周五",
+      "分钟后", "小时后", "秒后", "天之后",
+      "明天", "后天", "下周", "提醒我",
+    ],
   },
   memory: {
     // 记忆/会话检索组：memory（语义记忆）/ session_search（历史会话全文检索）
@@ -6163,7 +6176,13 @@ if (deps.contextPruningManager && !prunerNoop) {
       // 本回合真实执行过的工具（含参数），用于 transcript 持久化
       const executedToolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
       // 本回合真实执行过的**变更类**工具（文件写类）—— 完成声明对账的写操作证据
-      const WRITE_EVIDENCE_TOOLS = new Set(["file_write", "file_delete"]);
+      const WRITE_EVIDENCE_TOOLS = new Set(["file_write", "file_delete", "scheduler"]);
+      // ★ 2026-12-08（R25 定时任务压测实证）：scheduler（create/update/execute）
+      //   是**状态变更类**工具——「已创建定时任务」的完成声明由它承接。此前
+      //   白名单只认 file_write/file_delete，模型用 scheduler 创建任务后汇报
+      //   「任务已创建 ✅」被 write_claimed_not_executed 误判为未执行写操作 →
+      //   自动续跑 3 轮 + 403 熔断 + 末轮追加「⚠️ 任务未完成」假脚注（3 场景全复现）。
+      //   对账语义是「有没有真正执行过变更类工具」，文件写入只是其中一类证据。
       // ★ 2026-10-27 修复：shell_exec 写入检测——当 shell 命令包含写入模式
       //   （echo >, printf >, cat >, tee, >> 等）时，视为写操作证据。
       //   实测 Task 10 声称"报告用 shell 写入"但最后一条 shell_exec 是 grep，
