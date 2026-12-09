@@ -2629,7 +2629,20 @@ export class AgentModelExecutor {
     // ── Observability: start trace ──
     let currentTraceId: string | undefined;
     if (this.observability) {
-      const trace = this.observability.startTrace(sessionId, { userId: sessionId.split("-")[0] || "unknown" });
+      // 可观测性：为 trace 附上会话标题与当前消息摘录（≤50 字），
+      // 让 WebUI 追踪页能分辨是哪个会话，而不只是会话 ID
+      let sessionTitle: string | undefined;
+      try {
+        sessionTitle = this.sessionManager?.loadSessionMeta(agentId, sessionId)?.title;
+      } catch { /* 标题解析失败不影响主流程 */ }
+      // 优先用管线后的 effectiveMessage（含回声检测/合并改写），取不到回退原始 message
+      const excerptSrc = typeof effectiveMessage === "string" && effectiveMessage.trim() ? effectiveMessage : message;
+      const messageExcerpt = excerptSrc.replace(/\s+/g, " ").trim().slice(0, 50);
+      const trace = this.observability.startTrace(sessionId, {
+        userId: sessionId.split("-")[0] || "unknown",
+        ...(sessionTitle ? { sessionTitle } : {}),
+        ...(messageExcerpt ? { messageExcerpt } : {}),
+      });
       currentTraceId = trace.traceId;
       this._currentTraceIds.set(sessionId, currentTraceId);
 

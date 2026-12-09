@@ -25,6 +25,7 @@ interface EvolutionCycleInfo {
   candidatesGenerated: number;
   candidatesPassed: number;
   evaluationScore: number;
+  rejectionReason?: string;
 }
 
 interface FeedbackInfo {
@@ -1054,6 +1055,11 @@ export default function EvolutionDashboard() {
                       </div>
                       <div style={s.timelineMeta}>
                         {cycle.candidatesGenerated} {t("evo.candidates", "candidates")} · {formatDuration(cycle.duration)}
+                        {cycle.status === "rejected" && cycle.rejectionReason && (
+                          <div style={{ fontSize: "11px", color: "var(--warning)", marginTop: "2px" }} title={cycle.rejectionReason}>
+                            {cycle.rejectionReason.length > 80 ? cycle.rejectionReason.slice(0, 80) + "…" : cycle.rejectionReason}
+                          </div>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1159,7 +1165,17 @@ export default function EvolutionDashboard() {
                       <span style={{ fontSize: "11px", color: "var(--error)" }}>{t("evo.failed")}</span>
                     )}
                     {cycle.status === "rejected" && (
-                      <span style={{ fontSize: "11px", color: "var(--warning)" }}>{t("evo.already_rejected")}</span>
+                      <span style={{ fontSize: "11px", color: "var(--warning)" }}>
+                        {t("evo.already_rejected")}
+                        {cycle.rejectionReason && (
+                          <span
+                            style={{ color: "var(--warning)", marginLeft: "6px", whiteSpace: "nowrap" }}
+                            title={cycle.rejectionReason}
+                          >
+                            · {cycle.rejectionReason.length > 60 ? cycle.rejectionReason.slice(0, 60) + "…" : cycle.rejectionReason}
+                          </span>
+                        )}
+                      </span>
                     )}
                   </td>
                 </tr>

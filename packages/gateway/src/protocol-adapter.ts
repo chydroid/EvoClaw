@@ -4585,6 +4585,9 @@ export class ProtocolAdapter {
             candidatesGenerated,
             candidatesPassed,
             evaluationScore: score || evalScore,
+            // rejected 周期的诊断原因（constraint gate 拦截明细 / 沙箱错误），
+            // 让进化页能看到「为什么全被拒」而非清一色 rejected 且零信息
+            rejectionReason: String((c.feedback as Record<string, unknown> | null | undefined)?.rejectionReason || ""),
           };
         });
 

@@ -92,6 +92,55 @@ describe("EvolutionEngine Integration", () => {
     const healthy = await engine.healthCheck();
     expect(healthy).toBe(true);
   });
+
+  it("completed 周期主动 resolve 相关学习条目（闭环钩子）", () => {
+    const { engine } = createEngine();
+    // 未解决条目，error 与周期 failureLogs 前缀命中
+    engine.learningJournal.recordLearning({
+      trigger: "user_correction",
+      category: "correction",
+      title: "ECONNRESET 处理不当",
+      context: "任务失败上下文",
+      error: "request failed: ECONNRESET",
+      source: "some-skill",
+    });
+    const unrelated = engine.learningJournal.recordLearning({
+      trigger: "user_correction",
+      category: "correction",
+      title: "无关条目",
+      context: "完全不同的问题",
+      error: "nothing to do with the cycle",
+      source: "other-skill",
+    });
+
+    const cycle: EvolutionCycle = {
+      id: "cycle-resolve-1",
+      status: "completed",
+      source: "task_failure",
+      targetSkill: null,
+      input: {
+        triggerEvent: "task_failure",
+        context: {},
+        failureLogs: ["request failed: ECONNRESET"],
+        successRate: 0,
+        relatedSkills: [],
+      },
+      candidates: [],
+      selectedCandidate: null,
+      evaluation: null,
+      feedback: null,
+      startedAt: new Date(),
+      completedAt: new Date(),
+    };
+
+    (engine as unknown as { resolveLearningEntriesForCompletedCycle: (c: EvolutionCycle) => void }).resolveLearningEntriesForCompletedCycle(cycle);
+
+    const byTitle = (title: string) => engine.learningJournal.getEntries({}).find((e) => e.title === title);
+    // 命中 failureLogs 前缀的条目被 resolve；无关条目不受影响
+    expect(byTitle("ECONNRESET 处理不当")?.resolved).toBe(true);
+    expect(byTitle("无关条目")?.resolved).toBe(false);
+    expect(unrelated.resolved).toBe(false);
+  });
 });
 
 describe("GeneticEvolutionEngine Integration", () => {

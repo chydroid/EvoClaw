@@ -35,6 +35,7 @@ interface Trace {
   startTime: string;
   endTime?: string;
   spans: Span[];
+  metadata?: Record<string, unknown>;
 }
 
 interface Execution {
@@ -195,8 +196,21 @@ function TraceRow({ trace, t, expandable = false, locale }: { trace: Trace; t: (
         </div>
       </div>
 
-      <div style={{ fontSize: "12px", color: "var(--text-muted)", marginTop: "6px" }}>
-        {t("observability.session_id")}: <span style={{ fontFamily: "monospace" }}>{trace.sessionId}</span>
+      <div style={{ fontSize: "12px", color: "var(--text-muted)", marginTop: "6px", display: "flex", gap: "8px", alignItems: "baseline", flexWrap: "wrap", minWidth: 0 }}>
+        <span style={{ flexShrink: 0 }}>{t("observability.session_id")}: <span style={{ fontFamily: "monospace" }}>{trace.sessionId}</span></span>
+        {(() => {
+          // 会话标题 / 消息摘录（后端 trace metadata 附带），便于分辨是哪个会话
+          const md = trace.metadata;
+          const title = md?.sessionTitle;
+          const excerpt = md?.messageExcerpt;
+          const label = typeof title === "string" && title ? title : typeof excerpt === "string" && excerpt ? excerpt : undefined;
+          if (!label) return null;
+          return (
+            <span style={{ color: "var(--text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={label}>
+              “{label}”
+            </span>
+          );
+        })()}
       </div>
 
       {expandable && trace.spans?.length > 0 && (
@@ -477,7 +491,7 @@ function SpanRowTracing({ span, t, locale }: { span: TracingSpan; t: (k: string,
       <span style={{ color: "var(--text-primary)", fontWeight: 500, flex: 1, minWidth: "120px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
         {span.name}
       </span>
-      {span.status && (
+      {span.status && span.status !== "unset" && (
         <Badge variant={statusBadgeVariant(span.status)} style={{ fontSize: "10px", padding: "2px 7px" }}>
           {t(`observability.status.${span.status}`, span.status)}
         </Badge>

@@ -1,9 +1,9 @@
 /**
- * AnalyticsPage — 系统与代币使用分析（对标 hermes web/src/pages/AnalyticsPage）。
+ * AnalyticsPage — 系统与词元使用分析（对标 hermes web/src/pages/AnalyticsPage）。
  *
  * 聚合三个已有数据源，统一成一个分析仪表盘（不新增后端、不引入图表库）：
  *   GET /api/metrics（Prometheus 文本，系统 gauge）
- *   GET /api/token-usage/overview（代币/成本汇总 + 最近调用）
+ *   GET /api/token-usage/overview（词元/成本汇总 + 最近调用）
  *   GET /api/health（HTTP 指标：请求数、错误率、延迟分位）
  *
  * 与 Dashboard 的分工：Dashboard 看「现在有多少」，AnalyticsPage 看「运行得怎么样」。
@@ -160,7 +160,7 @@ export function AnalyticsPage() {
     <div style={s.container}>
       <PageHeader
         title={t("analytics.title", "使用分析")}
-        subtitle={t("analytics.subtitle", "系统资源、代币成本与 HTTP 运行指标的聚合视图")}
+        subtitle={t("analytics.subtitle", "系统资源、词元成本与 HTTP 运行指标的聚合视图")}
         actions={<SecondaryButton small onClick={loadData}>{t("analytics.refresh", "刷新")}</SecondaryButton>}
       />
       {error && <ErrorBanner message={error} />}
@@ -193,7 +193,7 @@ export function AnalyticsPage() {
       </Section>
 
       {/* HTTP / tokens */}
-      <Section title={t("analytics.http_header", "HTTP 与代币")}>
+      <Section title={t("analytics.http_header", "HTTP 与词元")}>
         <div style={s.twoCol}>
           <Card title={t("analytics.http", "HTTP 运行")}>
             {httpMetrics ? (
@@ -212,17 +212,17 @@ export function AnalyticsPage() {
                 </div>
               </>
             ) : (
-              <EmptyState title={t("analytics.unavailable", "暂无 HTTP 指标")} description={t("analytics.unavailable_desc", "/api/health 暂不可用")} />
+              <EmptyState title={t("analytics.http_unavailable", "暂无 HTTP 指标")} description={t("analytics.http_unavailable_desc", "/api/health 暂不可用")} />
             )}
           </Card>
-          <Card title={t("analytics.tokens", "代币与成本")}>
+          <Card title={t("analytics.tokens", "词元与成本")}>
             {tokenOverview ? (
               <>
                 <StatsGrid items={[
-                  { label: t("analytics.total_tokens", "总代币"), value: tokenOverview.totalTokens.toLocaleString() },
+                  { label: t("analytics.total_tokens", "总词元"), value: tokenOverview.totalTokens.toLocaleString() },
                   { label: t("analytics.cost", "总成本"), value: `$${tokenOverview.totalCost.toFixed(4)}` },
                   { label: t("analytics.calls", "调用次数"), value: String(tokenOverview.totalCalls) },
-                  { label: t("analytics.avg_per_session", "人均代币"), value: tokenOverview.avgTokensPerSession.toLocaleString() },
+                  { label: t("analytics.avg_per_session", "每会话词元"), value: tokenOverview.avgTokensPerSession.toLocaleString() },
                 ]} />
                 {tokenOverview.totalCalls > 0 && (
                   <div style={{ marginTop: "12px" }}>
@@ -235,7 +235,7 @@ export function AnalyticsPage() {
                 )}
               </>
             ) : (
-              <EmptyState title={t("analytics.no_tokens", "暂无代币数据")} description={t("analytics.no_tokens_desc", "还没有 LLM 调用记录")} />
+              <EmptyState title={t("analytics.no_tokens", "暂无词元数据")} description={t("analytics.no_tokens_desc", "还没有 LLM 调用记录")} />
             )}
           </Card>
         </div>
@@ -250,7 +250,7 @@ export function AnalyticsPage() {
             columns={[
               { key: "timestamp", label: t("analytics.col_time", "时间"), render: (r: { timestamp: string }) => r.timestamp ? new Date(r.timestamp).toLocaleTimeString() : "-" },
               { key: "model", label: t("analytics.col_model", "模型"), render: (r: { model: string }) => r.model || "-" },
-              { key: "tokens", label: t("analytics.col_tokens", "代币"), render: (r: { tokens: number }) => Number(r.tokens || 0).toLocaleString() },
+              { key: "tokens", label: t("analytics.col_tokens", "词元"), render: (r: { tokens: number }) => Number(r.tokens || 0).toLocaleString() },
               { key: "cost", label: t("analytics.col_cost", "成本"), render: (r: { cost: number }) => `$${Number(r.cost || 0).toFixed(4)}` },
             ]}
             data={recent.slice(0, 20)}

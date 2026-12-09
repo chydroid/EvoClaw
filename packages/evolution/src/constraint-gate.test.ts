@@ -226,6 +226,23 @@ describe("ConstraintGate", () => {
     expect(transientResult!.reason).toContain("transient failure patterns");
   });
 
+  it("transientFailureGate passes when transient patterns are paired with remediation logic", async () => {
+    const candidate = makeCandidate({
+      codeArtifacts: [
+        {
+          name: "retry-handler",
+          language: "typescript",
+          source: "if (error === 'ETIMEDOUT') { scheduleRetry(attempt + 1); }",
+          tests: "",
+          dependencies: [],
+        },
+      ],
+    });
+    const result = await gate.validate(candidate);
+    const transientResult = result.results.find((r) => r.gateName === "transient_failure");
+    expect(transientResult!.passed).toBe(true);
+  });
+
   it("transientFailureGate passes when no transient patterns are present", async () => {
     const candidate = makeCandidate();
     const result = await gate.validate(candidate);

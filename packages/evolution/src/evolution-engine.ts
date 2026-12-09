@@ -619,6 +619,10 @@ export class EvolutionEngine {
       }
 
       cycle.status = "evaluating";
+      // 门禁失败原因收集：周期 rejected 时写入 cycle.feedback，
+      // 让 /api/evolution/dashboard 与经验系统能看到「为什么全被拦」，
+      // 而不是 42 个周期清一色 rejected 且零信息。
+      const gateFailures: string[] = [];
       for (const candidate of candidates) {
         let evaluation;
         try {
@@ -641,6 +645,7 @@ export class EvolutionEngine {
               .filter((r) => !r.passed)
               .map((r) => `${r.gateName}: ${r.reason}`)
               .join("; ");
+            gateFailures.push(`candidate ${candidate.id.slice(0, 8)}: ${failedGates}`);
             process.stderr.write(`[EvolutionEngine] Candidate ${candidate.id} failed constraint gate: ${failedGates}\n`);
             await this.eventBus.publish(
               "evolution.constraint_gate_failed" as any,
@@ -743,6 +748,9 @@ export class EvolutionEngine {
           await this.curateFromEvolutionCandidate(candidate, cycle);
         }
         cycle.status = "completed";
+        // 闭环：完成的进化周期主动 resolve 相关学习条目
+        // （43 条 0 解决的连锁根因：管线从不 completed → 无人闭环）
+        this.resolveLearningEntriesForCompletedCycle(cycle);
       } else {
         // 无候选方案通过评估，尝试遗传算法优化
         if (cycle.candidates.length > 0) {
@@ -824,6 +832,7 @@ export class EvolutionEngine {
 
                 await this.curateFromEvolutionCandidate(geneticResult.bestCandidate, cycle);
                 cycle.status = "completed";
+                this.resolveLearningEntriesForCompletedCycle(cycle);
               }
             }
           }
@@ -831,6 +840,12 @@ export class EvolutionEngine {
 
         if (cycle.status !== "completed") {
           cycle.status = "rejected";
+        }
+        if (gateFailures.length > 0 && cycle.status === "rejected") {
+          cycle.feedback = {
+            ...cycle.feedback,
+            rejectionReason: `constraint gate rejected all ${cycle.candidates.length} candidate(s): ${gateFailures.join(" | ")}`,
+          };
         }
       }
     } catch (err) {
@@ -960,6 +975,52 @@ export class EvolutionEngine {
       description,
       triggerReason: "user_triggered",
     });
+  }
+
+  /**
+   * 闭环：进化周期 completed（候选通过评估+门禁+沙箱并落地）后，
+   * 主动 resolve 与该周期相关的未解决学习条目——此前 43 条 0 解决的
+   * 连锁根因之一（管线从不 completed → resolveEntry 无人触发）。
+   * 匹配口径保守：失败日志 / 目标技能 / 触发事件 任一命中才 resolve，
+   * 避免把无关条目标绿；单次周期上限 5 条防误伤批量。
+   */
+  private resolveLearningEntriesForCompletedCycle(cycle: EvolutionCycle): void {
+    try {
+      const approach = `进化周期 ${cycle.id.slice(0, 8)} 完成落地：${
+        String((cycle.input as { description?: unknown })?.description || cycle.input?.triggerEvent || "")
+      }`.trim();
+      const unresolved = this.learningJournal.getEntries({ resolved: false, limit: 200 });
+
+      const targetSkill = cycle.targetSkill || undefined;
+      const trigger = String(cycle.input?.triggerEvent || "");
+      const logs = (cycle.input?.failureLogs || []).filter((l) => l.length > 0);
+      const matchers: Array<(e: { error: string | null; source: string; context: string; title: string }) => boolean> = [];
+      for (const log of logs) {
+        const head = log.slice(0, 40);
+        matchers.push((e) => e.error != null && e.error.includes(head));
+      }
+      if (targetSkill) {
+        matchers.push((e) => e.source === targetSkill || e.context.includes(targetSkill) || e.title.includes(targetSkill));
+      }
+      if (trigger) {
+        matchers.push((e) => e.context.includes(trigger) || e.title.includes(trigger));
+      }
+      if (matchers.length === 0) return;
+
+      let resolved = 0;
+      for (const entry of unresolved) {
+        if (resolved >= 5) break;
+        if (matchers.some((m) => m(entry))) {
+          this.learningJournal.resolveEntry(entry.id, "evolution-engine", approach);
+          resolved++;
+        }
+      }
+      if (resolved > 0) {
+        process.stdout.write(`[EvolutionEngine] Cycle ${cycle.id.slice(0, 8)} completed: resolved ${resolved} related learning entrie(s)\n`);
+      }
+    } catch (err) {
+      process.stderr.write("[EvolutionEngine] resolveLearningEntriesForCompletedCycle failed:" + " " + (err instanceof Error ? err.message : String(err)) + "\n");
+    }
   }
 
   async triggerSkillEvolution(skillId: string, skillName: string, errorInfo?: string): Promise<EvolutionCycle> {

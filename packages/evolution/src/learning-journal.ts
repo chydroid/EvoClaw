@@ -585,7 +585,11 @@ export class LearningJournal {
 
   private parseEntrySection(section: string): LearningEntry | null {
     const lines = section.split("\n");
-    const titleLine = lines[0].replace(/^✅ |📝 |🔴 |🟠 |🟡 |🔵 |⚪ /, "").trim();
+    // 剥离整个前缀 emoji 串（图标 + 任意多个严重性 emoji）。
+    // 旧实现只剥一个：每次「加载→落盘」都会把标题里残留的 emoji 再加回一个，
+    // 多轮重启后标题前缀堆出几十个 🟡（LEARNINGS.md 实证），且带 emoji 的标题
+    // 会让 computeParsedEntryId 生成新 id，绕过去重造成条目重复。
+    const titleLine = lines[0].replace(/^((?:✅ |📝 |🔴 |🟠 |🟡 |🔵 |⚪ )+)/, "").trim();
     if (!titleLine) return null;
 
     // Parse the entry fields first so we can build a stable id from the

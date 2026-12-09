@@ -732,6 +732,12 @@ export class GatewayServer {
 
     this.app.get("/api/health", (_req: Request, res: Response) => {
       const serviceInfos = this.registry.getAllServiceInfos?.() || [];
+      // 附 observability 指标快照，供 WebUI 使用分析页 HTTP 卡片消费
+      let metrics: unknown;
+      try {
+        const obs = this.registry.resolveService<{ getHealthReport?: () => { metrics?: unknown } }>("observability");
+        metrics = obs?.getHealthReport?.().metrics;
+      } catch { /* 指标快照失败不影响健康检查本身 */ }
       res.json({
         status: "ok",
         version: (globalThis as Record<string, unknown>).__EVOCLAW_VERSION__ ?? "unknown",
@@ -741,6 +747,7 @@ export class GatewayServer {
         // 前端 HealthInfo / Dashboard 期望 nodeVersion 和 platform 字段
         nodeVersion: process.versions.node,
         platform: process.platform,
+        ...(metrics ? { metrics } : {}),
       });
     });
 
@@ -2166,6 +2173,40 @@ export class GatewayServer {
   }
 
   // ── Tracing endpoints (in-memory OTel span collector) ─────────────
+  /**
+   * 把后端 RecordedSpan 归一化为 WebUI TracingSpan 形状，避免前端渲染崩溃：
+   * - status: {code,message?} → "unset"|"ok"|"error" 字符串（React 不接受对象作为 child）
+   * - kind: OTel SpanKind 数字 → 名称字符串
+   * - 补充 duration（前端读 span.duration）
+   */
+  private normalizeWebSpans(raw: unknown[]): unknown[] {
+    const SPAN_KINDS = ["internal", "server", "client", "producer", "consumer"];
+    return raw.map((s) => {
+      const rec = s as {
+        name?: unknown; traceId?: unknown; spanId?: unknown; parentSpanId?: unknown;
+        kind?: unknown; startTime?: unknown; endTime?: unknown; durationMs?: unknown;
+        status?: unknown; attributes?: unknown; events?: unknown;
+      };
+      const code = (rec.status as { code?: unknown } | undefined)?.code;
+      // 前端 TracingSpan.status 是字符串（React 不接受对象 child），code: 0/1/2 → unset/ok/error
+      const status = code === 1 ? "ok" : code === 2 ? "error" : "unset";
+      const kindNum = Number(rec.kind);
+      const kind = Number.isFinite(kindNum) ? (SPAN_KINDS[kindNum - 1] || "internal") : "internal";
+      return {
+        spanId: rec.spanId,
+        traceId: rec.traceId,
+        name: rec.name,
+        kind,
+        startTime: rec.startTime,
+        endTime: rec.endTime,
+        duration: rec.durationMs,
+        status,
+        attributes: rec.attributes,
+        parentSpanId: rec.parentSpanId,
+      };
+    });
+  }
+
   private setupTracingRoutes(): void {
     // GET /api/tracing/spans?sessionId=xxx&limit=50&nameContains=llm&traceId=...
     this.app.get("/api/tracing/spans", (req: Request, res: Response) => {
@@ -2194,7 +2235,7 @@ export class GatewayServer {
         if (Number.isFinite(parsedSince)) filter.sinceMs = parsedSince;
       }
 
-      const spans = collector.recent(filter);
+      const spans = this.normalizeWebSpans(collector.recent(filter));
       res.json({ spans, count: spans.length, total: collector.size() });
     });
 
@@ -2205,7 +2246,7 @@ export class GatewayServer {
         res.status(503).json({ error: "Span collector not initialized" });
         return;
       }
-      const spans = collector.byTrace(String(req.params.traceId));
+      const spans = this.normalizeWebSpans(collector.byTrace(String(req.params.traceId)));
       res.json({ traceId: String(req.params.traceId), spans, count: spans.length });
     });
 
@@ -2216,7 +2257,7 @@ export class GatewayServer {
         res.status(503).json({ error: "Span collector not initialized" });
         return;
       }
-      res.json({ totalSpans: collector.size(), recentSpans: collector.recent({ limit: 10 }) });
+      res.json({ totalSpans: collector.size(), recentSpans: this.normalizeWebSpans(collector.recent({ limit: 10 })) });
     });
 
     // DELETE /api/tracing/spans — clear the buffer
