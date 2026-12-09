@@ -143,6 +143,7 @@ import type { ExecutionCheckpointStore } from "./execution-checkpoint";
 import type { HumanApprovalManager } from "./human-approval";
 import { summarizeToolResult as summarizeToolResultFn, stripWebNoise as stripWebNoiseImpl } from "./text-processor";
 import { isTruncatedOrSpilled, sanitizeExecResult, truncateExecJson, truncateHeadTail, writeToolSpill } from "./tool-output-spill";
+import { SUBAGENT_BLOCKED_TOOLS } from "./delegate-engine";
 import { sanitizeToolSchemas, reactiveSanitize, type BackendType } from "./schema-sanitizer";
 import { getToolResultPersistenceManager } from "./tool-result-persistence";
 import { getToolResultMiddleware } from "./tool-result-middleware";
@@ -6015,6 +6016,17 @@ if (deps.contextPruningManager && !prunerNoop) {
       let tools = buildOpenAITools(deps.registeredTools, rawMessage, deps.checkFnEvaluator, baseTools, activeOut);
       if (sessionId && deps.toolGroupStore && activeOut.activeTools) {
         deps.toolGroupStore.set(sessionId, activeOut.activeTools);
+      }
+
+      // ★ R27（Hermes DELEGATE_BLOCKED_TOOLS 对齐）：子代理会话（subsession_*）
+      // 拿不到 delegate_task/clarify/memory/scheduler/kanban/process_manage——
+      // 深度门禁（delegate-engine canDelegate）此前只是最后防线，工具定义（含
+      // 描述与 list/steer/stop 控制面）对子代理可见，模型会「相信」还能再派生
+      // 或接管兄弟子代理。过滤只作用于本轮 tools 段（tools 在请求体末尾），
+      // 不触碰 messages 前缀 → 缓存安全；不回写 toolGroupStore（P0-2 单调并集
+      // 里不含这些工具名——它们本就不在任何 TOOL_GROUPS 组里，过滤是幂等的）。
+      if (sessionId && sessionId.startsWith("subsession_")) {
+        tools = tools.filter((t) => !SUBAGENT_BLOCKED_TOOLS.has(t.function.name));
       }
 
       // ★ 2026-10-26 核心修复：创造性任务（API 设计/PRD/商业计划书/技术文档/短篇小说/方案/指南）

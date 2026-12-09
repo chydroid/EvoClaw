@@ -358,6 +358,20 @@ describe("DelegateEngine 后台派发", () => {
     }
   });
 
+  it("R27：前台 spawn 的结果不进回投队列（不二次投递给父会话）", async () => {
+    state.replyFn = (() => "fg-done");
+    const dispatch = await engine.withSession("s-fg", () =>
+      engine.spawn([{ goal: "fg-task" }]),
+    );
+    expect(dispatch.status).toBe("completed");
+    expect(dispatch.results?.[0].summary).toBe("fg-done");
+    // 等待所有 in-flight 子代理收尾（executeChild 尾部的回投入队是同步的）
+    await waitFor(() => (state.inFlight === 0 ? true : undefined));
+    // 前台 run 的 parentSessionId 是 s-fg，但结果已随工具返回值交还模型——
+    // 队列必须为空，否则父会话下一条消息会再被前置一份「后台子代理结果」
+    expect(engine.takePendingResults("s-fg")).toEqual([]);
+  });
+
   it("resultDeliver 回调在后台完成后触发", async () => {
     state.replyFn = (() => "done");
     const delivered: Array<[string | undefined, DelegateRunResult[]]> = [];

@@ -11,7 +11,7 @@
  * 和 `done` 事件组装逻辑做单元测试（纯函数，可注入 fake result/executor）。
  */
 import { describe, it, expect } from "vitest";
-import { resolveContextLimit } from "./protocol-adapter";
+import { resolveContextLimit, drainChatInput } from "./protocol-adapter";
 import type { ServiceRegistry } from "@evoclaw/core";
 
 // resolveContextLimit 是 protocol-adapter 内部函数，为可测试性导出（见下方 export）。
@@ -96,5 +96,67 @@ describe("done 事件组装 — 关键字段不被 executor 吞掉（v0.92.1 回
     const done = buildDoneEvent(result, 128_000, 0);
     expect(done.files).toHaveLength(1);
     expect(done.files[0].downloadUrl).toContain("/api/files/download/");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ★ R27（D1 治本）：/api/chat 消息边界后台结果回投契约。
+// drainChatInput 是三个 chat 站点（SSE / 非流式 / resume）共用的回投+ALS 收口，
+// 本测试守住：无待回投内容时 input 逐字节原样（缓存安全）；有子代理结果时
+// 回投文本前置且原 input 完整保留；delegateEngine 未装配时降级不抛错。
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("drainChatInput — 消息边界回投契约（R27 D1）", () => {
+  const makeRegistry = (engine?: unknown): ServiceRegistry =>
+    ({
+      resolveService: (name: string) =>
+        name === "delegateEngine" ? engine : undefined,
+    }) as unknown as ServiceRegistry;
+
+  it("无待回投内容时 input 逐字节原样（缓存安全，零附加文本）", () => {
+    const registry = makeRegistry({
+      takePendingResults: () => [],
+      withSession: <T>(_sid: string, fn: () => T): T => { throw new Error("不应在 drain 阶段被调用"); },
+    });
+    const drain = drainChatInput(registry, "s-chat", "原消息");
+    expect(drain.input).toBe("原消息");
+  });
+
+  it("子代理结果存在时前置回投块，原 input 完整保留在末尾", () => {
+    const engine = {
+      takePendingResults: () => [
+        { id: "sub-1", goal: "调研", status: "completed", summary: "结论X" },
+      ],
+      withSession: <T>(sid: string, fn: () => T): T => {
+        // 契约：ALS 包裹以 drain 时的会话 id 调用
+        return fn();
+      },
+    };
+    const drain = drainChatInput(makeRegistry(engine), "s-chat", "原消息");
+    expect(drain.input).toContain("【后台子代理结果】");
+    expect(drain.input).toContain("结论X");
+    expect(drain.input.endsWith("原消息")).toBe(true);
+    expect(typeof drain.withSession).toBe("function");
+  });
+
+  it("delegateEngine 未装配时降级：不抛错、无 withSession、input 原样（进程队列空时）", () => {
+    const drain = drainChatInput(makeRegistry(), "s-chat", "plain");
+    expect(drain.input).toBe("plain");
+    expect(drain.withSession).toBeUndefined();
+  });
+
+  it("withSession 被 bind 到引擎实例（ALS 键位落到真实会话）", () => {
+    let sawSession = "";
+    const engine = {
+      takePendingResults: () => [],
+      withSession: function (sid: string, fn: () => number): number {
+        sawSession = sid;
+        return fn();
+      },
+    };
+    const drain = drainChatInput(makeRegistry(engine), "s-bound", "x");
+    expect(drain.withSession).toBeDefined();
+    drain.withSession!("s-bound", () => 1);
+    expect(sawSession).toBe("s-bound");
   });
 });

@@ -481,6 +481,56 @@ describe("SessionCheckpointManager", () => {
       }),
     ).rejects.toThrow(/Invalid checkpoint id\/sessionId/i);
   });
+
+  it("R27：落盘前脱敏——消息/工具结果/systemPrompt/label 里的密钥不留明文（hermes redact_sensitive_text 对位）", async () => {
+    const store = new FileCheckpointStore(tmpDir);
+    const manager = new SessionCheckpointManager(store);
+
+    const id = await manager.save(
+      "s-redact",
+      [{ role: "assistant", content: "调用结果：Bearer sk-ant-live-abcdef1234567890abcdef" }],
+      [
+        {
+          toolName: "shell_exec",
+          params: { command: "echo $OPENAI_API_KEY", apiKey: "sk-ant-test-0123456789abcdefabcdef" },
+          result: "curl 回显：Authorization: Bearer sk-ant-live-abcdef1234567890abcdef",
+          success: true,
+          timestamp: 1,
+        },
+      ],
+      { systemPrompt: "系统提示，内含 token sk-ant-x99998888777766665555", skills: [] },
+      "标注 sk-ant-m55554444333322229999",
+    );
+
+    // restore 返回的是落盘内容——密钥必须已变占位符
+    const restored = await manager.restore(id);
+    expect(restored).not.toBeNull();
+    const flat = JSON.stringify(restored);
+    expect(flat).not.toContain("sk-ant-live-abcdef1234567890abcdef");
+    expect(flat).not.toContain("sk-ant-test-0123456789abcdefabcdef");
+    expect(flat).not.toContain("sk-ant-x99998888777766665555");
+    expect(flat).not.toContain("sk-ant-m55554444333322229999");
+    expect(flat).toContain("[REDACTED:");
+
+    // 原文落盘文件里也必须是脱敏后的
+    const fileOnDisk = await fs.promises.readFile(
+      `${tmpDir}/s-redact/${id}.json`,
+      "utf-8",
+    );
+    expect(fileOnDisk).not.toContain("sk-ant-live-abcdef1234567890abcdef");
+
+    // 结构无损：无密钥的普通内容逐字节保留
+    const id2 = await manager.save(
+      "s-clean",
+      [{ role: "user", content: "你好，世界" }],
+      [{ toolName: "t", params: { n: 3 }, result: "ok", success: true, timestamp: 2 }],
+      { systemPrompt: "plain prompt" },
+    );
+    const clean = await manager.restore(id2);
+    expect(clean!.messages[0].content).toBe("你好，世界");
+    expect(clean!.toolCallHistory[0].params).toEqual({ n: 3 });
+    expect(clean!.context.systemPrompt).toBe("plain prompt");
+  });
 });
 
 // ═══════════════════════════════════════════════════════════

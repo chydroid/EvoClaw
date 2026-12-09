@@ -107,7 +107,10 @@ export type { Room, RoomSpec, ResolveSpeakerInput } from "./room-manager";
 export { SubagentRegistry } from "./subagent-registry";
 export type { SubagentConfig, SubagentInfo, SubagentStatus, SubagentEvent, SubagentListFilter, SubagentRegistryEvent, SubagentSteerChannel } from "./subagent-registry";
 // DelegateEngine — delegate_task 子代理执行引擎（对标 Hermes delegate_tool.py）
-export { DelegateEngine, validateAgainstSchema } from "./delegate-engine";
+export { DelegateEngine, validateAgainstSchema, SUBAGENT_BLOCKED_TOOLS } from "./delegate-engine";
+// PendingResults — 后台结果消息边界回投统一收口（★ R27：server/gateway 共用）
+export { drainPendingResults, formatDelegateResults, formatProcessCompletions } from "./pending-results";
+export type { PendingDrainDeps, PendingProcessEvent, DelegateResultRow, DelegateResultsDrainer } from "./pending-results";
 export type {
   DelegateTaskItem,
   DelegateRole,

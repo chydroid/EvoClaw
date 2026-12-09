@@ -36,7 +36,7 @@ const SERVER_VERSION = getServerVersion();
 import { ServiceRegistry, EventBus, SystemEvents, ConfigManager, PluginManager, ConfigValidator, ConfigWatcher, CONFIG_SCHEMA, printMigrationHints, FeatureFlagStore, discoverExtensions, loadExtensions, classifyExtension, PersonaManager, EnvManager, getWorkspaceDir, type BeforeModelResolveHook } from "@evoclaw/core";
 import { GatewayServer, ChannelManager, ProtocolHandler, WeixinPluginAdapter, ReplyReferenceManager, DeadLetterQueue, VoiceService, GatewayMetadataCache, WebhookManager } from "@evoclaw/gateway";
 import type { ChannelMessage } from "@evoclaw/gateway";
-import { TaskOrchestrator, AgentPoolManager, ActorSystem, AgentModelExecutor, TaskPlanner, BootstrapManager, CompactionManager, AgentLifecycleManager, QueueManager, SessionManager, ContextEngine, AgentRouter, SubagentRegistry, DelegateEngine, AutoReplyEngine, CommitmentManager, EventLedger, ExecutionCheckpointStore, HumanApprovalManager, TokenUsageTracker, RoomManager, getClarifyGateway } from "@evoclaw/agent";
+import { TaskOrchestrator, AgentPoolManager, ActorSystem, AgentModelExecutor, TaskPlanner, BootstrapManager, CompactionManager, AgentLifecycleManager, QueueManager, SessionManager, ContextEngine, AgentRouter, SubagentRegistry, DelegateEngine, drainPendingResults, AutoReplyEngine, CommitmentManager, EventLedger, ExecutionCheckpointStore, HumanApprovalManager, TokenUsageTracker, RoomManager, getClarifyGateway } from "@evoclaw/agent";
 import { DurableTaskRunner, getDurableTaskRunner, resetDurableTaskRunner, ModelFailoverManager } from "@evoclaw/agent";
 import type { DurableTask } from "@evoclaw/agent";
 import { GitOperations, CodeIntelligence, VisionAnalyzer, BrowserVault, runBackgroundReview, DEFAULT_REVIEW_CONFIG } from "@evoclaw/agent";
@@ -2581,48 +2581,29 @@ export class EvoClawServer {
     });
   }
 
-  /** 把后台子代理结果格式化为父会话消息边界的回投文本 */
-  private formatDelegateResults(results: Array<{ id: string; goal: string; status: string; summary: string; error?: string }>): string {
-    const parts = results.map((r) => {
-      const head = `[子代理 ${r.id}（${r.status}）: ${r.goal}]`;
-      const body = r.error ? `错误: ${r.error}` : r.summary;
-      return `${head}\n${body}`;
-    });
-    return `【后台子代理结果】\n${parts.join("\n\n")}\n\n以下是用户最新消息，请结合以上结果回复：`;
-  }
-
   /**
    * 消息边界统一回投：取走后台子代理 + 后台 shell 进程的完成结果。
    * 无待回投内容时原样返回 input（保持既有路径逐字节不变）。
+   * ★ R27（F1 反双份表）：格式与拼接收口到 @evoclaw/agent drainPendingResults，
+   * gateway protocol-adapter 走同一实现——此前 web/SSE 入口整条缺失（后台
+   * 子代理结果对 web 会话永不回投 + 队列键位停在 "web-ui" 兜底串）。
    */
   private prependPendingResults(sessionId: string, input: string): string {
-    const delegates = this.delegateEngine.takePendingResults(sessionId);
-    // 只回投完成事件；watch_match 目前没有工具面暴露，不应被这里吞掉。
-    const processes = processRegistry
-      .takeNotificationsForSession(sessionId)
-      .filter((e) => e.type === "completion");
-    if (delegates.length === 0 && processes.length === 0) return input;
-
-    const blocks: string[] = [];
-    if (processes.length > 0) blocks.push(this.formatProcessCompletions(processes));
-    if (delegates.length > 0) blocks.push(this.formatDelegateResults(delegates));
-    // formatDelegateResults 自带「以下是用户最新消息」引导；只有进程块时补一句。
-    const lead = delegates.length === 0 ? "\n\n以下是用户最新消息，请结合以上结果回复：" : "";
-    return `${blocks.join("\n\n")}${lead}\n\n${input}`;
-  }
-
-  /** 把后台进程完成通知格式化为父会话消息边界的回投文本 */
-  private formatProcessCompletions(
-    events: Array<{ sessionId: string; exitCode?: number; output?: string }>,
-  ): string {
-    const parts = events.map((e) => {
-      const session = processRegistry.get(e.sessionId);
-      const cmd = session ? session.command.slice(0, 120) : "";
-      const head = `[后台进程 ${e.sessionId}${cmd ? `（${cmd}）` : ""} 已结束，退出码 ${e.exitCode ?? "unknown"}]`;
-      const body = (e.output ?? "").trim() || "(无输出)";
-      return `${head}\n${body}`;
-    });
-    return `【后台进程结果】\n${parts.join("\n\n")}`;
+    return drainPendingResults(
+      {
+        delegateEngine: this.delegateEngine,
+        takeProcessEvents: (sid) =>
+          processRegistry.takeNotificationsForSession(sid).map((e) => ({
+            sessionId: e.sessionId,
+            type: e.type,
+            exitCode: e.exitCode,
+            output: e.output,
+            command: (processRegistry.get(e.sessionId)?.command ?? "").slice(0, 120) || undefined,
+          })),
+      },
+      sessionId,
+      input,
+    );
   }
 
   private registerMarkItDownTools(): void {

@@ -1,6 +1,9 @@
 import { Express, Request, Response } from "express";
 import { ServiceRegistry, EventBus, FeatureFlagStore, atomicWriteFileSync, DEFAULT_LLM_REQUEST_TIMEOUT_MS } from "@evoclaw/core";
-import { taskStatusTracker, taskCheckpointManager, ModelFailoverManager, getToolResultMiddleware, resolveContextWindow, getLiveProviderHealthSnapshot, resetLiveProviderCircuit } from "@evoclaw/agent";
+import { taskStatusTracker, taskCheckpointManager, ModelFailoverManager, getToolResultMiddleware, resolveContextWindow, getLiveProviderHealthSnapshot, resetLiveProviderCircuit, drainPendingResults } from "@evoclaw/agent";
+// ★ R27（D1）：processRegistry 是模块级单例（未注册进 ServiceRegistry），
+// gateway 直接 import 同一实例——与 server 侧共享同一份后台进程通知队列。
+import { processRegistry } from "@evoclaw/infrastructure";
 import * as crypto from "crypto";
 import { IncomingWebhookManager } from "./webhook-manager";
 import type { WebhookEndpoint } from "./webhook-manager";
@@ -717,6 +720,62 @@ export function resolveContextLimit(
   } catch { /* ignore provider lookup errors */ }
 
   return resolveContextWindow({ userOverride: readUserContextOverride(registry) }).limit;
+}
+
+/**
+ * ★ R27（D1 治本 / F1 反双份表）：/api/chat 三个消息边界（SSE、非流式、
+ * resume）共用的后台结果回投 + ALS 会话句柄。
+ *
+ * 根因：web/SSE 入口此前整条缺失回投通道——delegate background 结果按父会话
+ * 暂存但无人在 web 路径取走；且 spawn 时 ALS 未包裹 → 队列键位停在 "web-ui"
+ * 兜底串而非真实会话 id（双缺口叠加，结果永不回投）。
+ *
+ * 取走/格式收口到 @evoclaw/agent drainPendingResults（server 侧同实现）；
+ * processRegistry 是模块级单例（未注册进 ServiceRegistry），直接 import 同一
+ * 实例——与 server 侧共享同一份后台进程通知队列，不得再写一份。
+ *
+ * 导出以便契约测试直接断言「回投文本前置 + 原 input 逐字节保留」。
+ */
+export interface ChatDrainDeps {
+  /** drain 后的消息（无待回投内容时 == 原 input，缓存安全） */
+  input: string;
+  /** delegateEngine 的 ALS 包裹句柄；未装配时 undefined（直连 chat） */
+  withSession?: <T>(sessionId: string, fn: () => T | Promise<T>) => T | Promise<T>;
+}
+
+export function drainChatInput(
+  registry: ServiceRegistry,
+  sessionId: string,
+  message: string,
+): ChatDrainDeps {
+  const engine = registry.resolveService<{
+    takePendingResults?(sessionId: string): Array<{ id: string; goal: string; status: string; summary: string; error?: string }>;
+    withSession?<T>(sessionId: string, fn: () => T | Promise<T>): T | Promise<T>;
+  } | undefined>("delegateEngine");
+  const input = drainPendingResults(
+    {
+      delegateEngine: engine,
+      takeProcessEvents: (sid) => {
+        try {
+          return processRegistry.takeNotificationsForSession(sid).map((e) => ({
+            sessionId: e.sessionId,
+            type: e.type,
+            exitCode: e.exitCode,
+            output: e.output,
+            command: (processRegistry.get(e.sessionId)?.command ?? "").slice(0, 120) || undefined,
+          }));
+        } catch {
+          return [];
+        }
+      },
+    },
+    sessionId,
+    message,
+  );
+  return {
+    input,
+    withSession: engine?.withSession ? engine.withSession.bind(engine) : undefined,
+  };
 }
 
 export class ProtocolAdapter {
@@ -3254,6 +3313,17 @@ export class ProtocolAdapter {
         }
 
         const resolvedSessionId = sessionId;
+        // ★ R27（D1 治本）：消息边界回投后台结果 + ALS 会话包裹。
+        // 取走/格式收口到 drainChatInput（→ @evoclaw/agent drainPendingResults，
+        // server 侧同实现，F1 反双份表）；withSession 使 delegate spawn 的
+        // ALS 键位 == 本请求会话而非 "web-ui" 兜底串。
+        const drain = drainChatInput(this.registry, resolvedSessionId, message);
+        const prependedInput = drain.input;
+        const delegateEngine: {
+          withSession?: <T>(sid: string, fn: () => T | Promise<T>) => T | Promise<T>;
+        } = { withSession: drain.withSession };
+        // 实际 chatPromise 的创建在各分支内完成（complexity / onProgress 是
+        // 分支局部量），故这里只解析一次 drain，不提前发起 chat。
 
         // ── SSE Streaming Mode ──
         if (useStream) {
@@ -3337,7 +3407,18 @@ export class ProtocolAdapter {
             // unref 防止 keepAlive 定时器阻止进程优雅退出（请求挂起期间会一直 tick）
             keepAliveHandle.unref();
 
-            const chatPromise = agentExecutor.chat(message, { sessionId: resolvedSessionId, attachments, complexity: complexity.level, shouldAutoSplit: complexity.shouldAutoSplit, maxSubtasks: complexity.maxSubtasks }, onProgress);
+            const runChat = () =>
+              agentExecutor.chat(prependedInput, {
+                sessionId: resolvedSessionId, attachments, complexity: complexity.level, shouldAutoSplit: complexity.shouldAutoSplit, maxSubtasks: complexity.maxSubtasks,
+              }, onProgress);
+            // ★ R27（D1）：ALS 会话包裹——delegate background 派发的队列键位落到
+            // 本请求会话而非 "web-ui" 兜底串，结果才能按会话被回投。
+            // Promise.resolve 归一化：withSession 的返回值是 T | Promise<T> 联合。
+            const chatPromise = Promise.resolve(
+              delegateEngine?.withSession
+                ? delegateEngine.withSession(resolvedSessionId, runChat)
+                : runChat(),
+            );
             chatPromise.catch(() => {}); // 防止 unhandledRejection
             // 不再设「失败式」硬超时：长任务会在超时 / 浏览器关闭时自动存检查点并转入后台续跑，
             // 不会以「请简化请求」失败告终。
@@ -3441,13 +3522,21 @@ export class ProtocolAdapter {
         };
         res.on("close", onClose);
 
-        const chatPromise = agentExecutor.chat(message, {
-          sessionId: resolvedSessionId,
-          attachments,
-          complexity: complexity.level,
-          shouldAutoSplit: complexity.shouldAutoSplit,
-          maxSubtasks: complexity.maxSubtasks,
-        });
+        // ★ R27（D1）：与 SSE 分支同款——回投已在上方 drain 完成（prependedInput），
+        // 这里补 ALS 会话包裹，保证 delegate spawn 的队列键位 == 本请求会话。
+        const runNonStreamChat = () =>
+          agentExecutor.chat(prependedInput, {
+            sessionId: resolvedSessionId,
+            attachments,
+            complexity: complexity.level,
+            shouldAutoSplit: complexity.shouldAutoSplit,
+            maxSubtasks: complexity.maxSubtasks,
+          });
+        const chatPromise = Promise.resolve(
+          delegateEngine?.withSession
+            ? delegateEngine.withSession(resolvedSessionId, runNonStreamChat)
+            : runNonStreamChat(),
+        );
 
         let result;
         chatPromise.catch(() => {}); // 防止 unhandledRejection
@@ -3719,6 +3808,13 @@ export class ProtocolAdapter {
       }
 
       const complexity = estimateTaskComplexity(message);
+      // ★ R27（D1）：resume 也是消息边界——恢复前先回投后台子代理/进程结果，
+      // 并用 withSession 包裹使 delegate 队列键位 == 本会话。
+      const resumeDrain = drainChatInput(this.registry, sessionId, message);
+      const resumeInput = resumeDrain.input;
+      const resumeDelegateEngine: {
+        withSession?: <T>(sid: string, fn: () => T | Promise<T>) => T | Promise<T>;
+      } = { withSession: resumeDrain.withSession };
 
       if (useStream) {
         res.setHeader("Content-Type", "text/event-stream");
@@ -3735,7 +3831,16 @@ export class ProtocolAdapter {
         };
 
         try {
-          const resumeChatPromise = agentExecutor.chat(message, { sessionId, complexity: complexity.level, shouldAutoSplit: complexity.shouldAutoSplit, maxSubtasks: complexity.maxSubtasks }, onProgress);
+          const runResumeChat = () =>
+            agentExecutor.chat(resumeInput, { sessionId, complexity: complexity.level, shouldAutoSplit: complexity.shouldAutoSplit, maxSubtasks: complexity.maxSubtasks }, onProgress);
+          // ★ R27（D1）：ALS 会话包裹——delegate 队列键位落到本会话。
+          // Promise.resolve 归一化：withSession 返回 T | Promise<T> 联合，
+          // 直接 .catch 无法通过类型检查。
+          const resumeChatPromise = Promise.resolve(
+            resumeDelegateEngine?.withSession
+              ? resumeDelegateEngine.withSession(sessionId, runResumeChat)
+              : runResumeChat(),
+          );
           resumeChatPromise.catch(() => {}); // 防止 unhandledRejection
           // 不再设「失败式」硬超时：恢复出的长任务同样会存检查点续跑
           const result = await resumeChatPromise;
@@ -8796,9 +8901,12 @@ export class ProtocolAdapter {
         const maxAgeMs = (this.retentionPolicy.maxAgeDays || 30) * 86400000;
         const maxInactiveMs = (this.retentionPolicy.maxInactiveDays || 7) * 86400000;
         let expiredSessions = 0;
+        // ★ R27：SessionInfo 时间戳是 ISO 字符串（无 lastActivityAt 数值字段），
+        // 裸 `now - ISO字符串` 得 NaN → 比较恒 false → 过期统计恒 0（同 runRetentionPass
+        // R18E 已修过的 NaN 族——stats 端点此处漏修，两路径判据又双份漂移）。
         for (const s of allSessions) {
-          const lastActive = s.lastActivityAt || s.updatedAt || s.createdAt || 0;
-          const created = s.createdAt || 0;
+          const lastActive = Date.parse(s.lastActivityAt ?? s.updatedAt ?? s.createdAt ?? "") || 0;
+          const created = Date.parse(s.createdAt) || 0;
           if ((now - lastActive > maxInactiveMs) || (now - created > maxAgeMs)) {
             expiredSessions++;
           }

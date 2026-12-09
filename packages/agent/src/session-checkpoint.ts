@@ -16,6 +16,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { randomUUID } from "crypto";
 import { atomicWriteFile } from "@evoclaw/infrastructure";
+import { redactContent, redactValueDeep } from "./transcript-redactor";
 
 // ── 类型 ────────────────────────────────────────────────────────────────────
 
@@ -100,6 +101,35 @@ function isEnoent(err: unknown): boolean {
   );
 }
 
+// ── 脱敏（R27：落盘前密钥门，与 tool-output-spill / transcript-redactor 同族）──
+
+/**
+ * 深脱敏检查点。复用 transcript-redactor 的键名感知深脱敏（redactValueDeep）：
+ * 敏感键（password/授权码/token…）整体打码、散文里的密钥前缀打码，同时保持
+ * JSON 结构合法（不会像字符串级正则那样把 `"key":"value"` 打碎）。
+ */
+function redactCheckpoint(cp: SessionCheckpoint): SessionCheckpoint {
+  const red = (s: string): string => redactContent(s) ?? s;
+  const messages = cp.messages.map((m) => ({
+    ...m,
+    content: typeof m.content === "string" ? red(m.content) : m.content,
+  }));
+  const toolCallHistory = cp.toolCallHistory.map((r) => ({
+    ...r,
+    params: redactValueDeep(r.params),
+    result: redactValueDeep(r.result),
+  }));
+  const systemPrompt = cp.context.systemPrompt ? red(String(cp.context.systemPrompt)) : cp.context.systemPrompt;
+  const label = cp.label ? red(cp.label) : cp.label;
+  return {
+    ...cp,
+    messages,
+    toolCallHistory,
+    context: { ...cp.context, systemPrompt },
+    label,
+  };
+}
+
 // ── 文件存储实现 ────────────────────────────────────────────────────────────
 
 /**
@@ -115,7 +145,14 @@ export class FileCheckpointStore implements CheckpointStore {
 
   async save(checkpoint: SessionCheckpoint): Promise<void> {
     const filePath = this.checkpointPath(checkpoint.sessionId, checkpoint.id);
-    const content = JSON.stringify(checkpoint, null, 2);
+    // ★ R27（hermes process_registry_checkpoint redact_sensitive_text 对位）：
+    // 检查点持久化的是 messages（含工具结果全文）+ toolCallHistory（含原始结果），
+    // 其中可能内嵌密钥（echo $API_KEY / curl -v 回显 Authorization 头 / 凭据贴进对话）。
+    // 文件长期留在 data/checkpoints/ 里可被 list/restore 回读或被提交——明文密钥
+    // 等价于落盘泄漏。与 tool-output-spill（R16 同族）同一道脱敏门：占位符
+    // [REDACTED:<kind>] 不保留前缀；还原（restore）拿到脱敏值是**有损但正确**的，
+    // 检查点的用途是恢复工作进展而非逐字节回放原始输出。
+    const content = JSON.stringify(redactCheckpoint(checkpoint), null, 2);
     await atomicWriteFile(filePath, content);
   }
 

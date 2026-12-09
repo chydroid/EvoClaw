@@ -13,8 +13,9 @@
  * 与 Hermes 的差异（v1 明确取舍）：
  *   - steer 语义为「turn 间注入」而非「追加进下一轮 tool result」（chat() 是完整
  *     对话循环，无 tool-result 注入点；steer 消息作为新 turn 注入子会话）。
- *   - 子代理工具集不做按会话过滤（clarify/memory/scheduler 限制靠工具描述引导 +
- *     delegate 深度硬门禁；llm-caller 的按会话工具拦截留待后续）。
+ *   - 子代理工具集按会话过滤（★ R27）：llm-caller 对 subsession_ 会话剔除
+ *     SUBAGENT_BLOCKED_TOOLS（同 hermes DELEGATE_BLOCKED_TOOLS），SubagentRegistry
+ *     登记的 toolPolicy 与之同表（F1 反双份表）。
  *   - 子代理继承父模型（Hermes delegation.provider/model 路由不实现）。
  *   - 后台结果回投依赖父会话消息边界（takePendingResults），无消息即无回投。
  */
@@ -31,6 +32,30 @@ import type {
 } from "./subagent-registry";
 
 // ─── 类型 ─────────────────────────────────────────────────────────────────────
+
+/**
+ * ★ R27（Hermes DELEGATE_BLOCKED_TOOLS 对齐，tools/delegate_tool_toolsets.py）：
+ * 子代理（subsession_* 会话）一律拿不到的工具。
+ *   - delegate_task：深度门禁（canDelegate）只是最后防线，工具定义（含描述与
+ *     action=list/steer/stop 控制面）此前对子代理可见——模型会「相信」自己还能
+ *     再派生/接管兄弟子代理。
+ *   - clarify：人工确认通道，子代理不直接面对用户。
+ *   - memory：防止子代理把临时结论写进共享长期记忆库。
+ *   - scheduler / kanban：子代理创建的定时任务/看板卡片无人对其负责（Hermes
+ *     cronjob_manage 同类语义）。
+ *   - process_manage：后台进程是父会话的资源面，子代理不该接管。
+ *
+ * 唯一真相表：llm-caller 的按会话工具过滤（subsession_ 前缀）与 SubagentRegistry
+ * 登记的 toolPolicy 元数据都引用本集合（F1 反双份表）。
+ */
+export const SUBAGENT_BLOCKED_TOOLS: ReadonlySet<string> = new Set([
+  "delegate_task",
+  "clarify",
+  "memory",
+  "scheduler",
+  "kanban",
+  "process_manage",
+]);
 
 /** 单个委派任务（对应 Hermes tasks[] 一项） */
 export interface DelegateTaskItem {
@@ -152,6 +177,14 @@ interface DelegateRunRecord {
   startedAt: number;
   /** stop 请求标记（stopRun 设置；executeChild 在 catch/收尾处检查以区分 interrupted） */
   stopRequested: boolean;
+  /**
+   * ★ R27：本 run 是否以 background 模式派发（spawn 时定死）。
+   * 后台结果回投（pendingResults 队列）只服务 background 派发——前台 run 的
+   * 结果已经通过工具返回值同步交还给模型，若再进队列，父会话下一条消息的
+   * takePendingResults 会把同一结果**二次前置**并打上「后台子代理结果」标签
+   *（v1 实测缺陷：前台/后台双投递 + 错误来源标注 + token 浪费）。
+   */
+  backgroundDispatch: boolean;
   result?: DelegateRunResult;
 }
 
@@ -411,7 +444,7 @@ export class DelegateEngine {
     if (background) {
       const summaries: DelegateRunSummary[] = [];
       for (const item of normalized) {
-        const prepared = this.prepareRun(item, depth, parentSessionId);
+        const prepared = this.prepareRun(item, depth, parentSessionId, true);
         summaries.push(this.toSummary(prepared.record));
         // 后台执行：不 await；executeChild 内部捕获全部异常，此处仅防御性挂载
         void this.executeChild(prepared, item).catch((err) => {
@@ -441,7 +474,7 @@ export class DelegateEngine {
   }
 
   /** 预建运行记录 + registry spawn + steerChannel（spawn 句柄与 executeChild 的单一事实源） */
-  private prepareRun(item: DelegateTaskItem, depth: number, parentSessionId: string | undefined): PreparedRun {
+  private prepareRun(item: DelegateTaskItem, depth: number, parentSessionId: string | undefined, backgroundDispatch: boolean = false): PreparedRun {
     const childSessionId = `subsession_delegate-${Date.now()}-${++this.seq}`;
     const role: DelegateRole = depth + 1 < this.config.maxSpawnDepth ? "orchestrator" : "leaf";
     const steerQueue: string[] = [];
@@ -465,8 +498,11 @@ export class DelegateEngine {
       parentAgentId: parentSessionId ?? "delegate-parent",
       sessionId: childSessionId,
       workspace: this.workspace,
-      // 子代理工具集不做按会话过滤（见模块头差异说明）；策略仅登记为元数据
-      toolPolicy: { mode: "denylist", tools: [] },
+      // ★ R27：登记真实拒绝名单（与 llm-caller 的 subsession_ 过滤同表 SUBAGENT_BLOCKED_TOOLS，
+      // F1 反双份表）。此前 tools: [] 空名单 + 「仅登记为元数据」注释——注册面与执行面
+      // 各说各话，模型拿到的工具面里仍有 delegate_task/clarify/memory/scheduler/kanban/
+      // process_manage 的完整定义。
+      toolPolicy: { mode: "denylist", tools: [...SUBAGENT_BLOCKED_TOOLS] },
       label: item.goal.slice(0, 80),
       steerChannel: prepared.steerChannel,
     });
@@ -479,6 +515,7 @@ export class DelegateEngine {
       parentSessionId,
       startedAt: Date.now(),
       stopRequested: false,
+      backgroundDispatch,
     };
     this.runs.set(prepared.record.id, prepared.record);
     this.emit("spawn", { event: "spawn", run: prepared.record, timestamp: new Date().toISOString() });
@@ -650,7 +687,9 @@ export class DelegateEngine {
     });
 
     // ── 后台结果回投：暂存待父会话消息边界取用（takePendingResults）──
-    if (record.parentSessionId) {
+    // ★ R27：只回投 background 派发的 run。前台 run 的结果已随工具返回值同步
+    // 交还模型，再进队列会在父会话下一条消息被二次前置（错误来源标注 + 浪费）。
+    if (record.backgroundDispatch && record.parentSessionId) {
       const arr = this.pendingResults.get(record.parentSessionId) ?? [];
       arr.push(result);
       this.pendingResults.set(record.parentSessionId, arr);

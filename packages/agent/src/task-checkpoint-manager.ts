@@ -1,5 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
+import { redactContent, redactValueDeep } from "./transcript-redactor";
 
 export interface TaskCheckpoint {
   sessionId: string;
@@ -74,7 +75,22 @@ class TaskCheckpointManager {
   private persistToDisk(sessionId: string, checkpoint: TaskCheckpoint): void {
     try {
       const filePath = path.join(this.checkpointDir, `${sessionId}.json`);
-      const data = JSON.stringify(checkpoint, null, 2);
+      // ★ R27（与 session-checkpoint / tool-output-spill 同族）：落盘前脱敏——
+      // subtasks[].result 是子代理回复正文（含密钥回显/凭据），error/overallResult
+      // 同样可能内嵌明文。文件长期留在 data/checkpoints/ 可被 loadFromDisk 回读。
+      const redacted: TaskCheckpoint = {
+        ...checkpoint,
+        originalMessage: redactContent(checkpoint.originalMessage) ?? "",
+        subtasks: checkpoint.subtasks.map((s) => ({
+          ...s,
+          result: s.result !== undefined ? (redactContent(s.result) ?? s.result) : s.result,
+          error: s.error !== undefined ? (redactContent(s.error) ?? s.error) : s.error,
+        })),
+        overallResult: checkpoint.overallResult !== undefined
+          ? (redactContent(checkpoint.overallResult) ?? checkpoint.overallResult)
+          : checkpoint.overallResult,
+      };
+      const data = JSON.stringify(redacted, null, 2);
       // 原子写入：temp + fsync + rename，防止崩溃时 JSON 文件损坏
       const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
       const fd = fs.openSync(tmpPath, "w");
