@@ -519,6 +519,26 @@ describe("SessionCheckpointManager", () => {
     );
     expect(fileOnDisk).not.toContain("sk-ant-live-abcdef1234567890abcdef");
 
+    // ★ R27 举一反三补漏：metadata（可选 Record，可能携带会话级凭据）同走键名
+    // 感知深脱敏——直接经 store.save 注入 metadata 验证（manager.save 不接
+    // metadata 参数，store 是唯一落盘收口点）。
+    const metaId = "cp-meta-1";
+    await store.save({
+      id: metaId,
+      sessionId: "s-meta",
+      createdAt: 1,
+      messages: [],
+      toolCallHistory: [],
+      context: {},
+      metadata: { apiKey: "sk-ant-live-meta1234567890abcdef", note: "Bearer sk-ant-live-meta1234567890abcdef" },
+    });
+    const metaOnDisk = await fs.promises.readFile(
+      `${tmpDir}/s-meta/${metaId}.json`,
+      "utf-8",
+    );
+    expect(metaOnDisk).not.toContain("sk-ant-live-meta1234567890abcdef");
+    expect(metaOnDisk).toContain("[REDACTED");
+
     // 结构无损：无密钥的普通内容逐字节保留
     const id2 = await manager.save(
       "s-clean",

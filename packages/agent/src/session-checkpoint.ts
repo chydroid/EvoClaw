@@ -121,12 +121,16 @@ function redactCheckpoint(cp: SessionCheckpoint): SessionCheckpoint {
   }));
   const systemPrompt = cp.context.systemPrompt ? red(String(cp.context.systemPrompt)) : cp.context.systemPrompt;
   const label = cp.label ? red(cp.label) : cp.label;
+  // ★ 举一反三（同族）：metadata 是可选 Record，可能携带会话级凭据/路径；
+  // 与 toolCallHistory 的 params/result 同走键名感知深脱敏，不落明文。
+  const metadata = cp.metadata ? (redactValueDeep(cp.metadata) as Record<string, unknown>) : cp.metadata;
   return {
     ...cp,
     messages,
     toolCallHistory,
     context: { ...cp.context, systemPrompt },
     label,
+    metadata,
   };
 }
 

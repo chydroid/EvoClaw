@@ -6023,8 +6023,12 @@ if (deps.contextPruningManager && !prunerNoop) {
       // 深度门禁（delegate-engine canDelegate）此前只是最后防线，工具定义（含
       // 描述与 list/steer/stop 控制面）对子代理可见，模型会「相信」还能再派生
       // 或接管兄弟子代理。过滤只作用于本轮 tools 段（tools 在请求体末尾），
-      // 不触碰 messages 前缀 → 缓存安全；不回写 toolGroupStore（P0-2 单调并集
-      // 里不含这些工具名——它们本就不在任何 TOOL_GROUPS 组里，过滤是幂等的）。
+      // 不触碰 messages 前缀 → 缓存安全。
+      // 幂等性：delegate_task/clarify/process_manage 不在任何 TOOL_GROUPS 组里；
+      // memory/scheduler/kanban 是关键词激活组（memory→memory组 / scheduler→scheduler组 /
+      // kanban→kanban组），子会话首消息的关键词激活可能把这三个名字写进单调并集，
+      // 但过滤每轮都在 buildOpenAITools 返回后跑，被拒工具永远进不了发给 LLM 的
+      // tools 段，并集里的残留名字无实际效果（工具仍被屏蔽，缓存前缀稳定）。
       if (sessionId && sessionId.startsWith("subsession_")) {
         tools = tools.filter((t) => !SUBAGENT_BLOCKED_TOOLS.has(t.function.name));
       }
