@@ -252,6 +252,60 @@ export class ConfigManager {
     return this.config[section];
   }
 
+  /**
+   * Config-RPC 兼容面（gateway /api/config-rpc/* 路由按此契约编程）：
+   * 按点分路径读单个值，返回 { path, value }；路径不存在返回 null。
+   */
+  getValueAt(path: string): { path: string; value: unknown } | null {
+    const value = this.getPath(path);
+    if (value === undefined) return null;
+    return { path, value };
+  }
+
+  /** 列出全部一级 section；给 prefix 时返回 prefix 下的叶子路径条目。 */
+  list(prefix?: string): Array<{ path: string; value: unknown; source: string }> {
+    const source = this.status.sourcePath ?? "default";
+    if (!prefix) {
+      return Object.keys(this.config).map((key) => ({
+        path: key,
+        value: (this.config as unknown as Record<string, unknown>)[key],
+        source,
+      }));
+    }
+    let node: unknown = this.config;
+    for (const part of prefix.split(".")) {
+      if (node && typeof node === "object" && !Array.isArray(node)) {
+        node = (node as Record<string, unknown>)[part];
+      } else {
+        node = undefined;
+        break;
+      }
+    }
+    if (node === undefined || node === null) return [];
+    const entries: Array<{ path: string; value: unknown; source: string }> = [];
+    // 从 prefix 往下走，最多 3 层；只收叶子（对象子项全为非对象）与浅层标量
+    const walkInto = (obj: Record<string, unknown>, pfx: string, depth: number): void => {
+      for (const [k, v] of Object.entries(obj)) {
+        const p = `${pfx}.${k}`;
+        if (v && typeof v === "object" && !Array.isArray(v)) {
+          const child = v as Record<string, unknown>;
+          const isLeaf = Object.values(child).every((cv) => cv === null || typeof cv !== "object" || Array.isArray(cv));
+          if (isLeaf) entries.push({ path: p, value: v, source });
+          else if (depth + 1 < 3) walkInto(child, p, depth + 1);
+        } else {
+          entries.push({ path: p, value: v, source });
+        }
+      }
+    };
+    walkInto(node as Record<string, unknown>, prefix, 0);
+    return entries;
+  }
+
+  /** Config-RPC 批量读取（/api/config-rpc/batch 契约） */
+  batchGet(paths: string[]): Array<{ path: string; value: unknown }> {
+    return paths.map((p) => ({ path: p, value: this.getPath(p) ?? null }));
+  }
+
   getAll(): AppConfig {
     return this.config;
   }

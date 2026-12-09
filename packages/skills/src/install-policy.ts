@@ -1,4 +1,6 @@
 import { randomUUID } from "crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { dirname, join } from "path";
 
 export interface InstallRule {
   id: string;
@@ -113,6 +115,8 @@ export class InstallPolicyManager {
   private policies = new Map<string, InstallPolicy>();
   private auditLog: InstallDecision[] = [];
   private static readonly AUDIT_LOG_MAX = 10000;
+  /** 策略持久化文件路径（savePolicy/loadPolicy 用；不设置则仅内存） */
+  private policyPath?: string;
   private stats = {
     totalEvaluations: 0,
     allowed: 0,
@@ -124,6 +128,121 @@ export class InstallPolicyManager {
     // Initialize with built-in default policy
     const defaultPolicy = createDefaultPolicy();
     this.policies.set(defaultPolicy.id, defaultPolicy);
+  }
+
+  // ── Gateway 兼容面 ───────────────────────────────────────────
+  // GatewayServer 的 /api/install-policy/* 路由按 security 版管理器
+  // （getPolicy/updatePolicy）的契约编写；这里提供同名单策略门面，
+  // 默认策略即当前生效策略，使安装策略管理页可端到端工作。
+
+  /** 设置策略持久化文件路径（重启后 loadPoliciesFromPath 恢复用户规则） */
+  setPolicyPath(p: string): void {
+    this.policyPath = p;
+  }
+
+  /** 当前策略持久化文件路径（未设置则 undefined） */
+  getPolicyPath(): string | undefined {
+    return this.policyPath;
+  }
+
+  /** 向策略添加单条规则（网关 POST /api/install-policy/rules 用） */
+  addRule(rule: Omit<InstallRule, "id"> & { id?: string }): InstallRule {
+    const policy = this.policies.values().next().value;
+    const created: InstallRule = { ...rule, id: rule.id || randomUUID() };
+    if (!policy) throw new Error("No policy available");
+    policy.rules.push(created);
+    policy.updatedAt = Date.now();
+    this.persistPolicies();
+    return created;
+  }
+
+  /** 按 id 删除单条规则（网关 DELETE /api/install-policy/rules/:id 用） */
+  removeRule(ruleId: string): boolean {
+    for (const policy of this.policies.values()) {
+      const idx = policy.rules.findIndex((r) => r.id === ruleId);
+      if (idx !== -1) {
+        policy.rules.splice(idx, 1);
+        policy.updatedAt = Date.now();
+        this.persistPolicies();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 按 id 替换单条规则（网关 PUT /api/install-policy/rules/:id 用） */
+  updateRule(ruleId: string, updates: Partial<Omit<InstallRule, "id">>): boolean {
+    for (const policy of this.policies.values()) {
+      const idx = policy.rules.findIndex((r) => r.id === ruleId);
+      if (idx === -1) continue;
+      policy.rules[idx] = { ...policy.rules[idx], ...updates, id: ruleId };
+      policy.updatedAt = Date.now();
+      this.persistPolicies();
+      return true;
+    }
+    return false;
+  }
+
+  /** 扁平化全部策略规则（带策略名归属，供管理页浏览） */
+  listRules(): Array<InstallRule & { policyId: string; policyName: string }> {
+    const out: Array<InstallRule & { policyId: string; policyName: string }> = [];
+    for (const policy of this.policies.values()) {
+      for (const rule of policy.rules) {
+        out.push({ ...rule, policyId: policy.id, policyName: policy.name });
+      }
+    }
+    return out;
+  }
+
+  /** 持久化全部策略到 policyPath（未设置路径则跳过） */
+  persistPolicies(): void {
+    if (!this.policyPath) return;
+    try {
+      const dir = dirname(this.policyPath);
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+      writeFileSync(this.policyPath, JSON.stringify(Array.from(this.policies.values()), null, 2));
+    } catch (err) {
+      console.debug(`[InstallPolicyManager] persist failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /** 从 policyPath 恢复用户策略；文件缺失/损坏则保留内置默认策略 */
+  loadPoliciesFromPath(p: string): void {
+    this.policyPath = p;
+    if (!existsSync(p)) return;
+    try {
+      const raw = JSON.parse(readFileSync(p, "utf-8")) as Array<Partial<InstallPolicy>>;
+      if (!Array.isArray(raw)) return;
+      for (const item of raw) {
+        if (!item || typeof item.id !== "string" || !Array.isArray(item.rules)) continue;
+        const existing = this.policies.get(item.id) ?? {
+          id: item.id,
+          name: item.name ?? "Restored Policy",
+          description: item.description ?? "",
+          rules: [] as InstallRule[],
+          defaultAction: "review" as const,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+        existing.rules = item.rules.map((r) => ({
+          id: typeof r.id === "string" ? r.id : randomUUID(),
+          pattern: String(r.pattern ?? "*"),
+          action: (r.action === "allow" || r.action === "block" ? r.action : "review") as InstallRule["action"],
+          reason: String(r.reason ?? ""),
+          scope: (r.scope === "name" || r.scope === "author" || r.scope === "source" || r.scope === "capability" ? r.scope : "name") as InstallRule["scope"],
+          priority: typeof r.priority === "number" ? r.priority : 50,
+        }));
+        if (item.name) existing.name = item.name;
+        if (item.description !== undefined) existing.description = item.description;
+        if (item.defaultAction === "allow" || item.defaultAction === "block" || item.defaultAction === "review") {
+          existing.defaultAction = item.defaultAction;
+        }
+        existing.updatedAt = Date.now();
+        this.policies.set(existing.id, existing);
+      }
+    } catch (err) {
+      console.debug(`[InstallPolicyManager] load failed, keeping defaults: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   createPolicy(

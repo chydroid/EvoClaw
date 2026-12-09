@@ -117,10 +117,22 @@ export default function InstallPolicyPage() {
         fetch(`${API}/api/install-policy/audit?limit=50`).then(r => r.json()).catch((err) => { console.error("[API] request failed:", err); return null; }),
       ]);
 
-      const allRules: any[] = (rulesRes?.rules || rulesRes || []) as any[];
-      const sources: SourceRule[] = allRules.filter((r) => r?.sourceType);
-      const permissions: PermissionRule[] = allRules.filter((r) => r?.scope).map((r) => ({
+      const rawRules: any[] = (rulesRes?.rules || rulesRes || []) as any[];
+      // 后端实现面为 skills 包 InstallPolicyManager：规则字段是
+      // {id,pattern,action,reason,scope,priority}（无 sourceType/ruleType）。
+      // 映射：scope=source → 来源规则（pattern 即来源值）；scope=capability → 权限规则。
+      const ruleTypeOf = (r: any): RuleType =>
+        r.ruleType ?? (r.action === "allow" ? "allow" : r.action === "block" ? "deny" : "require_approval");
+      const allRules: any[] = rawRules.map((r) => ({
         ...r,
+        ruleType: ruleTypeOf(r),
+        sourceType: r.sourceType ?? (r.scope === "source" ? r.pattern : undefined),
+      }));
+      const sources: SourceRule[] = allRules.filter((r) => r?.sourceType).map((r) => ({
+        id: r.id, sourceType: r.sourceType, pattern: r.pattern, ruleType: r.ruleType, reason: r.reason,
+      }));
+      const permissions: PermissionRule[] = allRules.filter((r) => r?.scope === "capability").map((r) => ({
+        id: r.id, scope: r.pattern, ruleType: r.ruleType, reason: r.reason,
         enabled: r.enabled !== false,
       }));
       setSourceRules(sources);
@@ -203,10 +215,11 @@ export default function InstallPolicyPage() {
   const handleTogglePermission = async (rule: PermissionRule) => {
     const updated = { ...rule, enabled: !rule.enabled };
     try {
-      const res = await fetch(`${API}/api/install-policy/rules`, {
+      // 后端按 capability 匹配：pattern 即能力名；action 在 block/allow 间切换
+      const res = await fetch(`${API}/api/install-policy/rules/${encodeURIComponent(rule.id)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...updated, type: "permission" }),
+        body: JSON.stringify({ rule: { action: updated.enabled ? "allow" : "block" } }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
     } catch (err) {

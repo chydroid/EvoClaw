@@ -171,9 +171,15 @@ export class SkillManager {
 
     try {
       const { InstallPolicyManager } = require("./install-policy");
-      this.installPolicyManager = new InstallPolicyManager();
+      const installPolicyManager = new InstallPolicyManager();
+      this.installPolicyManager = installPolicyManager;
+      // 策略持久化到 <dataDir>/install-policy.json（与 SkillCurator 的 data/ 目录布局一致），
+      // 用户经 WebUI 安装策略页增删的规则重启后仍生效。
+      const policyPath = path.join(path.dirname(this.resolveDataSkillsDir()), "install-policy.json");
+      installPolicyManager.setPolicyPath(policyPath);
+      installPolicyManager.loadPoliciesFromPath(policyPath);
       // 注册为独立服务，使 gateway 能直接 resolveService("installPolicyManager")
-      svcRegistry.registerService("installPolicyManager", this.installPolicyManager);
+      svcRegistry.registerService("installPolicyManager", installPolicyManager);
     } catch (err) {
       console.debug(`[SkillManager] InstallPolicyManager not available: ${err instanceof Error ? err.message : String(err)}`);
     }

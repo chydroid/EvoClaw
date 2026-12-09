@@ -9,10 +9,6 @@ import { TTSPlaybackRegistry, createDefaultTTSProvider } from "@evoclaw/infrastr
 import type { VoiceStreamProvider } from "@evoclaw/infrastructure";
 import type { TokenUsageTracker } from "@evoclaw/agent";
 import type {
-  InstallPolicyManager,
-  InstallPolicy,
-  InstallAuditEntry,
-  PolicyEvaluation,
   TranscriptRedactor,
   RedactionResult,
   MCPToolPoisoningScanner,
@@ -56,6 +52,22 @@ if (process.env.NODE_ENV === "production" && DEFAULT_CORS_ORIGINS.some((o) => o.
 const _parsedPort = parseInt(process.env.EvoClaw_PORT || "27788", 10);
 const DEFAULT_PORT = (!isNaN(_parsedPort) && _parsedPort > 0 && _parsedPort <= 65535) ? _parsedPort : 27788;
 const DEFAULT_HOST = process.env.EvoClaw_HOST || "0.0.0.0";
+
+// ── Install Policy 结构面窄化 ─────────────────────────────────────
+// 实现面是 @evoclaw/skills 的 InstallPolicyManager（由 SkillManager 以
+// 服务名 "installPolicyManager" 注册）；gateway 不依赖 skills 包，
+// 这里只取路由用到的方法结构。
+type InstallPolicyRuleAction = "allow" | "block" | "review";
+type SkillsInstallPolicyManager = {
+  listPolicies(): Array<{ id: string; name: string; description: string; defaultAction: InstallPolicyRuleAction; rules: unknown[] }>;
+  listRules(): Array<{ id: string; pattern: string; action: InstallPolicyRuleAction; reason: string; scope: string; priority: number; policyId: string; policyName: string }>;
+  getStats(): { totalEvaluations: number; allowed: number; blocked: number; pendingReview: number };
+  addRule(rule: { id?: string; pattern: string; action: InstallPolicyRuleAction; reason: string; scope: "name" | "author" | "source" | "capability"; priority: number }): { id: string; pattern: string; action: InstallPolicyRuleAction; reason: string; scope: string; priority: number };
+  removeRule(ruleId: string): boolean;
+  updateRule(ruleId: string, updates: { pattern?: string; action?: InstallPolicyRuleAction; reason?: string; priority?: number }): boolean;
+  evaluate(context: { skillName: string; source: "clawhub" | "npm" | "archive" | "source" | "cli"; capabilities?: string[]; hasFileAccess?: boolean; hasNetworkAccess?: boolean; hasShellAccess?: boolean; author?: string }): { action: InstallPolicyRuleAction; reason: string; matchedRule?: { id: string }; policyId: string };
+  getAuditLog(limit?: number): Array<{ action: InstallPolicyRuleAction; reason: string; matchedRule?: { id: string }; policyId: string; context: { skillName: string; source: string } }>;
+};
 
 export class GatewayServer {
   private app: Express;
@@ -2595,31 +2607,44 @@ export class GatewayServer {
   }
 
   // ── Install Policy endpoints ──────────────────────────────────────
+  // 实现面：skills 包 SkillManager 注册的 InstallPolicyManager（服务名
+  // "installPolicyManager"），规则模型为 {id,pattern,action,reason,scope,priority}。
+  // WebUI 管理页按此契约收发；action 与 UI 的 ruleType 双射：
+  // allow→allow / deny→block / require_approval→review / audit_only→review。
+  // gateway 不依赖 @evoclaw/skills，用结构面窄化（只取路由用到的方法）。
+  private mapInstallRuleType(v: unknown): "allow" | "block" | "review" {
+    if (v === "allow") return "allow";
+    if (v === "deny" || v === "block") return "block";
+    return "review";
+  }
+  private mapInstallActionToUi(action: string): "allow" | "deny" | "require_approval" {
+    return action === "allow" ? "allow" : action === "block" ? "deny" : "require_approval";
+  }
+
   private setupInstallPolicyRoutes(): void {
-    // GET /api/install-policy/rules — return current policy rules
+    // GET /api/install-policy/rules — 返回当前全部策略与扁平规则（含默认内置策略）
     this.app.get("/api/install-policy/rules", (_req: Request, res: Response) => {
-      const manager = this.registry.resolveService<InstallPolicyManager>("installPolicyManager");
+      const manager = this.registry.resolveService<SkillsInstallPolicyManager>("installPolicyManager");
       if (!manager) {
         res.status(503).json({ error: "installPolicyManager not available" });
         return;
       }
-      const policy = manager.getPolicy();
-      res.json({ enabled: policy.enabled, policy });
+      res.json({ enabled: true, policies: manager.listPolicies(), rules: manager.listRules(), stats: manager.getStats() });
     });
 
-    // POST /api/install-policy/rules — add a new rule
+    // POST /api/install-policy/rules — 向当前策略添加一条规则
     this.app.post("/api/install-policy/rules", (req: Request, res: Response) => {
       try {
-        const manager = this.registry.resolveService<InstallPolicyManager>("installPolicyManager");
+        const manager = this.registry.resolveService<SkillsInstallPolicyManager>("installPolicyManager");
         if (!manager) {
           res.status(503).json({ error: "InstallPolicyManager not available" });
           return;
         }
         const body = req.body || {};
-        const type = typeof body.type === "string" ? body.type : "";
+        const type = typeof body.type === "string" ? body.type : "source";
         const rule = (body.rule && typeof body.rule === "object" && !Array.isArray(body.rule)) ? body.rule as Record<string, unknown> : undefined;
-        if (!type || !rule) {
-          res.status(400).json({ error: "type and rule are required" });
+        if (!rule) {
+          res.status(400).json({ error: "rule is required" });
           return;
         }
         // 过滤原型污染危险键，防止恶意 rule 对象污染安全策略
@@ -2627,76 +2652,50 @@ export class GatewayServer {
         for (const [k, v] of Object.entries(rule)) {
           if (k !== "__proto__" && k !== "constructor" && k !== "prototype") safeRule[k] = v;
         }
-        const policy = manager.getPolicy();
-        switch (type) {
-          case "source":
-            policy.sourceRules.push(safeRule as any);
-            break;
-          case "permission":
-            policy.permissionRules.push(safeRule as any);
-            break;
-          case "risk":
-            policy.riskRules.push(safeRule as any);
-            break;
-          case "skill":
-            policy.skillRules.push(safeRule as any);
-            break;
-          default:
-            res.status(400).json({ error: `Unknown rule type: ${type}. Valid types: source, permission, risk, skill` });
-            return;
-        }
-        manager.updatePolicy(policy);
-        res.json({ success: true, policy: manager.getPolicy() });
+        const action = this.mapInstallRuleType(safeRule.ruleType ?? safeRule.action ?? safeRule.type);
+        const created = manager.addRule({
+          id: typeof safeRule.id === "string" && safeRule.id ? safeRule.id : undefined,
+          pattern: typeof safeRule.pattern === "string" && safeRule.pattern ? safeRule.pattern : "*",
+          action,
+          reason: typeof safeRule.reason === "string" ? safeRule.reason : `operator ${type} rule`,
+          // UI「添加来源规则」发 type=source（来源匹配）；权限类规则走 capability 匹配
+          scope: type === "permission" ? "capability" : "source",
+          priority: 80, // 操作员规则优先于内置默认规则（70/60/50/40/30）
+        });
+        res.json({ success: true, rule: created });
       } catch (err) {
         res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
       }
     });
 
-    // DELETE /api/install-policy/rules/:id — remove a rule
+    // DELETE /api/install-policy/rules/:id — 删除一条规则
     this.app.delete("/api/install-policy/rules/:id", (req: Request, res: Response) => {
-      const manager = this.registry.resolveService<InstallPolicyManager>("installPolicyManager");
+      const manager = this.registry.resolveService<SkillsInstallPolicyManager>("installPolicyManager");
       if (!manager) {
-        res.status(503).json({ error: "InstallPolicyManager not available" });
+        res.status(503).json({ error: "installPolicyManager not available" });
         return;
       }
       const { id } = req.params as { id: string };
-      const policy = manager.getPolicy();
-      // Search across all rule arrays for a matching rule
-      const ruleArrays: Array<{ arr: any[]; name: string }> = [
-        { arr: policy.sourceRules, name: "sourceRules" },
-        { arr: policy.permissionRules, name: "permissionRules" },
-        { arr: policy.riskRules, name: "riskRules" },
-        { arr: policy.skillRules, name: "skillRules" },
-      ];
-      let removed = false;
-      for (const { arr } of ruleArrays) {
-        const idx = arr.findIndex((r: any) => (r.id === id || r.name === id));
-        if (idx !== -1) {
-          arr.splice(idx, 1);
-          removed = true;
-          break;
-        }
-      }
+      const removed = manager.removeRule(id);
       if (!removed) {
         res.status(404).json({ error: `Rule not found: ${id}` });
         return;
       }
-      manager.updatePolicy(policy);
-      res.json({ success: true, policy: manager.getPolicy() });
+      res.json({ success: true, rules: manager.listRules() });
     });
 
-    // PUT /api/install-policy/rules/:id — update an existing rule
+    // PUT /api/install-policy/rules/:id — 更新一条规则
     this.app.put("/api/install-policy/rules/:id", (req: Request, res: Response) => {
       try {
-        const manager = this.registry.resolveService<InstallPolicyManager>("installPolicyManager");
+        const manager = this.registry.resolveService<SkillsInstallPolicyManager>("installPolicyManager");
         if (!manager) {
           res.status(503).json({ error: "InstallPolicyManager not available" });
           return;
         }
         const { id } = req.params as { id: string };
         const body = req.body || {};
-        const newRule = (body.rule && typeof body.rule === "object" && !Array.isArray(body.rule)) ? body.rule as Record<string, unknown> : undefined;
-        if (!newRule) {
+        const newRule = (body.rule && typeof body.rule === "object" && !Array.isArray(body.rule)) ? body.rule as Record<string, unknown> : body;
+        if (typeof newRule !== "object" || newRule === null) {
           res.status(400).json({ error: "rule is required" });
           return;
         }
@@ -2705,62 +2704,78 @@ export class GatewayServer {
         for (const [k, v] of Object.entries(newRule)) {
           if (k !== "__proto__" && k !== "constructor" && k !== "prototype") safeRule[k] = v;
         }
-        const policy = manager.getPolicy();
-        const ruleArrays: Array<{ arr: any[]; name: string }> = [
-          { arr: policy.sourceRules, name: "sourceRules" },
-          { arr: policy.permissionRules, name: "permissionRules" },
-          { arr: policy.riskRules, name: "riskRules" },
-          { arr: policy.skillRules, name: "skillRules" },
-        ];
-        let updated = false;
-        for (const { arr } of ruleArrays) {
-          const idx = arr.findIndex((r: any) => (r.id === id || r.name === id));
-          if (idx !== -1) {
-            arr[idx] = { ...arr[idx], ...safeRule, id };
-            updated = true;
-            break;
-          }
-        }
+        const updated = manager.updateRule(id, {
+          pattern: safeRule.pattern !== undefined ? String(safeRule.pattern) : undefined,
+          action: safeRule.ruleType !== undefined || safeRule.action !== undefined
+            ? this.mapInstallRuleType(safeRule.ruleType ?? safeRule.action) : undefined,
+          reason: safeRule.reason !== undefined ? String(safeRule.reason) : undefined,
+          priority: typeof safeRule.priority === "number" ? safeRule.priority : undefined,
+        });
         if (!updated) {
           res.status(404).json({ error: `Rule not found: ${id}` });
           return;
         }
-        manager.updatePolicy(policy);
-        res.json({ success: true, policy: manager.getPolicy() });
+        res.json({ success: true, rules: manager.listRules() });
       } catch (err) {
         res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
       }
     });
 
-    // POST /api/install-policy/evaluate — evaluate a skill against current policy
+    // POST /api/install-policy/evaluate — 试算安装请求（UI 策略测试框用）
     this.app.post("/api/install-policy/evaluate", async (req: Request, res: Response) => {
-      const manager = this.registry.resolveService<InstallPolicyManager>("installPolicyManager");
+      const manager = this.registry.resolveService<SkillsInstallPolicyManager>("installPolicyManager");
       if (!manager) {
         res.status(503).json({ error: "InstallPolicyManager not available" });
         return;
       }
-      const installRequest = req.body;
-      if (!installRequest?.name || !installRequest?.source || !installRequest?.permissions) {
-        res.status(400).json({ error: "name, source, and permissions are required" });
+      const installRequest = (req.body || {}) as Record<string, unknown>;
+      if (!installRequest.name || !installRequest.source) {
+        res.status(400).json({ error: "name and source are required" });
         return;
       }
       try {
-        const evaluation = await manager.evaluate(installRequest);
-        res.json(evaluation);
+        const decision = manager.evaluate({
+          skillName: String(installRequest.name),
+          source: (["clawhub", "npm", "archive", "source", "cli"].includes(String(installRequest.source))
+            ? String(installRequest.source)
+            : "cli") as "clawhub" | "npm" | "archive" | "source" | "cli",
+          capabilities: Array.isArray(installRequest.capabilities)
+            ? (installRequest.capabilities as unknown[]).map(String)
+            : undefined,
+          hasFileAccess: Boolean(installRequest.hasFileAccess),
+          hasNetworkAccess: Boolean(installRequest.hasNetworkAccess),
+          hasShellAccess: Boolean(installRequest.hasShellAccess),
+          author: installRequest.author ? String(installRequest.author) : undefined,
+        });
+        res.json({
+          allowed: decision.action === "allow",
+          decision: this.mapInstallActionToUi(decision.action),
+          reason: decision.reason,
+          matchedRules: decision.matchedRule ? [decision.matchedRule.id] : [],
+        });
       } catch (err) {
         res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
       }
     });
 
-    // GET /api/install-policy/audit — return recent policy evaluation audit log
-    this.app.get("/api/install-policy/audit", (_req: Request, res: Response) => {
-      const manager = this.registry.resolveService<InstallPolicyManager>("installPolicyManager");
+    // GET /api/install-policy/audit — 近期策略评估审计日志（UI 审计标签页契约）
+    this.app.get("/api/install-policy/audit", (req: Request, res: Response) => {
+      const manager = this.registry.resolveService<SkillsInstallPolicyManager>("installPolicyManager");
       if (!manager) {
         res.status(503).json({ error: "installPolicyManager not available" });
         return;
       }
-      const auditLog = manager.getAuditLog();
-      res.json({ entries: auditLog, count: auditLog.length });
+      const limit = req.query.limit != null ? parseInt(String(req.query.limit), 10) : 50;
+      const entries = manager.getAuditLog(Number.isFinite(limit) && limit > 0 ? limit : 50).map((d) => ({
+        id: d.matchedRule?.id ? `rule-${d.matchedRule.id}` : "default",
+        timestamp: new Date().toISOString(),
+        skillOrPlugin: d.context.skillName,
+        source: d.context.source,
+        riskLevel: "low" as const,
+        decision: this.mapInstallActionToUi(d.action),
+        evaluator: "installPolicyManager",
+      }));
+      res.json({ entries, count: entries.length });
     });
   }
 

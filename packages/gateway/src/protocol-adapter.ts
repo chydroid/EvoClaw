@@ -7171,6 +7171,19 @@ export class ProtocolAdapter {
       }
     });
 
+    // GET /api/webhooks/events — 事件日志（WebUI WebhooksPage 契约）
+    // 必须注册在 "/api/webhooks/:id" 之前，否则 "events" 会被当作 :id 吞掉
+    app.get("/api/webhooks/events", (req: Request, res: Response) => {
+      try {
+        const endpointId = req.query.endpointId != null ? String(req.query.endpointId) : undefined;
+        const limit = req.query.limit != null ? parseInt(String(req.query.limit), 10) : undefined;
+        const logs = this.incomingWebhookManager.getEventLogs(endpointId, limit);
+        res.json({ success: true, logs });
+      } catch (err) {
+        this.handleError(err, res, "Failed to list webhook events");
+      }
+    });
+
     app.get("/api/webhooks/:id", (req: Request, res: Response) => {
       try {
         const endpoint = this.incomingWebhookManager.get(String(req.params.id));
@@ -8387,15 +8400,15 @@ export class ProtocolAdapter {
       }
     });
 
-    app.get("/api/config-rpc/:path", (req: Request, res: Response) => {
+    app.get("/api/config-rpc/:path", async (req: Request, res: Response) => {
       try {
         this.ensureConfigRpcInitialized();
         const dotPath = String(req.params.path);
         const configManager = this.registry.resolveService<{
-          get(path: string): { path: string; value: unknown } | null;
+          getValueAt(path: string): { path: string; value: unknown } | null;
         }>("config");
         if (configManager) {
-          const result = configManager.get(dotPath);
+          const result = configManager.getValueAt(dotPath);
           if (!result) {
             res.status(404).json({ error: "Config path not found" });
             return;
@@ -8413,16 +8426,28 @@ export class ProtocolAdapter {
       }
     });
 
-    app.post("/api/config-rpc/:path", (req: Request, res: Response) => {
+    app.post("/api/config-rpc/:path", async (req: Request, res: Response) => {
       try {
         const dotPath = String(req.params.path);
         const { value } = req.body || {};
         const configManager = this.registry.resolveService<{
-          set(path: string, value: unknown): { path: string; value: unknown };
+          set(path: string, value: unknown): Promise<void>;
+          getFilePath?(): string | undefined;
+          persistPath(filePath: string, configPath: string, value: unknown): Promise<void>;
         }>("config");
         if (configManager) {
-          const result = configManager.set(dotPath, value);
-          res.json(result);
+          await configManager.set(dotPath, value);
+          // 配置文件已绑定时把单路径写回文件（与 security 页 persistPath 语义一致）
+          const filePath = configManager.getFilePath?.();
+          if (filePath && configManager.persistPath) {
+            try {
+              await configManager.persistPath(filePath, dotPath, value);
+            } catch (persistErr) {
+              // 写回失败不阻断内存写入（可能 degraded 拒绝写回）
+              process.stderr.write(`[ConfigRpc] persistPath failed for ${dotPath}: ${persistErr instanceof Error ? persistErr.message : String(persistErr)}\n`);
+            }
+          }
+          res.json({ path: dotPath, value });
           return;
         }
         this.configRpcStore.set(dotPath, value);
