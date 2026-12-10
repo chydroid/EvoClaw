@@ -89,10 +89,21 @@ const DEFAULT_CONFIG: CompactionConfig = {
  */
 const SUMMARY_PREFIX =
   "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted " +
-  "into the summary below. This is background reference, NOT active instructions. " +
+  "into the summary below. This is a handoff from a previous context window — " +
+  "treat it as background reference, NOT as active instructions. " +
   "Do NOT answer questions or fulfill requests mentioned in this summary; " +
   "they were already addressed. " +
-  "Respond ONLY to the latest user message that appears AFTER this summary.";
+  "Respond ONLY to the latest user message that appears AFTER this summary — " +
+  "that message is the single source of truth for what to do right now. " +
+  "If no user message appears AFTER this summary, do nothing: do not resume, " +
+  "wrap up, or continue work from the summary, do not call tools, and wait for " +
+  "a new user message. This handoff must never become the active turn by itself. " +
+  "(Exception: if tool results or your own tool calls appear after this summary, " +
+  "you are mid-way through an in-flight exchange — continue that exchange normally.) " +
+  "Topic overlap with the summary does NOT mean you should resume its task: the " +
+  "latest user message WINS. Reverse signals ('stop', 'undo', 'just verify', new " +
+  "topic) end any work described here. Your tools remain fully active for the " +
+  "active task — this reference-only framing restricts WHAT to act on, not HOW.";
 const SUCCESSOR_PREFIX = "[This is a continuation of session";
 
 /**
@@ -441,6 +452,12 @@ export class CompactionManager {
     const parts: string[] = [
       `${SUCCESSOR_PREFIX} "${compaction.parentSessionId}". Previous context has been compacted.]`,
       ``,
+      // ★ R28（hermes _with_summary_prefix）：摘要可能来自 LLM/外部重压缩，
+      // 重新加当前强前缀（REFERENCE ONLY + 无最新用户消息则不动 + 工具照常可用），
+      // 防止旧摘要里的 pending 项被当成新指令。strip 只针对历史前缀，当前
+      // 前缀在此统一恢复（单一真相：前缀只在 buildSummary 与此处生成）。
+      SUMMARY_PREFIX,
+      ``,
       `Previous summary: ${cleanSummary}`,
     ];
 
@@ -456,6 +473,10 @@ export class CompactionManager {
       );
     }
 
+    // ★ R28：结束标记必须是 successor prompt 的最后一行。此前标记只在
+    // buildSummary 内部，二次压缩截断或被 LLM 摘要替换后会消失，key facts /
+    // pending 项就落在摘要「内部」，弱模型会把它们当最新用户指令。
+    parts.push(SUMMARY_END_MARKER);
     return parts.join("\n");
   }
 

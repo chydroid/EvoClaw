@@ -525,12 +525,30 @@ export function registerShellMediaTools(
         sandbox: { type: "boolean", description: "Optional. When true, execute via LocalSandboxBackend with a restrictive SandboxPolicy (enforces timeout, memory, path allowlist). Default: false (direct spawn).", required: false },
         backend: { type: "string", description: "Optional sandbox backend: process (default), docker, ssh, singularity, modal, daytona, vercel_sandbox. Cloud backends route through SandboxManager for remote isolated execution.", required: false },
         background: { type: "boolean", description: "Optional. When true, start the command as a tracked background process and return immediately with session_id; use process_manage (poll/wait/log/write/submit/close/kill) to observe or control it. Not supported with sandbox=true.", required: false },
-        notify: { type: "boolean", description: "With background=true: when true, queue one completion notification for the owning session (delivered at the next message boundary). Default false.", required: false },
+        notify: {
+          anyOf: [{ type: "boolean" }, { type: "array", items: { type: "string" } }],
+          description: "Background-only. true → notify once on exit; [\"pattern\", ...] → notify when an output line contains a pattern (rate-limited 15s/process, auto-degrades to exit notification). Omit for long-lived servers. Default false.",
+          required: false,
+        },
+        watch_patterns: {
+          type: "array",
+          items: { type: "string" },
+          description: "Legacy alias for notify=[...]. Declared so the argument validator does not warn; explicit notify wins.",
+          required: false,
+        },
       },
     },
     async (params: Record<string, unknown>) => {
       const command = String(params.command || "");
       if (!command) return { success: false, error: "Command is required" };
+      // 通知意图只对后台进程有意义：前台调用直接告知正确写法，避免模型空等回投。
+      if (params.background !== true && (params.notify === true || Array.isArray(params.notify) || Array.isArray(params.watch_patterns))) {
+        return {
+          success: false,
+          error: "notify/watch_patterns require background=true; retry with shell_exec(command=..., background=true, notify=...).",
+          command,
+        };
+      }
       // background 与 sandbox 是两套执行语义（前者不进 SandboxManager 会话），
       // 必须在进入沙箱分支前拒绝，避免被沙箱路径先执行后报无关错误。
       if (params.background === true && params.sandbox === true) {
@@ -918,6 +936,21 @@ export function registerShellMediaTools(
           };
         }
 
+        // ── 后台通知语义（对齐 hermes terminal.notify）──
+        // bool=true → 退出时通知一次；字符串数组 → 输出行命中模式时通知（限速/熔断在
+        // ProcessRegistry 内）；两者互斥，显式 notify 优先，legacy watch_patterns 兜底。
+        const notifyRaw = params.notify;
+        const legacyPatterns = Array.isArray(params.watch_patterns) ? params.watch_patterns : null;
+        let notifyOnComplete = false;
+        let watchPatterns: string[] = [];
+        if (notifyRaw === true) {
+          notifyOnComplete = true;
+        } else if (Array.isArray(notifyRaw)) {
+          watchPatterns = notifyRaw.filter((p): p is string => typeof p === "string" && p.length > 0);
+        } else if (legacyPatterns) {
+          watchPatterns = legacyPatterns.filter((p): p is string => typeof p === "string" && p.length > 0);
+        }
+
         const callContext = getCurrentToolCallContext();
         const bgSession = processRegistry.register({
           command: effectiveCommand,
@@ -925,7 +958,8 @@ export function registerShellMediaTools(
           pid: child.pid ?? null,
           process: child,
           cwd,
-          notifyOnComplete: params.notify === true,
+          notifyOnComplete,
+          watchPatterns,
         });
         child.stdout?.on("data", (data: Buffer) => processRegistry.appendOutput(bgSession.id, data.toString()));
         child.stderr?.on("data", (data: Buffer) => processRegistry.appendOutput(bgSession.id, data.toString()));
@@ -943,7 +977,8 @@ export function registerShellMediaTools(
           pid: child.pid ?? null,
           command,
           cwd,
-          notifyOnComplete: params.notify === true,
+          notifyOnComplete,
+          watchPatterns,
           note:
             `Background process started (session_id=${bgSession.id}). ` +
             `Use process_manage action=poll/wait/log/write/submit/close/kill with this session_id. ` +
@@ -1681,7 +1716,9 @@ export function registerShellMediaTools(
         const code = String(params.code || "");
         if (!code) return { success: false, error: "Parameter 'code' is required" };
 
-        const timeoutSec = Math.min(Math.max(parseInt(String(params.timeout ?? "120"), 10) || 120, 1), 120);
+        // 与 schema「default: 30」及普通沙箱路径（下方 parseInt(?? "30")）保持一致；
+        // 旧值 ?? "120" 让 programmatic 管道实际挂 4 倍于模型预算的时长。
+        const timeoutSec = Math.min(Math.max(parseInt(String(params.timeout ?? "30"), 10) || 30, 1), 120);
         const workspaceDir = getWorkspaceDir();
         const startedAt = Date.now();
         // P1：per-run RPC token（防其他本地进程注入协议行）+ 总调用预算 + run 身份
@@ -2020,7 +2057,10 @@ export function registerShellMediaTools(
           const cell = await codeKernel.executeCell({
             owner: "default",
             interpreter: language,
-            cwd: process.cwd(),
+            // 与同文件其他执行路径（544/642/1140/1685）一致用工作区；
+            // process.cwd() 是 server 进程 cwd，未必等于 file_* 工具的工作区，
+            // 相对路径读写会落错目录。
+            cwd: fs.existsSync(getWorkspaceDir()) ? getWorkspaceDir() : process.cwd(),
             code,
             timeoutMs: timeoutSec * 1000,
             reset: params.reset === true,

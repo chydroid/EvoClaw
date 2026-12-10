@@ -479,6 +479,18 @@ describe("buildOpenAITools — 关键词激活不得吃掉创建类能力（回�
     const names = buildOpenAITools(reg, "添加邮箱", (fn) => fn()).map((t) => t.function.name as string);
     expect(names).not.toContain("email");
   });
+
+  it("R28 agent 工具策略：被拒工具连定义都不下发（创建类白名单也不覆盖）", () => {
+    const reg = mk(["email", "email_add_account", "scheduler", "shell_exec", "web_search"]);
+    const denied = (name: string) => name === "email_add_account";
+    const names = buildOpenAITools(reg, "添加邮箱并跑个命令", (fn) => fn(), undefined, undefined, denied)
+      .map((t) => t.function.name as string);
+    expect(names).toContain("email_add_account");
+    expect(names).not.toContain("email");
+    expect(names).not.toContain("scheduler");
+    expect(names).not.toContain("shell_exec");
+    expect(names).not.toContain("web_search");
+  });
 });
 
 // ═══════════════════════════════════════════════════════════

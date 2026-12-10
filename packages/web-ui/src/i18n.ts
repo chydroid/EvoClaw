@@ -920,6 +920,10 @@ const DICT: Record<Lang, Record<string, string>> = {
     "theme.forest": "森林",
     "theme.ocean": "海洋",
     "theme.sunset": "日落",
+    "theme.dark-purple": "暗夜紫",
+    "theme.dark-ocean": "深海蓝",
+    "theme.light-warm": "暖白",
+    "theme.light-clean": "清爽白",
     "theme.crimson-dark": "深红暗夜",
     "theme.cyan-dark": "青蓝暗夜",
 
@@ -3793,6 +3797,10 @@ const DICT: Record<Lang, Record<string, string>> = {
     "theme.forest": "Forest",
     "theme.ocean": "Ocean",
     "theme.sunset": "Sunset",
+    "theme.dark-purple": "Dark Purple",
+    "theme.dark-ocean": "Dark Ocean",
+    "theme.light-warm": "Light Warm",
+    "theme.light-clean": "Light Clean",
     "theme.crimson-dark": "Crimson Dark",
     "theme.cyan-dark": "Cyan Dark",
 

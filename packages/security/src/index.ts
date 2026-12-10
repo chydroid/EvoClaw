@@ -8,7 +8,7 @@ export { TenantManager } from "./tenant-manager";
 export { SelfHealingManager } from "./self-healing";
 export { PermissionManager } from "./permission-manager";
 export { ErrorRecoveryManager } from "./error-recovery-manager";
-export { ToolPolicyManager, DEFAULT_MAIN_POLICY, DEFAULT_SANDBOX_POLICY, DEFAULT_GROUP_POLICY } from "./tool-policy-manager";
+export { ToolPolicyManager, DEFAULT_MAIN_POLICY, DEFAULT_SANDBOX_POLICY, DEFAULT_GROUP_POLICY, getToolCategory } from "./tool-policy-manager";
 export type { ToolPolicyRule, ToolPolicyCondition, ToolPolicyConfig, ToolAccessRequest, ToolAccessDecision, AgentToolPolicy } from "./tool-policy-manager";
 export { DMPairingManager } from "./dm-pairing-manager";
 export type { DMPolicy, PairingRequest, DMPolicyConfig, DMCheckResult } from "./dm-pairing-manager";

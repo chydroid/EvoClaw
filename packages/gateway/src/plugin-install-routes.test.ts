@@ -82,13 +82,17 @@ describe("插件安装路由 — before_install 准入（P2）", () => {
     expect(registerPlugin).not.toHaveBeenCalled();
   });
 
-  it("hook 放行 → stub 正常注册", async () => {
+  it("hook 放行 + 非内置插件 → 诚实失败（不再注册假 stub）", async () => {
+    // 旧行为：注册 healthCheck=false 的 no-op stub 却返回 success:true，
+    // CLI/WebUI 显示「安装成功」但插件毫无功能、重启即消失。
+    // 新行为（对齐 hermes 的真实安装语义）：内置才注册；非内置明确报错。
     const res = await install("p2-allowed-probe");
-    expect(res.status).toBe(200);
-    const body = await res.json() as { success: boolean; stub?: boolean };
-    expect(body.success).toBe(true);
+    expect(res.status).toBe(404);
+    const body = await res.json() as { success: boolean; stub?: boolean; error: string };
+    expect(body.success).toBe(false);
     expect(body.stub).toBe(true);
-    expect(registerPlugin).toHaveBeenCalledTimes(1);
+    expect(body.error).toContain("not a built-in plugin");
+    expect(registerPlugin).not.toHaveBeenCalled();
     expect(runHooks).toHaveBeenCalledTimes(1);
   });
 

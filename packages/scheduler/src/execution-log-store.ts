@@ -32,7 +32,7 @@ export interface SchedulerExecutionRecord {
    * missed（③：错过的发生时刻账本行——机器停机/服务停止错过的 tick 在此可见，
    * 对标 hermes missed_runs 的 "missed ×N" 行；绝不静默丢槽位 #107485）
    */
-  status: "completed" | "failed" | "missed";
+  status: "completed" | "failed" | "missed" | "cancelled";
   /** 耗时（毫秒）。 */
   durationMs?: number;
   /** 失败错误（脱敏截断后）。 */
@@ -127,7 +127,7 @@ export class SchedulerExecutionStore {
     taskId: string;
     runAt: Date;
     completedAt?: Date;
-    status: "completed" | "failed" | "missed";
+    status: "completed" | "failed" | "missed" | "cancelled";
     durationMs?: number;
     error?: string;
     outputSummary?: string;

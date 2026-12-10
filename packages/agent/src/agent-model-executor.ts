@@ -1,4 +1,5 @@
 import { ServiceRegistry, EventBus, type DAGNode, type Skill, type PersonaConfig, resolveRegisteredToolName, applyImpliedToolAction } from "@evoclaw/core";
+import type { ToolPolicyManager, AgentToolPolicy } from "@evoclaw/security";
 import type { Span } from "@opentelemetry/api";
 import { buildAgentSystemPrompt, buildCompactSkillsPrompt, type SystemPromptParams, type PromptMode } from "./system-prompt";
 import { PromptRegistry } from "./prompt-registry";
@@ -1572,6 +1573,21 @@ export class AgentModelExecutor {
       // 在缓存构建时刻」纪律）。llm-caller 的 assistant 轮持久化 / 插件钩子 context
       // 据此归属到真实 agent 会话树（此前硬编码 "default"）。
       agentIdForSession: (sid: string) => this._currentAgentBySession.get(sid) ?? "default",
+      // ★ R28：agent 工具策略接线。AgentRouter.getEffectiveToolPolicy（per-agent
+      // allow/denylist）+ ToolPolicyManager.canUseTool（命名策略）合成为单一谓词，
+      // tools[] 装配与 handler 执行共用；注册表未装配时保持旧行为（全放行）。
+      isToolAllowedForAgent: (agentId: string, toolName: string) => {
+        const router = this.registry.resolveService<{
+          getEffectiveToolPolicy?(id: string): AgentToolPolicy;
+        }>("agentRouter");
+        const manager = this.registry.resolveService<ToolPolicyManager>("toolPolicyManager");
+        const agentPolicy = router?.getEffectiveToolPolicy?.(agentId);
+        if (manager) return manager.canUseTool(agentId, toolName, agentPolicy);
+        if (!agentPolicy) return true;
+        return agentPolicy.mode === "denylist"
+          ? !agentPolicy.tools.includes(toolName)
+          : agentPolicy.tools.includes("*") || agentPolicy.tools.includes(toolName);
+      },
       recordStaleContext: this.staleContextManager ? (sessionId: string, toolName: string) => this.staleContextManager!.recordToolResult(sessionId, toolName) : undefined,
       getSteerMessage: this.steerManager ? (sessionId: string) => this.steerManager!.formatSteerMessage(sessionId) : undefined,
       semanticIntentClassifier: this.semanticQuickReply,

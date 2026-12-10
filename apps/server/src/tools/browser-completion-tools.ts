@@ -31,7 +31,7 @@ import type { AgentModelExecutor } from "@evoclaw/agent";
 import { getWorkspaceDir, type ServiceRegistry, type EventBus } from "@evoclaw/core";
 import type { PlaywrightBrowser } from "@evoclaw/infrastructure";
 import { BrowserVault, VaultError, normalizeOrigin, totpNow } from "@evoclaw/agent";
-import { prescanCodeUrls } from "@evoclaw/security";
+import { prescanCodeUrls, buildMcpSafeEnv } from "@evoclaw/security";
 
 export interface BrowserCompletionToolDeps {
   executor: AgentModelExecutor;
@@ -497,6 +497,24 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
     return null;
   }
 
+  /**
+   * browser_exec 子进程 env：MCP stdio 同款安全基线（无 provider/JWT/RPC 密钥），
+   * 仅补 Browser Use CLI 需要的非敏感旋钮。沿用白名单不另造一份（F1 反双份表）。
+   * BU_CDP_* 由运维显式注入时才透传——这是连接既有浏览器的连接串而非宿主凭据，
+   * 与 hermes 的 operator override 契约一致；未配置则不出现。
+   */
+  function buildBrowserExecSafeEnv(session: string): NodeJS.ProcessEnv {
+    const env = buildMcpSafeEnv({
+      ANONYMIZED_TELEMETRY: process.env.ANONYMIZED_TELEMETRY || "false",
+    }) as NodeJS.ProcessEnv;
+    if (session) env.BU_NAME = session;
+    for (const key of ["BU_CDP_URL", "BU_CDP_WS"]) {
+      const value = process.env[key];
+      if (value) env[key] = value;
+    }
+    return env;
+  }
+
   executor.registerTool(
     "browser_exec",
     {
@@ -550,8 +568,11 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
         return { success: false, error: `browser_exec pre-scan failed (fail-closed): ${err instanceof Error ? err.message : String(err)}` };
       }
 
-      const env: NodeJS.ProcessEnv = { ...process.env };
-      if (session) env.BU_NAME = session;
+      // ★ R28 安全对齐（hermes browser_session.build_browser_env「WITHOUT credentials」）：
+      // browser_exec 执行**模型写的任意 Python**，旧实现继承整份 process.env，
+      // 脚本一句 `os.environ` 即可拿到 ANTHROPIC_API_KEY/JWT_SECRET/RPC token 并回送模型。
+      // 与 MCP stdio（R18）同族：统一走安全基线白名单，只补 browser harness 必需的非密钥旋钮。
+      const env: NodeJS.ProcessEnv = buildBrowserExecSafeEnv(session);
 
       return await new Promise<Record<string, unknown>>((resolve) => {
         let proc: ReturnType<typeof spawn>;

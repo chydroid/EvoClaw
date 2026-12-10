@@ -23,7 +23,7 @@ import type { EventBus } from "@evoclaw/core";
 // ─── 测试脚手架 ───────────────────────────────────────────────────────────────
 
 interface FakeState {
-  calls: Array<{ message: string; sessionId: string }>;
+  calls: Array<{ message: string; sessionId: string; attachments?: Array<{ name: string; type: string; size: number; data: string }> }>;
   inFlight: number;
   maxInFlight: number;
   aborted: Set<string>;
@@ -39,7 +39,7 @@ function createFakeDeps(state: FakeState) {
       state.inFlight++;
       state.maxInFlight = Math.max(state.maxInFlight, state.inFlight);
       const sessionId = (context?.sessionId as string) ?? "unknown";
-      state.calls.push({ message, sessionId });
+      state.calls.push({ message, sessionId, attachments: context?.attachments as FakeState["calls"][number]["attachments"] });
       const callIndex = state.calls.length - 1;
       try {
         // abort 时机：chat 开始前或 replyFn 返回后（模拟真实 abortSession 语义）
@@ -74,7 +74,7 @@ function createFakeDeps(state: FakeState) {
   return { executor, eventBus, subagentRegistry, events };
 }
 
-function makeEngine(state: FakeState, config?: { maxSpawnDepth?: number; maxConcurrentChildren?: number; sessionsDir?: string }) {
+function makeEngine(state: FakeState, config?: { maxSpawnDepth?: number; maxConcurrentChildren?: number; sessionsDir?: string; workspace?: string }) {
   const deps = createFakeDeps(state);
   const engine = new DelegateEngine({
     executor: deps.executor,
@@ -82,6 +82,7 @@ function makeEngine(state: FakeState, config?: { maxSpawnDepth?: number; maxConc
     subagentRegistry: deps.subagentRegistry,
     config: { maxSpawnDepth: 1, ...config },
     sessionsDir: config?.sessionsDir,
+    workspace: config?.workspace,
   });
   return { engine, ...deps };
 }
@@ -372,16 +373,62 @@ describe("DelegateEngine 后台派发", () => {
     expect(engine.takePendingResults("s-fg")).toEqual([]);
   });
 
-  it("resultDeliver 回调在后台完成后触发", async () => {
-    state.replyFn = (() => "done");
-    const delivered: Array<[string | undefined, DelegateRunResult[]]> = [];
-    engine.setResultDeliver((sessionId, results) => {
-      delivered.push([sessionId, results]);
+  it("A6 分组回投：同 group 全部完成后一起交付，未分组各自独立", async () => {
+    const resolvers: Array<(v: string) => void> = [];
+    state.replyFn = (() => new Promise<string>((resolve) => resolvers.push(resolve)));
+    await engine.withSession("s-group", () => engine.spawn([
+      { goal: "g1", group: "batch" },
+      { goal: "g2", group: "batch" },
+      { goal: "solo" },
+    ], { background: true }));
+    // 等三个子代理全部进入 chat（mapWithConcurrency 与 spawn 顺序不保证 resolver 顺序）
+    await waitFor(() => (state.calls.length === 3 ? true : undefined));
+    const byGoal = new Map(state.calls.map((c, i) => [c.message.match(/【目标】\n(.+)/)?.[1] ?? "", i]));
+    resolvers[byGoal.get("solo")!]("solo-done");
+    let results = await waitFor(() => {
+      const r = engine.takePendingResults("s-group");
+      return r.length > 0 ? r : undefined;
     });
-    await engine.withSession("s2", () => engine.spawn([{ goal: "g" }], { background: true }));
-    await waitFor(() => (delivered.length > 0 ? delivered : undefined));
-    expect(delivered[0][0]).toBe("s2");
-    expect(delivered[0][1][0].summary).toBe("done");
+    expect(results).toHaveLength(1);
+    expect(results[0].goal).toBe("solo");
+    // 同组只完成一个：尚未解锁
+    resolvers[byGoal.get("g1")!]("g1-done");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(engine.takePendingResults("s-group")).toEqual([]);
+    // 同组第二个完成：两条一起交付
+    resolvers[byGoal.get("g2")!]("g2-done");
+    results = await waitFor(() => {
+      const r = engine.takePendingResults("s-group");
+      return r.length === 2 ? r : undefined;
+    });
+    expect(results.map((r) => r.goal).sort()).toEqual(["g1", "g2"]);
+  });
+
+  it("A6 图片透传：本地图片转 data URL 附件，文本提示不夹带 base64", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "evoclaw-delegate-img-"));
+    try {
+      writeFileSync(path.join(dir, "shot.png"), Buffer.from([1, 2, 3, 4]));
+      const e2 = makeEngine(state, { workspace: dir });
+      try {
+        state.replyFn = (() => "vision-done");
+        await e2.engine.withSession("s-img", () => e2.engine.spawn([{
+          goal: "看这张图",
+          images: [path.join(dir, "shot.png"), "https://example.test/x.png", "data:image/png;base64,QQ=="],
+        }], { background: true }));
+        await waitFor(() => (state.calls.length > 0 ? true : undefined));
+        const att = state.calls[0].attachments ?? [];
+        expect(att.length).toBe(3);
+        expect(att[0].data.startsWith("data:image/png;base64,")).toBe(true);
+        expect(att[1].data).toBe("https://example.test/x.png");
+        expect(att[2].data).toBe("data:image/png;base64,QQ==");
+        expect(state.calls[0].message).not.toContain("base64");
+        expect(e2.engine.takePendingResults("s-img")[0].summary).toBeDefined();
+      } finally {
+        e2.subagentRegistry.dispose();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

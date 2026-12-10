@@ -37,6 +37,8 @@ export interface PendingProcessEvent {
   sessionId: string;
   type: string;
   exitCode?: number;
+  /** watch_patterns 命中的模式（type=watch_match） */
+  match?: string;
   output?: string;
   /** 供格式化的进程元信息（command 摘要）；缺失时不显示 */
   command?: string;
@@ -59,15 +61,20 @@ export function formatDelegateResults(results: DelegateResultRow[]): string {
   return `【后台子代理结果】\n${parts.join("\n\n")}\n\n以下是用户最新消息，请结合以上结果回复：`;
 }
 
-/** 把后台进程完成通知格式化为回投文本 */
-export function formatProcessCompletions(events: PendingProcessEvent[]): string {
+/** 把后台进程完成 / watch_match 通知格式化为回投文本 */
+export function formatProcessEvents(events: PendingProcessEvent[]): string {
   const parts = events.map((e) => {
-    const head = `[后台进程 ${e.sessionId}${e.command ? `（${e.command}）` : ""} 已结束，退出码 ${e.exitCode ?? "unknown"}]`;
+    const head = e.type === "watch_match"
+      ? `[后台进程 ${e.sessionId}${e.command ? `（${e.command}）` : ""} 输出命中模式 ${e.match ? `"${e.match}"` : ""}]`
+      : `[后台进程 ${e.sessionId}${e.command ? `（${e.command}）` : ""} 已结束，退出码 ${e.exitCode ?? "unknown"}]`;
     const body = (e.output ?? "").trim() || "(无输出)";
     return `${head}\n${body}`;
   });
   return `【后台进程结果】\n${parts.join("\n\n")}`;
 }
+
+/** 兼容旧调用名 */
+export const formatProcessCompletions = formatProcessEvents;
 
 /**
  * 消息边界统一回投：取走后台子代理 + 后台 shell 进程的完成结果，前置到
@@ -80,14 +87,16 @@ export function drainPendingResults(
 ): string {
   const delegates =
     deps.delegateEngine?.takePendingResults?.(sessionId) ?? [];
-  // 只回投完成事件；watch_match 目前没有工具面暴露，不应被这里吞掉。
+  // A1（hermes watch_patterns）：watch_match 与 completion 都要回投。
+  // 旧实现只回投 completion、把 watch_match 静默丢弃——工具面一旦暴露模式匹配
+  // 就永远等不到通知；两类事件共用同一【后台进程结果】块。
   const processes = (deps.takeProcessEvents?.(sessionId) ?? []).filter(
-    (e) => e.type === "completion",
+    (e) => e.type === "completion" || e.type === "watch_match",
   );
   if (delegates.length === 0 && processes.length === 0) return input;
 
   const blocks: string[] = [];
-  if (processes.length > 0) blocks.push(formatProcessCompletions(processes));
+  if (processes.length > 0) blocks.push(formatProcessEvents(processes));
   if (delegates.length > 0) blocks.push(formatDelegateResults(delegates));
   // formatDelegateResults 自带「以下是用户最新消息」引导；只有进程块时补一句。
   const lead = delegates.length === 0 ? "\n\n以下是用户最新消息，请结合以上结果回复：" : "";

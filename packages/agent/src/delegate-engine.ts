@@ -65,6 +65,10 @@ export interface DelegateTaskItem {
   context?: string;
   /** 子代理最终回答必须满足的 JSON Schema（可选） */
   output_schema?: Record<string, unknown>;
+  /** 子代理首轮必须看到的图片（本地路径 / http(s) / data: URL；单任务上限 8） */
+  images?: string[];
+  /** 后台结果投递桶：同组任务全部完成后一起回投；未分组任务各自独立回投 */
+  group?: string;
 }
 
 /** 深度派生角色：orchestrator 可继续委派，leaf 不可 */
@@ -90,6 +94,8 @@ export interface DelegateRunResult {
   error?: string;
   /** 子会话 ID（subsession_ 前缀） */
   sessionId: string;
+  /** 后台结果所属投递桶（group 相同的一起回投；未分组时按 run 独立） */
+  group?: string;
   /** ★ hermes 对齐 R10（async_delegation_recovery_hints 语义）：异常死亡时
    *  的取证提示——子代理 transcript 尾部 + 父 workspace git 状态一行。
    *  父代理无需开文件侦查即可决定续跑还是重派。 */
@@ -185,6 +191,8 @@ interface DelegateRunRecord {
    *（v1 实测缺陷：前台/后台双投递 + 错误来源标注 + token 浪费）。
    */
   backgroundDispatch: boolean;
+  /** A6 分组回投桶名（未分组为 undefined） */
+  group?: string;
   result?: DelegateRunResult;
 }
 
@@ -313,7 +321,69 @@ export function validateAgainstSchema(text: string, schema: Record<string, unkno
   return { valid: errors.length === 0, errors, parsed };
 }
 
-// ─── 子代理 prompt 构建 ───────────────────────────────────────────────────────
+// ─── 子代理 prompt / 图片首轮构建 ─────────────────────────────────────────────
+
+/**
+ * 图片转 data URL：本地路径读文件（限制 workspace 下，避免任意文件读取），
+ * http(s)/data: URL 原样透传。返回 null 表示读不到/格式不支持——降级为文字提示，
+ * 对齐 Hermes「图片转发失败绝不阻断 spawn」。
+ */
+export function imageToDataUrl(source: string, workspace: string): string | null {
+  const trimmed = source.trim();
+  if (trimmed.startsWith("data:image/")) return trimmed;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (trimmed.includes("\0")) return null;
+  try {
+    const resolved = path.resolve(workspace, trimmed);
+    const root = path.resolve(workspace);
+    if (resolved !== root && !resolved.startsWith(root + path.sep)) return null;
+    if (!existsSync(resolved) || !statSync(resolved).isFile()) return null;
+    const ext = path.extname(resolved).toLowerCase();
+    const mime = ext === ".jpg" || ext === ".jpeg" ? "image/jpeg"
+      : ext === ".webp" ? "image/webp"
+      : ext === ".gif" ? "image/gif"
+      : "image/png";
+    const data = readFileSync(resolved).toString("base64");
+    return `data:${mime};base64,${data}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 子代理首轮消息：图片走 executor.attachments（llm-caller 把它组装成 image_url
+ * content parts，走真实 vision 通道）；读不到的路径 / 非图片 data: URL 降级为
+ * 文字提示，提示子代理用 vision_analyze 工具查看。
+ */
+export function buildChildFirstTurn(
+  item: DelegateTaskItem,
+  role: DelegateRole,
+  workspace: string,
+): { prompt: string; attachments: Array<{ name: string; type: string; size: number; data: string }> } {
+  const prompt = buildChildPrompt(item, role);
+  const attachments: Array<{ name: string; type: string; size: number; data: string }> = [];
+  const hints: string[] = [];
+  for (const image of item.images ?? []) {
+    const trimmed = image.trim();
+    const dataUrl = /^data:/i.test(trimmed) && !trimmed.startsWith("data:image/")
+      ? null
+      : imageToDataUrl(trimmed, workspace);
+    if (dataUrl) {
+      attachments.push({
+        name: `delegate-image-${attachments.length + 1}`,
+        type: dataUrl.slice(5, dataUrl.indexOf(";")),
+        size: Math.floor((dataUrl.split(",")[1]?.length ?? 0) * 0.75),
+        data: dataUrl,
+      });
+    } else {
+      hints.push(`[Image attached: ${trimmed}]`);
+    }
+  }
+  const text = hints.length > 0
+    ? `${prompt}\n\n${hints.join("\n")}\n请用 vision_analyze 查看这些图片。`
+    : prompt;
+  return { prompt: text, attachments };
+}
 
 function buildChildPrompt(item: DelegateTaskItem, role: DelegateRole): string {
   const lines: string[] = [
@@ -349,8 +419,8 @@ export class DelegateEngine {
   private readonly als = new AsyncLocalStorage<DelegateCtx>();
   private seq = 0;
   private runs = new Map<string, DelegateRunRecord>();
-  /** 父会话 → 已完成但尚未回投的后台结果（服务器消息边界取用） */
-  private pendingResults = new Map<string, DelegateRunResult[]>();
+  /** 父会话 → 投递桶（group）→ 结果 + 期望数（hermes 分组回投语义） */
+  private pendingResults = new Map<string, Map<string, { results: DelegateRunResult[]; expected: number }>>();
   private resultDeliver: DelegateResultDeliver | undefined;
   private readonly workspace: string;
 
@@ -422,6 +492,10 @@ export class DelegateEngine {
         goal: item.goal,
         context: typeof item.context === "string" ? item.context : undefined,
         output_schema: item.output_schema && typeof item.output_schema === "object" ? item.output_schema : undefined,
+        images: Array.isArray(item.images) && item.images.length > 0
+          ? item.images.filter((v): v is string => typeof v === "string" && v.trim().length > 0).slice(0, 8)
+          : undefined,
+        group: typeof item.group === "string" && item.group.trim() ? item.group.trim() : undefined,
       };
     });
     if (normalized.length === 0) {
@@ -443,8 +517,16 @@ export class DelegateEngine {
 
     if (background) {
       const summaries: DelegateRunSummary[] = [];
+      // 同一 group 的任务共用一个投递桶；未分组任务各自一桶（独立回投）
+      const groupCounts = new Map<string, number>();
+      for (const item of normalized) {
+        if (item.group) groupCounts.set(item.group, (groupCounts.get(item.group) ?? 0) + 1);
+      }
       for (const item of normalized) {
         const prepared = this.prepareRun(item, depth, parentSessionId, true);
+        const groupKey = item.group ? `group:${item.group}` : `run:${prepared.record.id}`;
+        prepared.record.group = item.group;
+        this.registerPendingBucket(parentSessionId ?? "", groupKey, item.group ? (groupCounts.get(item.group) ?? 1) : 1);
         summaries.push(this.toSummary(prepared.record));
         // 后台执行：不 await；executeChild 内部捕获全部异常，此处仅防御性挂载
         void this.executeChild(prepared, item).catch((err) => {
@@ -596,9 +678,14 @@ export class DelegateEngine {
     const childCtx: DelegateCtx = { sessionId: childSessionId, depth: prepared.depth + 1 };
 
     try {
-      const prompt = buildChildPrompt(item, role);
+      const firstTurn = buildChildFirstTurn(item, role, this.workspace);
       const res = await this.als.run(childCtx, () =>
-        this.deps.executor.chat(prompt, { sessionId: childSessionId, channel: "delegate", peerId: "parent" }),
+        this.deps.executor.chat(firstTurn.prompt, {
+          sessionId: childSessionId,
+          channel: "delegate",
+          peerId: "parent",
+          attachments: firstTurn.attachments,
+        }),
       );
       reply = res.reply ?? "";
       tokensUsed += res.tokensUsed ?? 0;
@@ -690,12 +777,8 @@ export class DelegateEngine {
     // ★ R27：只回投 background 派发的 run。前台 run 的结果已随工具返回值同步
     // 交还模型，再进队列会在父会话下一条消息被二次前置（错误来源标注 + 浪费）。
     if (record.backgroundDispatch && record.parentSessionId) {
-      const arr = this.pendingResults.get(record.parentSessionId) ?? [];
-      arr.push(result);
-      this.pendingResults.set(record.parentSessionId, arr);
-    }
-    if (this.resultDeliver) {
-      void this.resultDeliver(record.parentSessionId, [result]);
+      const groupKey = record.group ? `group:${record.group}` : `run:${record.id}`;
+      this.pushPendingResult(record.parentSessionId, groupKey, result);
     }
 
     return result;
@@ -746,12 +829,38 @@ export class DelegateEngine {
   /**
    * 取走指定父会话的待回投结果（服务器在消息边界调用：channel/web/room handler
    * 在拼装 chat 输入前 prepend 结果文本）。返回空数组表示无积压。
+   * 同 group 的结果必须全部完成后才一次性交付；未分组任务各自独立交付。
    */
   takePendingResults(parentSessionId: string): DelegateRunResult[] {
-    const arr = this.pendingResults.get(parentSessionId);
-    if (!arr || arr.length === 0) return [];
-    this.pendingResults.delete(parentSessionId);
-    return arr;
+    const buckets = this.pendingResults.get(parentSessionId);
+    if (!buckets) return [];
+    const ready: DelegateRunResult[] = [];
+    for (const [key, bucket] of buckets) {
+      if (bucket.results.length < bucket.expected) continue;
+      ready.push(...bucket.results);
+      buckets.delete(key);
+    }
+    if (buckets.size === 0) this.pendingResults.delete(parentSessionId);
+    return ready;
+  }
+
+  /** 登记投递桶（spawn 时同步预建，保证并发子代理按同组join） */
+  private registerPendingBucket(parentSessionId: string, key: string, expected: number): void {
+    let buckets = this.pendingResults.get(parentSessionId);
+    if (!buckets) {
+      buckets = new Map();
+      this.pendingResults.set(parentSessionId, buckets);
+    }
+    const existing = buckets.get(key);
+    if (existing) existing.expected = Math.max(existing.expected, expected);
+    else buckets.set(key, { results: [], expected });
+  }
+
+  /** 结果入桶（满员后由 takePendingResults 在下一消息边界取走） */
+  private pushPendingResult(parentSessionId: string, key: string, result: DelegateRunResult): void {
+    this.registerPendingBucket(parentSessionId, key, 1);
+    const bucket = this.pendingResults.get(parentSessionId)!.get(key)!;
+    bucket.results.push(result);
   }
 
   // ─── 并发工具 ──────────────────────────────────────────────────────────────

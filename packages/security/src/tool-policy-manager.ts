@@ -79,7 +79,7 @@ const BROWSER_TOOLS = [
 ];
 const SYSTEM_TOOLS = ["shell_exec", "process", "process_manage", "cron", "scheduler", "gateway"];
 
-function getToolCategory(toolName: string): string | null {
+export function getToolCategory(toolName: string): string | null {
   if (SHELL_TOOLS.includes(toolName)) return "shell";
   if (FILE_TOOLS.includes(toolName)) return "file";
   if (WEB_TOOLS.includes(toolName)) return "web";
@@ -147,6 +147,15 @@ export class ToolPolicyManager {
   /** Remove agent policy assignment */
   removeAssignment(agentId: string): void {
     this.agentPolicies.delete(agentId);
+  }
+
+  /**
+   * 无参数访问判定（R28）：工具清单装配期没有 parameters，也不应触发
+   * requireApproval 之外的条件判定。仅供 LLM tools[] 过滤使用；真正执行
+   * 仍走 evaluate() 带完整参数复核（一处判定、两处调用，避免双份策略）。
+   */
+  canUseTool(agentId: string, toolName: string, agentPolicy?: AgentToolPolicy): boolean {
+    return this.evaluate({ agentId, toolName, agentPolicy }).allowed;
   }
 
   /** Check if a tool access request is allowed */

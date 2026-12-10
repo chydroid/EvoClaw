@@ -205,6 +205,52 @@ describe("shell_exec background=true", () => {
     expect(done?.outputBuffer).toContain("v");
   });
 
+  it("notify 数组 → watchPatterns 透传注册；notify=true → 退出通知", async () => {
+    const params = tool.definition.parameters as Record<string, Record<string, unknown>>;
+    expect(params.notify.anyOf).toBeDefined();
+    expect(params.watch_patterns).toBeDefined();
+
+    const spy = vi.spyOn(processRegistry, "register");
+    try {
+      const watchResult = (await tool.handler({
+        command: "echo READY",
+        background: true,
+        notify: ["READY", "DONE"],
+      })) as Record<string, any>;
+      expect(watchResult.success).toBe(true);
+      expect(watchResult.watchPatterns).toEqual(["READY", "DONE"]);
+      expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({
+        watchPatterns: ["READY", "DONE"],
+        notifyOnComplete: false,
+      }));
+
+      const exitResult = (await tool.handler({
+        command: "echo done",
+        background: true,
+        notify: true,
+      })) as Record<string, any>;
+      expect(exitResult.notifyOnComplete).toBe(true);
+      expect(exitResult.watchPatterns).toEqual([]);
+      expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({
+        watchPatterns: [],
+        notifyOnComplete: true,
+      }));
+    } finally {
+      spy.mockRestore();
+      const running = processRegistry.listRunning();
+      await Promise.all(running.map((s) => processRegistry.kill(s.id)));
+    }
+  });
+
+  it("前台调用带 notify 明确报错，不静默忽略", async () => {
+    const result = (await tool.handler({
+      command: "echo hi",
+      notify: ["READY"],
+    })) as Record<string, any>;
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("background=true");
+  });
+
   it("background + sandbox 明确拒绝，不静默降级", async () => {
     const result = (await tool.handler({
       command: "echo hi",

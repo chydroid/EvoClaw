@@ -34,7 +34,7 @@ const SERVER_VERSION = getServerVersion();
 (globalThis as Record<string, unknown>).__EVOCLAW_VERSION__ = SERVER_VERSION;
 
 import { ServiceRegistry, EventBus, SystemEvents, ConfigManager, PluginManager, ConfigValidator, ConfigWatcher, CONFIG_SCHEMA, printMigrationHints, FeatureFlagStore, discoverExtensions, loadExtensions, classifyExtension, PersonaManager, EnvManager, getWorkspaceDir, type BeforeModelResolveHook } from "@evoclaw/core";
-import { GatewayServer, ChannelManager, ProtocolHandler, WeixinPluginAdapter, ReplyReferenceManager, DeadLetterQueue, VoiceService, GatewayMetadataCache, WebhookManager } from "@evoclaw/gateway";
+import { GatewayServer, ChannelManager, ProtocolHandler, WeixinPluginAdapter, ReplyReferenceManager, DeadLetterQueue, VoiceService, GatewayMetadataCache, WebhookManager, drainChatInput } from "@evoclaw/gateway";
 import type { ChannelMessage } from "@evoclaw/gateway";
 import { TaskOrchestrator, AgentPoolManager, ActorSystem, AgentModelExecutor, TaskPlanner, BootstrapManager, CompactionManager, AgentLifecycleManager, QueueManager, SessionManager, ContextEngine, AgentRouter, SubagentRegistry, DelegateEngine, drainPendingResults, AutoReplyEngine, CommitmentManager, EventLedger, ExecutionCheckpointStore, HumanApprovalManager, TokenUsageTracker, RoomManager, getClarifyGateway } from "@evoclaw/agent";
 import { DurableTaskRunner, getDurableTaskRunner, resetDurableTaskRunner, ModelFailoverManager } from "@evoclaw/agent";
@@ -84,6 +84,8 @@ import {
   clearTodoStore,
   registerDelegateTools,
   registerBrowserCompletionTools,
+  registerDiscordTools,
+  registerXSearchTools,
 } from "./tools";
 import { NativeComputerBackend, RobotJsComputerBackend, NutJsComputerBackend } from "./tools";
 import type { ComputerBackend } from "./tools";
@@ -1178,7 +1180,7 @@ export class EvoClawServer {
     }
 
     // Initialize Weixin plugin adapter
-    this.weixinPluginAdapter = new WeixinPluginAdapter(this.eventBus, this.agentModelExecutor);
+    this.weixinPluginAdapter = new WeixinPluginAdapter(this.eventBus, this.agentModelExecutor, (sessionId, message) => drainChatInput(this.registry, sessionId, message));
   }
 
   async start(): Promise<void> {
@@ -2271,6 +2273,8 @@ export class EvoClawServer {
       this.skillManager,
       this.registry
     );
+    registerDiscordTools(this.agentModelExecutor, this.registry);
+    registerXSearchTools(this.agentModelExecutor);
     registerEmailTools(
       this.agentModelExecutor,
       this.emailClient,
@@ -2597,6 +2601,7 @@ export class EvoClawServer {
             sessionId: e.sessionId,
             type: e.type,
             exitCode: e.exitCode,
+            match: e.match,
             output: e.output,
             command: (processRegistry.get(e.sessionId)?.command ?? "").slice(0, 120) || undefined,
           })),

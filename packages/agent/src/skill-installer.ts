@@ -9,6 +9,7 @@ import type { ServiceRegistry } from "@evoclaw/core";
 import * as fs from "fs";
 import * as net from "net";
 import * as path from "path";
+import * as http from "http";
 import * as https from "https";
 import { URL } from "url";
 
@@ -258,7 +259,8 @@ export async function handleSkillInstall(
 
 /**
  * Extract skill names or URLs from user message for batch install.
- * Supports: skill names, URLs ending in .zip, backtick-wrapped URLs.
+ * Supports: skill names, archive URLs (.zip/.tar.gz/.tgz), direct SKILL.md URLs,
+ * and Hermes-style identifiers (`owner/repo/path` → marketplace).
  */
 export function extractSkillNames(message: string, regexMatch: RegExpMatchArray | null): string[] {
   const names: string[] = [];
@@ -269,9 +271,11 @@ export function extractSkillNames(message: string, regexMatch: RegExpMatchArray 
   }
 
   // ── Phase 1: Extract URLs from message ──
-  // Match URLs ending in .zip (with optional parenthesized label after)
-  // e.g. https://example.com/skill.zip(行情数据) or https://example.com/skill.zip
-  const urlPattern = /https?:\/\/[^\s`<>]+\.(?:zip|tar\.gz|tgz)(?:\([^)]*\))?/g;
+  // 对齐 hermes `skills install <identifier>`：既接受压缩包，也接受直接
+  // 指向 SKILL.md 的 HTTP(S) URL（hermes_cli/subcommands/skills.py 的
+  // `identifier` 帮助文本明确支持后者）。
+  // Match URLs ending in .zip/.tar.gz/.tgz or SKILL.md (with optional parenthesized label).
+  const urlPattern = /https?:\/\/[^\s`<>]+\.(?:zip|tar\.gz|tgz|SKILL\.md)(?:\([^)]*\))?/gi;
   let urlMatch: RegExpExecArray | null;
   while ((urlMatch = urlPattern.exec(message)) !== null) {
     const rawUrl = urlMatch[0];
@@ -281,6 +285,21 @@ export function extractSkillNames(message: string, regexMatch: RegExpMatchArray 
   }
 
   // If URLs were found, return them directly (URL-based install mode)
+  if (names.length > 0) {
+    return names;
+  }
+
+  // ── Phase 1b: Hermes-style qualified identifier (`owner/repo/path`) ──
+  // 例：`openai/skills/skill-creator`、`anthropics/skills/pdf`。
+  // 这类名字本地/curated 都没有；末段才是技能名，用它作为 marketplace slug，
+  // 否则 `installFromMarketplace` 会因 name 含 `/` 被路径穿越守卫直接拒绝。
+  const qualifiedPattern = /(?:安装|下载|添加)\s*(?:技能)?\s*[:：]?\s*([a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.\/-]+)/g;
+  let qMatch: RegExpExecArray | null;
+  while ((qMatch = qualifiedPattern.exec(message)) !== null) {
+    const identifier = qMatch[1].replace(/\/+$/, "");
+    const slug = identifier.split("/").filter(Boolean).pop();
+    names.push(slug || identifier);
+  }
   if (names.length > 0) {
     return names;
   }
@@ -557,6 +576,20 @@ export async function handleFindAndInstall(
 }
 
 /**
+ * 安装后重建 AutoSkillManager 的 TF-IDF 语料。
+ *
+ * 历史缺陷：URL / 本地 ZIP 安装路径直接调 skillManager.installSkill()，
+ * 绕开了 batchInstall 末尾的 buildCorpus()，导致新装的技能在
+ * skill_list(action=search) / findSkillForTask 中搜不到，要等重启才可见。
+ */
+function rebuildSkillCorpus(deps: SkillInstallerDeps): void {
+  try {
+    const asm = deps.registry?.resolveService<{ buildCorpus(): void }>("autoSkillManager");
+    asm?.buildCorpus();
+  } catch { /* best-effort：语料重建失败不影响安装结果 */ }
+}
+
+/**
  * Scan local skills/ directory for ZIP files and install them.
  * Triggered when user explicitly says "安装技能" without specifying names or URLs.
  * Scans data/skills/*.zip for valid SKILL.md archives and installs them in one pass.
@@ -634,7 +667,7 @@ export async function scanAndInstallLocalZips(
     }
   }
 
-  // 如果全部失败，返回失败汇总
+  // 全部失败时无需重建语料
   if (successList.length === 0) {
     return {
       reply: `📦 扫描 \`data/skills/\` 目录发现 ${zipFiles.length} 个 ZIP 文件，但全部安装失败：\n\n` +
@@ -652,6 +685,8 @@ export async function scanAndInstallLocalZips(
   if (failList.length > 0) {
     reply += `\n\n⚠️ ${failList.length} 个失败：` + failList.map(f => `${f.name} (${f.reason})`).join(", ");
   }
+  // 装完即刻可检索（不必等重启）
+  rebuildSkillCorpus(deps);
   return {
     reply,
     tokensUsed: 0,
@@ -827,6 +862,9 @@ export async function handleBatchSkillInstall(
   }
 
   // ── Configure API key if provided ──
+  // URL 安装绕过 batchInstall 的语料重建；这里对全部成功路径统一补一次
+  // （batchInstall 内部已重建，重复一次是幂等的，成本可忽略）。
+  if (successList.length > 0) rebuildSkillCorpus(deps);
   const apiKeyConfigLines: string[] = [];
   if (apiKey && successList.length > 0) {
     try {
@@ -922,6 +960,40 @@ export async function downloadAndExtractSkill(deps: SkillInstallerDeps, url: str
     fs.mkdirSync(skillsDir, { recursive: true });
   }
 
+  // ── 直接 SKILL.md URL（对齐 hermes `skills install <url-to-SKILL.md>`）──
+  // 压缩包之外的第二种来源：下载纯文本 → 按 frontmatter 的 name 建目录 →
+  // 写入 SKILL.md → 交给 installSkill 走正常校验/扫描链路。
+  let parsedUrl: URL | null = null;
+  try { parsedUrl = new URL(url); } catch { /* 畸形 URL 由下方 downloadFile 报清晰错误 */ }
+  if (parsedUrl && /\/SKILL\.md$/i.test(parsedUrl.pathname)) {
+    // SSRF 防线与 downloadFile 保持一致：重定向也逐跳校验，禁止打内网。
+    if (isPrivateHost(parsedUrl.hostname)) {
+      return { skillPath: null, error: `SSRF blocked: internal host "${parsedUrl.hostname}"` };
+    }
+    let content: string;
+    try {
+      content = await fetchTextWithRedirects(url);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { skillPath: null, error: `下载 SKILL.md 失败: ${msg}` };
+    }
+    const nameMatch = content.match(/^name:\s*([A-Za-z0-9][\w-]*)/m);
+    const skillName = nameMatch ? nameMatch[1] : path.basename(path.dirname(parsedUrl.pathname)) || `skill-${Date.now()}`;
+    const targetDir = path.join(skillsDir, skillName);
+    const targetPath = path.join(targetDir, "SKILL.md");
+    try {
+      fs.mkdirSync(targetDir, { recursive: true });
+      const tmp = `${targetPath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, content, "utf-8");
+      fs.renameSync(tmp, targetPath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { skillPath: null, error: `保存 SKILL.md 失败: ${msg}` };
+    }
+    process.stdout.write(`[AgentModelExecutor] Downloaded SKILL.md to: ${targetPath}\n`);
+    return { skillPath: targetPath };
+  }
+
   // Extract skill name from URL（畸形 URL 时回退到默认名称，不抛错）
   let zipBasename = `skill-${Date.now()}`;
   try {
@@ -1010,6 +1082,45 @@ function isPrivateHost(hostname: string): boolean {
 }
 
 /**
+ * 下载纯文本资源（SKILL.md URL 用），逐跳校验 SSRF 并限制重定向。
+ * 与 downloadFile 使用同一 isPrivateHost 防线，避免新增绕过面。
+ */
+async function fetchTextWithRedirects(url: string, redirectCount = 0): Promise<string> {
+  if (redirectCount > 5) throw new Error(`重定向次数过多 (>${redirectCount})`);
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`无效的 URL: ${url}`);
+  }
+  if (isPrivateHost(parsed.hostname)) throw new Error(`SSRF blocked: internal host "${parsed.hostname}"`);
+  const mod = parsed.protocol === "https:" ? https : http;
+  return new Promise<string>((resolve, reject) => {
+    const req = mod.get(url, { timeout: 30_000 }, (res: any) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.destroy();
+        fetchTextWithRedirects(new URL(res.headers.location, url).toString(), redirectCount + 1).then(resolve, reject);
+        return;
+      }
+      if (res.statusCode !== 200) {
+        res.destroy();
+        reject(new Error(`服务器返回 HTTP ${res.statusCode}（期望 200）`));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("error", (err: Error) => reject(new Error(`响应流错误: ${err.message}`)));
+      res.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
+    });
+    req.on("error", (err: Error) => reject(new Error(`网络错误: ${err.message}`)));
+    req.on("timeout", () => {
+      req.destroy();
+      reject(new Error("连接超时（30秒）"));
+    });
+  });
+}
+
+/**
  * Download a file from URL to a local path.
  */
 export function downloadFile(url: string, destPath: string): Promise<void> {
@@ -1040,7 +1151,7 @@ export function downloadFile(url: string, destPath: string): Promise<void> {
         cleanup(new Error(`无效的 URL: ${urlStr}`));
         return;
       }
-      const mod = urlStr.startsWith("https") ? https : require("http");
+      const mod = urlStr.startsWith("https") ? https : http;
       const req = mod.get(urlStr, { timeout: 30000 }, (res: any) => {
         // Handle redirects
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {

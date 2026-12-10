@@ -763,7 +763,12 @@ async function runCompactionBody(
     if (lastEntry.role !== "user") {
       compacted.push({
         role: "user",
-        content: "[Context was compacted. Please continue from where we left off based on the summary above.]",
+        // ★ R28：旧文案「Please continue from where we left off based on the
+        // summary above」会把摘要里的历史 pending 项激活成当前任务（弱模型
+        // 重做已完成任务）。hermes 语义：压缩交接本身不是活跃回合；这里只
+        // 放一个惰性占位行保住 user/assistant 交替，真正的当前请求由后续
+        // 用户消息提供（摘要前缀已声明「其后无用户消息则什么都不做」）。
+        content: "[CONTEXT COMPACTION HANDOFF — no active user request in this turn. Wait for the latest user message.]",
       });
       process.stdout.write(`[SessionPersistence] Appended synthetic user turn after compaction for session "${sessionId}"\n`);
     }

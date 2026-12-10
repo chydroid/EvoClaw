@@ -3,7 +3,7 @@
  *
  * 覆盖 F1 反双份表的关键行为：
  * - 无待回投内容时 input 逐字节原样返回（缓存安全，不得追加任何文本）
- * - 只回投 completion 事件（watch_match 不被吞掉）
+ * - completion 与 watch_match 都回投（A1 watch_patterns 接线后不得吞掉模式命中）
  * - 进程块/子代理块的格式与「以下是用户最新消息」引导句
  * - delegateEngine / takeProcessEvents 缺失时降级不抛错
  */
@@ -36,11 +36,11 @@ describe("drainPendingResults", () => {
     expect(out2).toBe(input);
   });
 
-  it("只回投 completion 事件，watch_match 不进回投", () => {
+  it("completion 与 watch_match 都回投（A1）", () => {
     const out = drainPendingResults(
       {
         takeProcessEvents: () => [
-          procEvent({ sessionId: "s1", type: "watch_match", output: "matched" }),
+          procEvent({ sessionId: "s1", type: "watch_match", match: "READY", output: "matched", command: "npm run dev" }),
           procEvent({ sessionId: "s1", type: "completion", exitCode: 0, output: "done" }),
         ],
       },
@@ -48,7 +48,8 @@ describe("drainPendingResults", () => {
       "hi",
     );
     expect(out).toContain("done");
-    expect(out).not.toContain("matched");
+    expect(out).toContain("matched");
+    expect(out).toContain('输出命中模式 "READY"');
     // 只有进程块时补引导句
     expect(out).toContain("以下是用户最新消息");
     expect(out.endsWith("hi")).toBe(true);

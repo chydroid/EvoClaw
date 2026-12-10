@@ -21,6 +21,8 @@ const API = window.__EVOCLAW_API__ || "";
 
 interface StreamEvent {
   id: string;
+  /** EventLedger 单调序号——轮询游标必须用 seq，timestamp 会重复且 ledger 按 seq 倒序返回。 */
+  seq: number;
   type: "lifecycle" | "tool" | "assistant" | "thinking" | "error" | "compaction" | "permission" | "heartbeat" | "system";
   timestamp: string;
   sessionId?: string;
@@ -178,10 +180,37 @@ const TYPE_COLORS: Record<string, string> = {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
+/** EventLedger 原始类型 → StreamView 展示类型（R28：旧实现直接透传 ledger 类型，
+ *  filter chips 全都不认识 → 事件到了页面也全被过滤掉，永远显示空列表）。 */
+function mapStreamType(raw: string): StreamEvent["type"] {
+  switch (raw) {
+    case "tool_call":
+    case "tool_result":
+      return "tool";
+    case "permission_request":
+    case "permission_grant":
+    case "permission_deny":
+      return "permission";
+    case "error":
+      return "error";
+    case "session_start":
+    case "session_end":
+    case "model_invoke":
+    case "model_response":
+    case "subagent_spawn":
+    case "subagent_result":
+    case "commitment":
+      return "lifecycle";
+    default:
+      return "system";
+  }
+}
+
 function mapApiEvent(e: Record<string, unknown>, index: number): StreamEvent {
   return {
     id: (e.id as string) || `evt-${index}`,
-    type: (e.type as StreamEvent["type"]) || "system",
+    seq: Number(e.seq) || 0,
+    type: mapStreamType((e.type as string) || "system"),
     timestamp: (e.timestamp as string) || new Date().toISOString(),
     sessionId: e.sessionId as string | undefined,
     runId: (e.runId as string) || (e.agentId as string),
@@ -203,7 +232,7 @@ export function StreamViewPage() {
   const [paused, setPaused] = useState(false);
   const [loading, setLoading] = useState(true);
   const listRef = useRef<HTMLDivElement>(null);
-  const lastTimestampRef = useRef<number>(0);
+  const lastSeqRef = useRef<number>(0);
 
   // Fetch events from backend API
   const fetchInitialEvents = useCallback(async () => {
@@ -211,10 +240,12 @@ export function StreamViewPage() {
       const res = await fetch(`${API}/api/events?limit=100`);
       const data = await res.json();
       if (data.events && data.events.length > 0) {
-        const mapped = data.events.map(mapApiEvent);
+        // EventLedger.query 按 seq 倒序返回；界面按时间正序展示。
+        const mapped = (data.events as Record<string, unknown>[])
+          .map(mapApiEvent)
+          .sort((a, b) => a.seq - b.seq);
         setEvents(mapped);
-        const lastTs = mapped[mapped.length - 1].timestamp;
-        lastTimestampRef.current = new Date(lastTs).getTime();
+        lastSeqRef.current = Math.max(...mapped.map((e) => e.seq));
       }
     } catch {
       // ignore — will retry on next poll
@@ -225,18 +256,19 @@ export function StreamViewPage() {
 
   const pollNewEvents = useCallback(async () => {
     try {
-      const fromTime = lastTimestampRef.current || Date.now() - 60000;
-      const res = await fetch(`${API}/api/events?fromTime=${fromTime}&limit=50`);
+      const since = lastSeqRef.current;
+      const res = await fetch(`${API}/api/events?since=${since}&limit=50`);
       const data = await res.json();
       if (data.events && data.events.length > 0) {
         setEvents(prev => {
-          const incoming = data.events.map((e: Record<string, unknown>, i: number) =>
-            mapApiEvent(e, prev.length + i)
-          );
-          const next = [...prev, ...incoming];
-          // Update lastTimestampRef from the newest event
-          const lastTs = incoming[incoming.length - 1].timestamp;
-          lastTimestampRef.current = new Date(lastTs).getTime();
+          const incoming = (data.events as Record<string, unknown>[])
+            .map((e, i) => mapApiEvent(e, prev.length + i))
+            .sort((a, b) => a.seq - b.seq);
+          const seen = new Set(prev.map((e) => e.seq));
+          const fresh = incoming.filter((e) => !seen.has(e.seq));
+          if (fresh.length === 0) return prev;
+          lastSeqRef.current = Math.max(lastSeqRef.current, ...fresh.map((e) => e.seq));
+          const next = [...prev, ...fresh].sort((a, b) => a.seq - b.seq);
           return next.length > 500 ? next.slice(-500) : next;
         });
       }
@@ -275,8 +307,8 @@ export function StreamViewPage() {
   };
 
   const clearEvents = () => {
+    // R28：清空只清 UI 列表，不重置 seq 游标——否则下一次轮询把历史全拉回来。
     setEvents([]);
-    lastTimestampRef.current = 0;
   };
 
   const filteredEvents = events.filter((e) => {

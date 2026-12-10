@@ -96,6 +96,27 @@ export function registerDocumentTools(
     return checkPseudoFilesystemWriteTarget(resolvedPath);
   }
 
+  /**
+   * 沙箱外写路径的统一安全策略判定（docx/xlsx/pptx 共用）。
+   *
+   * 历史缺陷：只有 docx 接了 decideFileAccess，同一 risky 档下
+   * `~/x.docx` 能写而 `~/x.xlsx` 被硬拦，模型只能绕道 Python 脚本。
+   * 三种 Office 文档归一化到同一判定，错误文案里的工具名由调用方传入。
+   */
+  function checkOfficeWritePolicy(resolvedPath: string, toolName: string): string | null {
+    const policy = getActiveSecurityPolicy();
+    const insideFsBase = resolvedPath === path.resolve(fsBase) || resolvedPath.startsWith(path.resolve(fsBase) + path.sep);
+    if (insideFsBase) return null;
+    const decision = decideFileAccess(policy, { insideSandbox: false, write: true });
+    if (decision === "allow") return null;
+    return decision === "deny"
+      ? `操作被安全策略拦截：当前为「${policy.label}」等级，只允许在沙箱（${path.resolve(fsBase)}）内写入文件。` +
+        `如需放开，请到「安全 → 总体安全」调整等级。`
+      : `该路径位于沙箱外，「${policy.label}」等级下 ${toolName} 不能直接写入（此工具无审批通道）。` +
+        `请改用 file_* 工具写入（会走正常的用户确认流程），` +
+        `或到「安全 → 总体安全」调整为「一定风险」后重试。`;
+  }
+
   // ── action=create_docx（原 docx_create）──────────────────────
   const handleCreateDocx = async (params: Record<string, unknown>) => {
     const filePath = String(params.path || "");
@@ -106,29 +127,11 @@ export function registerDocumentTools(
     // ★ 接入「总体安全等级」。此前 docx_create 无视档位、始终硬拦沙箱外，
     //   而同一时刻 file_* 系列已按 risky 档放行 —— 同一个保存动作，
     //   换个工具就报错，模型只能绕道写 Python 脚本，纯属多余成本。
-    const policy = getActiveSecurityPolicy();
-    const insideFsBase = resolvedPath === path.resolve(fsBase) || resolvedPath.startsWith(path.resolve(fsBase) + path.sep);
-    if (!insideFsBase) {
-      const decision = decideFileAccess(policy, { insideSandbox: false, write: true });
-      if (decision !== "allow") {
-        // ★ deny 与 confirm 都必须拒绝。
-        //   docx_create 没有审批通道（未接 PermissionManager），所以"需确认"
-        //   无法在这里走审批流程；若放行就等于绕过了 file_* 系列的确认机制，
-        //   也会让「拒绝路径穿越」这条防线在一般安全档下形同虚设。
-        return {
-          success: false,
-          error:
-            decision === "deny"
-              ? `操作被安全策略拦截：当前为「${policy.label}」等级，只允许在沙箱（${path.resolve(fsBase)}）内写入文件。` +
-                `如需放开，请到「安全 → 总体安全」调整等级。`
-              : `该路径位于沙箱外，「${policy.label}」等级下 docx_create 不能直接写入（此工具无审批通道）。` +
-                `请改用 file_* 工具写入（会走正常的用户确认流程），` +
-                `或到「安全 → 总体安全」调整为「一定风险」后重试。`,
-        };
-      }
-    }
+    const policyError = checkOfficeWritePolicy(resolvedPath, "docx_create");
+    if (policyError) return { success: false, error: policyError };
     const pathError = validatePathWithinBase(resolvedPath, fsBase);
     // 沙箱外且策略明确 allow 时，词法边界检查不再适用（策略本身就允许越界）
+    const insideFsBase = resolvedPath === path.resolve(fsBase) || resolvedPath.startsWith(path.resolve(fsBase) + path.sep);
     if (pathError && insideFsBase) return { success: false, error: pathError };
 
     const overwrite = params.overwrite === true;
@@ -302,8 +305,12 @@ export function registerDocumentTools(
     const resolvedPath = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true }).resolved;
     const pseudoDenyX = pseudoWriteDenial(resolvedPath);
     if (pseudoDenyX) return { success: false, error: pseudoDenyX };
+    // 词法路径穿越优先于沙箱外策略：明确的 ../ 越界要给专属错误。
     const pathError = validatePathWithinBase(resolvedPath, fsBase);
     if (pathError) return { success: false, error: pathError };
+    // 与 create_docx 共用沙箱外写策略（risky 档下 docx/xlsx/pptx 行为一致）
+    const policyErrorX = checkOfficeWritePolicy(resolvedPath, "xlsx_create");
+    if (policyErrorX) return { success: false, error: policyErrorX };
 
     const overwrite = params.overwrite === true;
     if (fs.existsSync(resolvedPath) && !overwrite) {
@@ -369,8 +376,12 @@ export function registerDocumentTools(
     const resolvedPath = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true }).resolved;
     const pseudoDenyP = pseudoWriteDenial(resolvedPath);
     if (pseudoDenyP) return { success: false, error: pseudoDenyP };
+    // 词法路径穿越优先于沙箱外策略
     const pathError = validatePathWithinBase(resolvedPath, fsBase);
     if (pathError) return { success: false, error: pathError };
+    // 与 create_docx 共用沙箱外写策略（risky 档下 docx/xlsx/pptx 行为一致）
+    const policyErrorP = checkOfficeWritePolicy(resolvedPath, "pptx_create");
+    if (policyErrorP) return { success: false, error: policyErrorP };
 
     const overwrite = params.overwrite === true;
     if (fs.existsSync(resolvedPath) && !overwrite) {

@@ -84,9 +84,14 @@ export class AutoSkillManager {
    * 结果：UI 看不到、agent 也找不到（skill_view 之外的按需查找同样落空）。
    */
   private resolveMarketplaceDir(): string {
-    // dist: packages/skills/dist → ../../data/marketplace/installed
-    // src : packages/skills/src  → ../../data/marketplace/installed
-    return path.resolve(__dirname, "..", "..", "data", "marketplace", "installed");
+    // dist: packages/skills/dist → ../../../data/marketplace/installed
+    // src : packages/skills/src  → ../../../data/marketplace/installed
+    // ★ 必须是 3 层：SkillMarketplace.cacheDir 默认是相对进程 cwd 的
+    //   `data/marketplace`（server 由 launch.mjs 以仓库根为 cwd 启动），
+    //   实际落点是 `<repo>/data/marketplace/installed`。旧实现 2 层解析到
+    //   `<repo>/packages/data/marketplace/installed`（不存在），导致市场安装的
+    //   技能对 TF-IDF 语料与 resolveSkillPath 完全不可见。
+    return path.resolve(__dirname, "..", "..", "..", "data", "marketplace", "installed");
   }
 
   /**
@@ -381,6 +386,36 @@ export class AutoSkillManager {
         skillPath = await this.generateFromCurated(name);
       }
       if (!skillPath) {
+        // ★ 名字只在 ClawHub registry 上、本地/curated 都没有时，回退到市场安装。
+        //   旧实现直接报「未找到技能」，而 /api/marketplace/install 与
+        //   capability-upgrade 都走 installFromMarketplace——同一名字两条路径结果相反。
+        const skillManagerForRemote = this.registry.resolveService<{
+          installFromMarketplace(name: string): Promise<{ id: string; name: string }>;
+        }>("skillManager");
+        if (skillManagerForRemote) {
+          try {
+            const remoteSkill = await skillManagerForRemote.installFromMarketplace(name);
+            success.push({
+              skillPath: `marketplace:${name}`,
+              skillName: remoteSkill.name,
+              relevance: 1,
+              reason: "从 ClawHub 市场按名字安装",
+              source: "local",
+              skillId: remoteSkill.id,
+            });
+            onProgress?.({
+              phase: "installing",
+              current: i + 1,
+              total,
+              skillName: name,
+              status: "installed",
+              message: `${name} 已从市场安装成功`,
+            });
+            continue;
+          } catch {
+            // 市场也没有该名字 → 落到下面的「未找到技能」
+          }
+        }
         failed.push({ name, reason: `未找到技能 "${name}"` });
         onProgress?.({
           phase: "installing",

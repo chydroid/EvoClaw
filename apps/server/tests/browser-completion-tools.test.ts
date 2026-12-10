@@ -388,6 +388,31 @@ describe("browser_exec", () => {
     expect(out.output).toContain("processed: print(1)");
   });
 
+  it("子进程 env 不含宿主密钥（R28 安全：browser_exec 任意代码不得读 provider/JWT/RPC 令牌）", async () => {
+    // 假 CLI 把可见 env 打到 stdout——脚本若继承 process.env 就会泄露这几项。
+    fs.writeFileSync(path.join(binDir, "browser-use"),
+      '#!/bin/sh\nread -r line\necho "SECRET_VISIBLE:$BROWSER_EXEC_TEST_SECRET"\necho "JWT_VISIBLE:$JWT_SECRET"\necho "PATH_OK:${PATH:+yes}"\necho "BU_NAME:$BU_NAME"\n',
+      { mode: 0o755 });
+    const savedSecret = process.env.BROWSER_EXEC_TEST_SECRET;
+    const savedJwt = process.env.JWT_SECRET;
+    process.env.BROWSER_EXEC_TEST_SECRET = "sk-should-not-leak-123456";
+    process.env.JWT_SECRET = "jwt-should-not-leak-123456";
+    const h = createHarness();
+    try {
+      const out = (await h.byName("browser_exec").handler({ code: "print(1)", session: "probe" })) as Record<string, unknown>;
+      expect(out.success).toBe(true);
+      const text = String(out.output);
+      expect(text).toContain("SECRET_VISIBLE:");
+      expect(text).not.toContain("sk-should-not-leak");
+      expect(text).not.toContain("jwt-should-not-leak");
+      expect(text).toContain("PATH_OK:yes");
+      expect(text).toContain("BU_NAME:probe");
+    } finally {
+      if (savedSecret === undefined) delete process.env.BROWSER_EXEC_TEST_SECRET; else process.env.BROWSER_EXEC_TEST_SECRET = savedSecret;
+      if (savedJwt === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = savedJwt;
+    }
+  });
+
   it("缺 code / 非法 session 名校验", async () => {
     const h = createHarness();
     const noCode = (await h.byName("browser_exec").handler({})) as Record<string, unknown>;

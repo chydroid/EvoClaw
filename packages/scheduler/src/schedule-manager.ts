@@ -194,6 +194,8 @@ export class ScheduleManager {
   private runHistory: TaskRunResult[] = [];
   private handlers: Map<string, (task: ScheduledTask) => Promise<unknown>> = new Map();
   private runningTasks: Set<string> = new Set();
+  /** A5（hermes cron/cancels 语义）：运行中任务的取消请求——taskId → {reason, cancelled} */
+  private cancelRequests = new Map<string, { reason: string; cancelled: boolean; requested: boolean }>();
   private dataDir: string;
   private started = false;
   private failureNudgeThreshold: number;
@@ -414,19 +416,41 @@ export class ScheduleManager {
     if (this.runningTasks.has(task.id)) return;
     // R23A：经解析器（带偏移戳直接 parse、naive 按任务时区）——与 createTask 同源，
     // 即便磁盘上是旧版存下的 naive 值也按 task.timezone 解释，不裸 Date.parse 二次漂移
-    const delay = Math.max(0, resolveOneShotRunAtMs(task.runAt, task.timezone) - Date.now());
-    const timer = setTimeout(() => {
-      this.oneShotTimers.delete(task.id);
-      // R24S：删除/停用竞态守门（S1）——回调出表后 runTask 尚未入 runningTasks
-      // 的窗口内，deleteTask/updateTask(enabled:false) 都合法；已删/停用任务不得再执行。
-      const live = this.tasks.get(task.id);
-      if (!live || !live.enabled) return;
-      // firedRunAt 必须在触发时捕获（task 是活对象；in-flight 期间用户可能已改 runAt）
-      const firedRunAt = task.runAt;
-      void this.runTask(task, "manual").then(() => this.completeOneShot(task, firedRunAt));
-    }, delay);
-    timer.unref?.();
-    this.oneShotTimers.set(task.id, timer);
+    // ★ R28（Node setTimeout 32 位溢出族）：createTask 允许 runAt 距今最多 30 天，
+    //   但 setTimeout delay > 2^31-1ms（~24.85 天）会被截断为 **1ms** —— 26~30 天的
+    //   一次性任务创建成功却立刻触发并被 completeOneShot 消耗，永远不在目标时刻执行。
+    //   复用 CronScheduler 的「分段重挂 + 每段重算剩余」口径（对齐 hermes 按 due 时间扫描，
+    //   不依赖定时器整数宽度）；重算也让中途改 runAt 的任务自动顺延到新时刻。
+    const MAX_TIMER_DELAY = 2_000_000_000; // ~23 天，安全低于 2^31-1
+    const armWithCap = (): void => {
+      const delay = Math.max(0, resolveOneShotRunAtMs(task.runAt!, task.timezone) - Date.now());
+      const capped = Math.min(delay, MAX_TIMER_DELAY);
+      const timer = setTimeout(() => {
+        // 仅当表里仍是本段定时器才继续：并发 updateTask 可能已重挂新定时器。
+        if (this.oneShotTimers.get(task.id) !== timer) return;
+        this.oneShotTimers.delete(task.id);
+        if (capped < delay) {
+          // 尚未到点：重新计算剩余（含中途改 runAt 的情况），继续分段等待。
+          armWithCap();
+          return;
+        }
+        // R24S：删除/停用竞态守门（S1）——回调出表后 runTask 尚未入 runningTasks
+        // 的窗口内，deleteTask/updateTask(enabled:false) 都合法；已删/停用任务不得再执行。
+        const live = this.tasks.get(task.id);
+        if (!live || !live.enabled) return;
+        // 到点时复查 runAt 未被改到未来（分段期间 updateTask 可能重排）
+        if (task.runAt && resolveOneShotRunAtMs(task.runAt, task.timezone) > Date.now()) {
+          armWithCap();
+          return;
+        }
+        // firedRunAt 必须在触发时捕获（task 是活对象；in-flight 期间用户可能已改 runAt）
+        const firedRunAt = task.runAt;
+        void this.runTask(task, "manual").then(() => this.completeOneShot(task, firedRunAt));
+      }, capped);
+      timer.unref?.();
+      this.oneShotTimers.set(task.id, timer);
+    };
+    armWithCap();
   }
 
   /**
@@ -640,7 +664,7 @@ export class ScheduleManager {
   getExecutionHistory(
     taskId?: string,
     limit = 100,
-  ): Array<{ taskId: string; runAt: Date; completedAt?: Date; status: "completed" | "failed" | "missed"; durationMs?: number; error?: string; outputSummary?: string; missedCount?: number }> {
+  ): Array<{ taskId: string; runAt: Date; completedAt?: Date; status: "completed" | "failed" | "missed" | "cancelled"; durationMs?: number; error?: string; outputSummary?: string; missedCount?: number }> {
     if (this.executionStore) {
       try {
         return this.executionStore.query({ taskId, limit });
@@ -691,7 +715,7 @@ export class ScheduleManager {
    * @param statusOverride R24S/S6：非 handler 终态的记账（如配额 skipped tick → "missed" 行），
    *   缺省按 result.success 推导 completed/failed。
    */
-  private recordExecution(taskId: string, result: TaskRunResult, statusOverride?: "missed"): void {
+  private recordExecution(taskId: string, result: TaskRunResult, statusOverride?: "missed" | "cancelled"): void {
     if (!this.executionStore) return;
     try {
       this.executionStore.recordExecution({
@@ -700,7 +724,9 @@ export class ScheduleManager {
         completedAt: new Date(),
         status: statusOverride ?? (result.success ? "completed" : "failed"),
         durationMs: result.duration,
-        error: result.error,
+        // ★ R28：与 tasks.json lastError 同源脱敏——此前台账 error 只截断不脱敏，
+        //   Bearer/sk-* 凭据留在 SQLite 里经 /api/scheduler/executions 泄漏。
+        error: sanitizePersistedError(result.error),
         outputSummary:
           result.output == null
             ? undefined
@@ -711,6 +737,25 @@ export class ScheduleManager {
     } catch (err) {
       process.stderr.write(`[ScheduleManager] executionStore recordExecution failed for "${taskId}": ${err instanceof Error ? err.message : String(err)}\n`);
     }
+  }
+
+  /**
+   * A5（对齐 hermes cronjob action=cancel）：协作式取消**当前正在运行**的一次执行。
+   * - 只认 running 中的任务；无在飞执行 → false（幂等 no-op，不报错）。
+   * - 第一次请求的 reason 生效（first wins）；不触碰排程/启用状态/nextRun。
+   * - 在飞 handler 在下一个检查点（重试前 / handler 完成时）感知 cancelled：
+   *   不 arm 重试、不写失败台账、不增 failureStreak；台账落 cancelled 行。
+   */
+  cancelRunningTask(taskId: string, reason = "operator request"): boolean {
+    if (!this.runningTasks.has(taskId)) return false;
+    const existing = this.cancelRequests.get(taskId);
+    if (!existing) this.cancelRequests.set(taskId, { reason, cancelled: false, requested: true });
+    return true;
+  }
+
+  private isCancelRequested(taskId: string): boolean {
+    const req = this.cancelRequests.get(taskId);
+    return !!req && (req.cancelled || !!req.requested);
   }
 
   async executeTask(taskId: string): Promise<TaskRunResult> {
@@ -1087,6 +1132,7 @@ export class ScheduleManager {
     }
 
     this.runningTasks.add(task.id);
+    this.cancelRequests.delete(task.id);
 
     // P7：派发前持久认领窗口（at-most-once）。同步落盘，崩溃后可据此恢复一次。
     // 手动 run-now 不写认领窗口——它不代表一个「计划发生时刻」，写了会让重启误补跑。
@@ -1104,10 +1150,13 @@ export class ScheduleManager {
     }
 
     let result: TaskRunResult;
+    let cancel: { reason: string; cancelled: boolean; requested: boolean } | undefined;
     try {
       result = await this.runTaskInner(task, trigger === "scheduled");
+      cancel = this.cancelRequests.get(task.id);
     } finally {
       this.runningTasks.delete(task.id);
+      this.cancelRequests.delete(task.id);
       // 正常路径 recordResult 已清除；异常路径在此兜底，避免窗口永久悬挂
       if (task.pendingSlot?.owner === process.pid) {
         task.pendingSlot = undefined;
@@ -1117,7 +1166,7 @@ export class ScheduleManager {
 
     // ③（对标 hermes unreachable_retry）：调度触发（recurring）撞上瞬态网络失败 →
     // arm 5/15/30min 阶梯重试。manual extra_fire 不 arm（测试触发失败不该在后台反复重放）。
-    if (trigger === "scheduled" && !result.success && isTransientRunError(result.error)) {
+    if (trigger === "scheduled" && !result.success && !cancel && isTransientRunError(result.error)) {
       this.armUnreachableRetry(task, result.error);
     }
 
@@ -1148,8 +1197,13 @@ export class ScheduleManager {
         if (attempt > 0) {
           await this.sleep(task.retryDelayMs);
         }
+        // A5：取消请求不打断当前 handler（协作式，与 hermes 一致），
+        // 但绝不开始下一次重试——handler 返回/抛错后在下方统一落 cancelled 终态。
+        if (this.isCancelRequested(task.id)) break;
 
         const output = await handler(task);
+
+        if (this.isCancelRequested(task.id)) break;
 
         const result: TaskRunResult = {
           taskId: task.id,
@@ -1177,6 +1231,7 @@ export class ScheduleManager {
         return result;
       } catch (err) {
         lastError = err instanceof Error ? err : new Error(String(err));
+        if (this.isCancelRequested(task.id)) break;
 
         // R19C：agent 明示失败（[CRON_FAILURE] 判定族，前缀由 cron-agent-verdict 抛出）
         // 是**终局裁决**——agent 已判断任务失败，盲目重跑 3 次只会重复同一失败并
@@ -1200,13 +1255,29 @@ export class ScheduleManager {
       }
     }
 
+    const cancel = this.cancelRequests.get(task.id);
+    if (cancel) cancel.cancelled = true;
     const result: TaskRunResult = {
       taskId: task.id,
       runAt,
       success: false,
       duration: Date.now() - startTime,
-      error: lastError?.message || "Max retries exceeded",
+      error: cancel ? `cancelled: ${cancel.reason}` : (lastError?.message || "Max retries exceeded"),
     };
+
+    // 取消的运行不烧配额/repeat 预算、不增 failureStreak、不发 failed 事件
+    if (cancel) {
+      task.pendingSlot = undefined;
+      task.lastRun = result.runAt;
+      task.updatedAt = new Date();
+      this.recordExecution(task.id, result, "cancelled");
+      await this.eventBus.publish(
+        "scheduler.task_cancelled",
+        { taskId: task.id, name: task.name, reason: cancel.reason, duration: result.duration },
+        "schedule-manager",
+      );
+      return result;
+    }
 
     this.recordResult(task, result, countRepeat);
 

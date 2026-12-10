@@ -4,7 +4,7 @@ import os from "os";
 import crypto from "crypto";
 import { EventBus } from "@evoclaw/core";
 import { AgentModelExecutor, isQuickReplyEligible } from "@evoclaw/agent";
-import { estimateTaskComplexity } from "./protocol-adapter";
+import { estimateTaskComplexity, type ChatDrainDeps } from "./protocol-adapter";
 import { atomicWriteFileSync } from "./atomic-write";
 
 const WEIXIN_API_BASE = "https://ilinkai.weixin.qq.com/";
@@ -719,9 +719,13 @@ export class WeixinPluginAdapter {
   // 跟踪每个用户的 pending permission requests
   private userPendingPermissions: Map<string, Array<{ requestId: string; timestamp: number }>> = new Map();
 
-  constructor(eventBus: EventBus, agentExecutor: AgentModelExecutor) {
+  /** R28：消息边界回投器（由 server 注入，与 web/SSE 共用 drainChatInput 单一真相）。 */
+  private drainChat?: (sessionId: string, message: string) => ChatDrainDeps;
+
+  constructor(eventBus: EventBus, agentExecutor: AgentModelExecutor, drainChat?: (sessionId: string, message: string) => ChatDrainDeps) {
     this.eventBus = eventBus;
     this.agentExecutor = agentExecutor;
+    this.drainChat = drainChat;
   }
 
   /**
@@ -1253,7 +1257,14 @@ export class WeixinPluginAdapter {
       const WEIXIN_CHAT_TIMEOUT = weixinChatTimeoutMs;
       let weixinTimeoutHandle: ReturnType<typeof setTimeout> | undefined;
       let result: Awaited<ReturnType<typeof this.agentExecutor.chat>>;
-      const weixinChatPromise = this.agentExecutor.chat(text, chatContext, onProgress);
+      // ★ R28：Weixin 入口补后台结果回投（旧路径直接 chat → 后台子代理结果
+      // 永远停在队列里，父会话收不到）。未注入时保持旧行为（单测兼容）。
+      const weixinSessionId = String(chatContext.sessionId || "web-ui");
+      const drained = this.drainChat?.(weixinSessionId, text);
+      const runChat = () => this.agentExecutor.chat(drained?.input ?? text, chatContext, onProgress);
+      const weixinChatPromise = drained?.withSession
+        ? Promise.resolve(drained.withSession(weixinSessionId, runChat))
+        : runChat();
       weixinChatPromise.catch(() => {}); // 防止超时后 unhandledRejection
       try {
         result = await Promise.race([

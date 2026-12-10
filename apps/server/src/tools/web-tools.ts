@@ -12,6 +12,7 @@ import { fetchJsonFromUrl } from "./browser-tools";
 import { truncateWebText, buildTruncationFooter, storeWebText, stripInlineImages } from "./web-fetch-truncate";
 import { SearchMemo, ExtractCache, resolveWebCacheConfig, defaultExtractCacheDir, buildSearchMemoKey } from "./web-result-cache";
 import { WebSearchRegistry, resolveSearchBackendConfig } from "./web-search-registry";
+import { extractPdfText } from "./web-pdf";
 // scrapling_fetch 合并进 web_fetch(action=stealth)；其脚本执行辅助函数复用 shell-media-tools 的实现
 import { findPythonPaths, runPythonScriptAsync } from "./shell-media-tools";
 
@@ -450,6 +451,11 @@ export function registerWebTools(
   const handleWebFetch = async (params: Record<string, unknown>) => {
     const url = String(params.url || "");
     const format = String(params.format || "text");
+    // maxLength 必须真正生效：旧实现把它写进 schema 却硬编码 5000，
+    // 模型请求长文（如 maxLength=100000）仍被 5000 截断且无任何提示。
+    // 与旧 handleFetchNodePage 同一钳制语义：正数生效，非法/缺省回退 5000。
+    const maxLengthRaw = Number(params.maxLength);
+    const maxLength = Math.max(1, Number.isFinite(maxLengthRaw) && maxLengthRaw > 0 ? maxLengthRaw : 5000);
     let parsedUrl: URL;
     try {
       parsedUrl = new URL(url);
@@ -469,7 +475,7 @@ export function registerWebTools(
     if (extractCache && format !== "json") {
       const cached = extractCache.get(url);
       if (cached) {
-        const rendered = renderFetchedText(cached.text, cached.url || url, 5000);
+        const rendered = renderFetchedText(cached.text, cached.url || url, maxLength);
         return {
           url: cached.url || url,
           title: cached.title || url,
@@ -549,23 +555,48 @@ export function registerWebTools(
         }
       }
 
-      const text = await finalResponse.text();
+      // A2：PDF 直达——旧实现把二进制 PDF 当 HTML 剥标签，得到一堆乱码。
+      // 识别 Content-Type 或 %PDF- 魔数，走可选 pdfjs 提取文本；不可用时明确报错。
+      const contentType = finalResponse.headers.get("content-type") || "";
+      let rawText: string;
+      if (contentType.includes("application/pdf")) {
+        clearTimeout(timeout);
+        try {
+          rawText = await extractPdfText(Buffer.from(await finalResponse.arrayBuffer()), maxLength);
+        } catch (err) {
+          return { success: false, error: `PDF 提取失败: ${err instanceof Error ? err.message : String(err)}`, url: redirectUrl };
+        }
+      } else {
+        const bodyText = await finalResponse.text();
+        if (bodyText.startsWith("%PDF-")) {
+          clearTimeout(timeout);
+          try {
+            rawText = await extractPdfText(Buffer.from(bodyText, "latin1"), maxLength);
+          } catch (err) {
+            return { success: false, error: `PDF 提取失败: ${err instanceof Error ? err.message : String(err)}`, url: redirectUrl };
+          }
+        } else {
+          rawText = bodyText;
+        }
+      }
       clearTimeout(timeout);
       if (format === "html") {
-        return { url: redirectUrl, status: finalResponse.status, html: text.slice(0, 8000), length: text.length };
+        return { url: redirectUrl, status: finalResponse.status, html: rawText.slice(0, 8000), length: rawText.length };
       }
 
       // Extract readable text from HTML with full entity decoding
-      const plainText = decodeHtmlEntities(
-        text.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "")
+      const plainText = format === "text" && contentType.includes("application/pdf")
+        ? rawText
+        : decodeHtmlEntities(
+        rawText.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "")
           .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "")
           .replace(/<[^>]+>/g, " ")
       ).replace(/\s+/g, " ").trim();
 
-      const titleMatch = text.match(/<title[^>]*>([^<]*)<\/title>/i);
+      const titleMatch = rawText.match(/<title[^>]*>([^<]*)<\/title>/i);
       const pageTitle = titleMatch ? titleMatch[1].trim() : redirectUrl;
-      // 大页截断 + 全文落盘 + 回读指引（对标 hermes web_tools_truncate.py，默认预算 5000 不变）
-      const rendered = renderFetchedText(plainText, redirectUrl, 5000);
+      // 大页截断 + 全文落盘 + 回读指引（对标 hermes web_tools_truncate.py，默认预算 5000）
+      const rendered = renderFetchedText(plainText, redirectUrl, maxLength);
       // 抓取缓存（opt-in）：仅成功抓取后写入；命中路径在 SSRF 校验之后（见函数开头）
       extractCache?.set(redirectUrl, { title: pageTitle, text: plainText });
       return {
@@ -579,6 +610,52 @@ export function registerWebTools(
       return { success: false, error: err.name === "AbortError" ? "Request timed out" : (err.message || String(err)), url };
     } finally { clearTimeout(timeout); }
   } catch (err: any) { return { success: false, error: err.message || String(err), url }; }
+  };
+
+  /**
+   * A2（hermes web_extract）：一次最多 5 个 URL 的批量抓取。
+   *
+   * 复用 handleWebFetch 的全部安全/渲染管线（SSRF → 重定向逐跳校验 →
+   * 截断 + 全文落盘 + file_read 回读指引）；单条失败不影响其他条目，
+   * 结果保持输入顺序，形如 hermes 的 {results:[{url,title,content,error}]}。
+   */
+  const handleWebExtract = async (params: Record<string, unknown>) => {
+    const rawUrls = params.urls;
+    const list = Array.isArray(rawUrls)
+      ? rawUrls
+      : typeof rawUrls === "string" ? rawUrls.split(/[\s,，]+/).filter(Boolean) : [];
+    if (list.length === 0) {
+      return { success: false, error: "urls is required (array of up to 5 URLs)" };
+    }
+    const charLimitRaw = Number(params.char_limit);
+    const charLimit = Math.max(2000, Math.min(500000, Number.isFinite(charLimitRaw) && charLimitRaw > 0 ? charLimitRaw : 15000));
+    const urls = list.slice(0, 5).map((u) => {
+      if (typeof u === "object" && u !== null) {
+        const obj = u as Record<string, unknown>;
+        return String(obj.url ?? obj.href ?? "");
+      }
+      return String(u);
+    });
+    const results = await Promise.all(urls.map(async (url) => {
+      const entry: Record<string, unknown> = { url, title: "", content: "" };
+      try {
+        const fetched = await handleWebFetch({ url, format: params.format || "text", maxLength: charLimit });
+        const record = fetched as Record<string, unknown>;
+        if (record.success === false) {
+          entry.error = String(record.error ?? "fetch failed");
+        } else {
+          entry.title = record.title ?? url;
+          entry.content = record.text ?? "";
+        }
+      } catch (err) {
+        entry.error = err instanceof Error ? err.message : String(err);
+      }
+      return entry;
+    }));
+    const anyOk = results.some((r) => !("error" in r));
+    return anyOk
+      ? { success: true, results }
+      : { success: false, error: "Content was inaccessible or not found", results };
   };
 
   /** 原 fetch_node_page */
@@ -807,15 +884,18 @@ except Exception as e:
         "actions: " +
         "fetch（默认，抓取 URL 并提取可读文本，format 支持 text/html/json；手动跟随重定向且每跳重新做 SSRF 校验） / " +
         "stealth（用 Scrapling StealthyFetcher 抓取，可绕过 Cloudflare 等反爬；selector 提取指定内容，extractLinks 提取链接） / " +
-        "json（抓取 API 端点的 JSON 数据，优先走浏览器后端并带浏览器 cookie，后端不可用时退化为匿名请求）",
+        "json（抓取 API 端点的 JSON 数据，优先走浏览器后端并带浏览器 cookie，后端不可用时退化为匿名请求） / " +
+        "extract（对标 hermes web_extract：一次最多 5 个 URL 批量抓取，逐页截断+落盘回读；PDF 直连提取文本）",
       parameters: {
         action: {
           type: "string",
-          description: "抓取操作类型：fetch（默认）/ stealth / json",
+          description: "抓取操作类型：fetch（默认）/ stealth / json / extract",
           required: false, default: "fetch",
-          enum: ["fetch", "stealth", "json"],
+          enum: ["fetch", "stealth", "json", "extract"],
         },
-        url: { type: "string", description: "要抓取的 URL（fetch / stealth / json 使用）", required: true },
+        url: { type: "string", description: "要抓取的 URL（fetch / stealth / json 使用；extract 改用 urls）", required: false },
+        urls: { type: "array", items: { type: "string" }, description: "批量 URL（extract 使用，最多取前 5 个）", required: false },
+        char_limit: { type: "number", description: "extract 每页字符预算（默认 15000，范围 2000–500000）", required: false },
         format: { type: "string", description: "响应格式：'text'（纯文本）、'html'（原始 HTML）、'json'（解析后的 JSON）；默认 'text'（fetch 使用）", required: false },
         selector: { type: "string", description: "可选 CSS 选择器，提取指定内容（stealth 使用）", required: false },
         extractLinks: { type: "string", description: "设为 'true' 提取页面全部链接（stealth 使用）", required: false },
@@ -828,7 +908,8 @@ except Exception as e:
       if (action === "fetch") return await handleWebFetch(params);
       if (action === "stealth") return await handleScraplingFetch(params);
       if (action === "json") return await handleBrowserFetchJson(params);
-      return { success: false, error: `未知 web_fetch action: ${action}（仅支持 fetch / stealth / json）` };
+      if (action === "extract") return await handleWebExtract(params);
+      return { success: false, error: `未知 web_fetch action: ${action}（仅支持 fetch / stealth / json / extract）` };
     }
   );
 

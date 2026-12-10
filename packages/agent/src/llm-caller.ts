@@ -1457,6 +1457,12 @@ export interface LLMCallerDeps {
    * 由 AgentModelExecutor 装配（其 _currentAgentBySession 已持有该映射）。
    */
   agentIdForSession?: (sessionId: string) => string;
+  /**
+   * R28：按 agent 解析工具策略的单一判定面（AgentRouter 的 toolPolicy +
+   * ToolPolicyManager 的命名策略）。由 executor 从注册表动态解析，避免
+   * llm-caller 与 security 形成模块级环；未提供时保持旧行为（不裁剪）。
+   */
+  isToolAllowedForAgent?: (agentId: string, toolName: string) => boolean;
 }
 
 // ── Helper: tool cache ──
@@ -3231,6 +3237,8 @@ export function buildOpenAITools(
   baseTools?: Set<string> | null,
   /** 出参：本轮激活结果（会话调用方回写 Map，下一轮作为 baseTools 传入）。 */
   out?: { activeTools?: Set<string> },
+  /** R28：agent 工具策略判定（同一谓词亦用于执行期门禁）。 */
+  isToolAllowed?: (toolName: string) => boolean,
 ): OpenAIToolEntry[] {
   // Determine which tool groups to include based on the user message.
   // Core group is always included. Other groups are included if the
@@ -3295,6 +3303,11 @@ export function buildOpenAITools(
   //   档 3  本轮新激活的组（排最后 → 前缀只增不改）
   const selected = Array.from(registeredTools.values())
     .filter((t) => {
+      // ── 0. R28 agent 工具策略：策略禁止的工具连定义都不下发给模型 ──
+      // 只裁剪 tools[]（请求体末尾），不动 messages 缓存前缀；执行期同一
+      // 谓词再次兜底（模型仍可能从历史记忆里发起被禁工具）。
+      if (isToolAllowed && !isToolAllowed(t.definition.name)) return false;
+
       // ── 1. 可用性门禁（最高优先级）：check_fn 判定不可用的服务一律不下发 ──
       // Service-gated tools: skip tools whose check_fn returns false.
       // Inspired by hermes-agent registry.get_definitions() — unavailable
@@ -6013,7 +6026,18 @@ if (deps.contextPruningManager && !prunerNoop) {
       //   工具数无意义波动。与创造性任务检测（4540 行）策略一致。
       const baseTools = sessionId ? deps.toolGroupStore?.get(sessionId) : undefined;
       const activeOut: { activeTools?: Set<string> } = {};
-      let tools = buildOpenAITools(deps.registeredTools, rawMessage, deps.checkFnEvaluator, baseTools, activeOut);
+      // R28：会话所属 agent 的策略在 tools[] 装配与执行期共用同一解析器；
+      // 按 sessionId 动态解析，不钉死在 deps 缓存构建时刻。
+      const policyAgentId = deps.agentIdForSession?.(sessionId) ?? "default";
+      const toolPolicyAllowed = (toolName: string): boolean => {
+        if (!deps.isToolAllowedForAgent) return true;
+        try {
+          return deps.isToolAllowedForAgent(policyAgentId, toolName);
+        } catch {
+          return false; // fail-closed：策略求值异常时不得下发
+        }
+      };
+      let tools = buildOpenAITools(deps.registeredTools, rawMessage, deps.checkFnEvaluator, baseTools, activeOut, toolPolicyAllowed);
       if (sessionId && deps.toolGroupStore && activeOut.activeTools) {
         deps.toolGroupStore.set(sessionId, activeOut.activeTools);
       }
@@ -8148,6 +8172,22 @@ if (deps.contextPruningManager && !prunerNoop) {
             );
             toolName = resolvedToolName;
           }
+          // ★ R28：执行期策略兜底。tools[] 已在装配期按 agent 策略裁剪，但
+          // 模型仍可能从历史记忆/别名改写后发起被禁工具；必须在 handler 之前
+          // fail-closed 拒绝。与装配期共用 deps.isToolAllowedForAgent 单一谓词。
+          if (!toolPolicyAllowed(toolName)) {
+            noteToolRefusal(toolName);
+            const refusalContent = JSON.stringify({
+              success: false,
+              error: "tool_policy_denied",
+              retryable: false,
+              reason: `Tool "${toolName}" is not allowed for agent "${policyAgentId}"`,
+            });
+            process.stderr.write(`[LLMCaller] Agent tool policy denied ${toolName} for ${policyAgentId}\n`);
+            trace.addToolResult(toolName, refusalContent, { round: round + 1, ok: false });
+            return { role: "tool", tool_call_id: tc.id, name: toolName, content: refusalContent };
+          }
+
           const toolEntry = deps.registeredTools.get(toolName);
 
           taskStatusTracker.set(sessionId, "tool_calling", `正在执行: ${toolName}...`, 50 + Math.floor((toolCalls.indexOf(tc) / toolCalls.length) * 20));

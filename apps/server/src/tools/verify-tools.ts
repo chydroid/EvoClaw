@@ -96,9 +96,22 @@ export function registerVerifyTools(
       // ── 解析阶段 ──
       const phasesParam = params.phases ? String(params.phases) : "";
       const allPhases = ["bootstrap", "build", "test", "start"];
-      const selectedPhases = phasesParam.trim()
-        ? phasesParam.split(",").map((p) => p.trim()).filter((p) => allPhases.includes(p))
-        : allPhases;
+      let selectedPhases: string[];
+      if (phasesParam.trim()) {
+        const requested = phasesParam.split(",").map((p) => p.trim()).filter(Boolean);
+        // ★ 未知 phase 名不得静默丢弃：拼错（如 "type-check"）时若仍继续跑剩余阶段，
+        //   会把「少跑一遍」伪装成「验证通过」。有错就明确报错。
+        const unknown = requested.filter((p) => !allPhases.includes(p));
+        if (unknown.length > 0) {
+          return {
+            success: false,
+            error: `Unknown phase(s): ${unknown.join(", ")}. Valid phases: ${allPhases.join(", ")}`,
+          };
+        }
+        selectedPhases = requested;
+      } else {
+        selectedPhases = allPhases;
+      }
 
       // ── 端口覆盖 ──
       const portOverride = params.port ? parseInt(String(params.port), 10) : undefined;

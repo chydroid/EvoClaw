@@ -15,7 +15,7 @@ import type {
   PoisoningScanResult,
 } from "@evoclaw/security";
 import { AuthProvider } from "./auth-provider";
-import { ProtocolAdapter } from "./protocol-adapter";
+import { ProtocolAdapter, drainChatInput } from "./protocol-adapter";
 import { MCPGateway } from "./mcp-gateway";
 import { MCPClientManager } from "./mcp-client-manager";
 import { createOAuthManager, type McpOAuthManager } from "./mcp-oauth-manager";
@@ -540,7 +540,16 @@ export class GatewayServer {
       }
       const ctx: Record<string, unknown> = {};
       if (params.sessionId) ctx.sessionId = params.sessionId;
-      const result = await agentExecutor.chat(message, ctx);
+      // ★ R28：WS `agent` 入口补齐后台结果回投（R27 只修了 HTTP/SSE）。
+      // 与 web/SSE 共用 drainChatInput 单一真相：先取走后台子代理/进程结果
+      // 前置到消息，再用 delegateEngine.withSession 包住 chat 让后台回投到正确父会话。
+      const sessionId = String(params.sessionId || "web-ui");
+      ctx.sessionId = sessionId;
+      const drained = drainChatInput(this.registry, sessionId, message);
+      const run = () => agentExecutor.chat(drained.input, ctx);
+      const result = await (drained.withSession
+        ? drained.withSession(sessionId, run)
+        : run());
       return { response: result.reply };
     });
 

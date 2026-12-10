@@ -5,6 +5,10 @@ export { registerBrowserTools } from "./browser-tools";
 export { registerBrowserCompletionTools } from "./browser-completion-tools";
 export type { BrowserCompletionToolDeps } from "./browser-completion-tools";
 export { registerWebTools } from "./web-tools";
+// Discord 管理工具（A4 hermes 对齐；token-gated）
+export { registerDiscordTools, checkDiscordRequirements, resolveDiscordToken } from "./discord-tools";
+// X Search（A3 hermes 对齐；XAI_API_KEY-gated）
+export { registerXSearchTools, checkXSearchRequirements, executeXSearch } from "./x-search-tools";
 export { registerEmailTools } from "./email-tools";
 export { registerSchedulerTools } from "./scheduler-tools";
 export { registerShellMediaTools } from "./shell-media-tools";

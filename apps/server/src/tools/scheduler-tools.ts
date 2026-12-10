@@ -469,6 +469,25 @@ export function registerSchedulerTools(
     if (params.runAt !== undefined && params.runAt !== "") {
       updates.runAt = String(params.runAt);
     }
+    // ★ R28（对标 hermes cronjob_tools.py update 分支）：update 同样接受自然语言
+    //   schedule。旧实现 schema 暴露了 schedule 却只在 create 解析，模型按语义传
+    //   「改成每周三上午9点」→ 返回 success 但实际排程没变，静默错排。
+    //   与 create 同源解析，显式原语（cronExpression/runAt）优先；解析失败 fail-closed。
+    const scheduleRaw = params.schedule;
+    if (scheduleRaw !== undefined && scheduleRaw !== "" && !updates.cronExpression && !updates.runAt) {
+      const parsed = parseNlSchedule(String(scheduleRaw), Date.now());
+      if (!parsed.ok) {
+        return { success: false, error: `schedule 解析失败：${parsed.error}。请原样传自然语言 schedule，或服务端直给 cronExpression/runAt。` };
+      }
+      const p = parsed.parsed;
+      if (p.kind === "cron" || p.kind === "interval") {
+        updates.cronExpression = p.cronExpression;
+      } else if (p.kind === "once") {
+        updates.runAt = new Date(Date.now() + p.delayMs).toISOString();
+      } else {
+        updates.runAt = p.runAtIso;
+      }
+    }
     // R25（对标 hermes repeat）：repeatCount 更新门——改动即重置计数（重新排程语义）；
     // 一次性任务（runAt）天然一次，忽略该参数
     if (params.repeatCount !== undefined && params.repeatCount !== "") {
@@ -542,6 +561,17 @@ export function registerSchedulerTools(
     }
   };
 
+  /** A5（hermes cronjob action=cancel）：取消指定任务当前在飞的一次执行 */
+  const handleSchedulerCancel = async (params: Record<string, unknown>) => {
+    const taskId = String(params.taskId || "").trim();
+    if (!taskId) return { success: false, error: "taskId is required (action=cancel)" };
+    const reason = String(params.reason || "operator request").slice(0, 500);
+    const ok = sched.cancelRunningTask(taskId, reason);
+    return ok
+      ? { success: true, taskId, cancelled: true, note: "Cancellation requested; the run will stop at its next checkpoint. Schedule and nextRun are untouched." }
+      : { success: true, taskId, cancelled: false, note: "No running execution for this task (idempotent no-op)." };
+  };
+
   /** 原 scheduler_history */
   const handleSchedulerHistory = async (params: Record<string, unknown>) => {
     const taskId = String(params.taskId || "");
@@ -604,24 +634,25 @@ export function registerSchedulerTools(
         "actions: " +
         "create（创建定时任务，必填 name；周期任务给 cronExpression；一次性/相对延迟任务给 delayMs（「20 秒后」= 20000）或 runAt（ISO 时间戳），到点触发一次后自动停用；★ 自然语言 schedule（把用户原话原样传入，服务端解析，**不要手算时间戳/cron**）：「每周一上午9点」「30分钟后」「明天上午9点半」「in 30m」「0 9 * * *」；repeatCount 限制周期任务最大运行次数（缺省 = 不限）；handlerType: email_check, report_generate, browser_action, system_cleanup, custom, shell, agent_prompt；For shell handler, handlerConfig should be {\"command\":\"pnpm test\",\"cwd\":\"/path\",\"timeout\":60000}；For agent_prompt handler（定时起新 agent 会话跑自然语言任务）, handlerConfig should be {\"prompt\":\"开发一个简单的网页模板\"}；agent_prompt 可加 monitor 源 {\"monitorScript\":\"...\"} 或 {\"monitorUrl\":\"https://...\"}——每 tick 先跑源，输出不变则静默抑制 agent run，变了才注入 diff 触发；shell/monitorScript 任务会做危险命令黑名单拦截与告警）； " +
         "list（默认，列出所有定时任务及统计）； " +
-        "update（更新任务：enabled 开关、cronExpression、runAt、repeatCount（改动即重置计数；一次性任务忽略）、handlerConfig；shell 任务更新时重新检查危险命令）； " +
+        "update（更新任务：enabled 开关、schedule（自然语言，服务端解析）、cronExpression、runAt、repeatCount（改动即重置计数；一次性任务忽略）、handlerConfig；shell 任务更新时重新检查危险命令）； " +
         "delete（删除任务，区分任务不存在与删除成功）； " +
         "execute（立即执行指定任务）； " +
+        "cancel（取消指定任务当前在飞的一次执行，协作式：不杀进程、不动排程/nextRun；无在飞执行时幂等 no-op）； " +
         "history（查看执行历史，可按 taskId 过滤，limit 默认 20）； " +
         "recall_runs（召回指定 job 的最近 N 次运行结果，用于运行间学习继承经验）； " +
         "retry_dlq（死信队列批量重试：并发上限、指数退避、失败隔离，返回统计）。",
       parameters: {
         action: {
           type: "string",
-          description: "要执行的定时任务操作。action to perform: create / list (default) / update / delete / execute / history / recall_runs / retry_dlq",
-          enum: ["create", "list", "update", "delete", "execute", "history", "recall_runs", "retry_dlq"],
+          description: "要执行的定时任务操作。action to perform: create / list (default) / update / delete / execute / cancel / history / recall_runs / retry_dlq",
+          enum: ["create", "list", "update", "delete", "execute", "cancel", "history", "recall_runs", "retry_dlq"],
           required: false, default: "list",
         },
         name: { type: "string", description: "Task name（create 用，必填）", required: false },
         cronExpression: { type: "string", description: "周期任务的 cron expression (e.g. '0 9 * * *')。给了自然语言 schedule（服务端解析）或一次性任务（delayMs/runAt）时省略。（create / update 用）", required: false },
         schedule: {
           type: "string",
-          description: "★ R25 自然语言 schedule（create 用，对标 hermes parse_schedule）：把用户原话原样传入，服务端解析成调度原语——**不要手算 ISO 时间戳或 cron 表达式**。支持形态：周期间隔「30分钟」/「every 2h」/「2h」；一次性延迟「30分钟后」/「in 30m」（elapsed 语义，服务端算时刻）；周期日/时刻「每周一上午9点」/「every monday 9am」/「工作日9点」；cron「0 9 * * *」原样；一次性定点「明天上午9点半」/ ISO 时间戳（naive 按任务时区读）。给了 schedule 即无需 cronExpression/delayMs/runAt。",
+          description: "★ 自然语言 schedule（create / update 用，对标 hermes parse_schedule）：把用户原话原样传入，服务端解析成调度原语——**不要手算 ISO 时间戳或 cron 表达式**。支持形态：周期间隔「30分钟」/「every 2h」/「2h」；一次性延迟「30分钟后」/「in 30m」（elapsed 语义，服务端算时刻）；周期日/时刻「每周一上午9点」/「every monday 9am」/「工作日9点」；cron「0 9 * * *」原样；一次性定点「明天上午9点半」/ ISO 时间戳（naive 按任务时区读）。给了 schedule 即无需 cronExpression/delayMs/runAt；update 时显式 cronExpression/runAt 优先于 schedule。",
           required: false,
         },
         repeatCount: {
@@ -642,7 +673,8 @@ export function registerSchedulerTools(
         description: { type: "string", description: "Task description（create 用）", required: false },
         handlerType: { type: "string", description: "Handler type: email_check, report_generate, browser_action, system_cleanup, custom, shell, agent_prompt. shell={\"command\":...}; agent_prompt={\"prompt\":\"自然语言指令\"} 到点起独立 agent 会话执行（新建会话+跑任务的正路）（create 用）", required: false },
         handlerConfig: { type: "string", description: "JSON config for handler（create / update 用）", required: false },
-        taskId: { type: "string", description: "Task ID（update / delete / execute / history / recall_runs 用）", required: false },
+        taskId: { type: "string", description: "Task ID（update / delete / execute / cancel / history / recall_runs 用）", required: false },
+        reason: { type: "string", description: "Cancellation reason（cancel 用，first request wins）", required: false },
         enabled: { type: "string", description: "Enable (true) or disable (false)（update 用）", required: false },
         catchUp: {
           type: "boolean",
@@ -670,10 +702,11 @@ export function registerSchedulerTools(
       if (action === "update") return await handleSchedulerUpdate(params);
       if (action === "delete") return await handleSchedulerDelete(params);
       if (action === "execute") return await handleSchedulerExecute(params);
+      if (action === "cancel") return await handleSchedulerCancel(params);
       if (action === "history") return await handleSchedulerHistory(params);
       if (action === "recall_runs") return await handleSchedulerRecallRuns(params);
       if (action === "retry_dlq") return await handleSchedulerRetryDlq(params);
-      return { success: false, error: `未知 scheduler action: ${action}（仅支持 create / list / update / delete / execute / history / recall_runs / retry_dlq）` };
+      return { success: false, error: `未知 scheduler action: ${action}（仅支持 create / list / update / delete / execute / cancel / history / recall_runs / retry_dlq）` };
     }
   );
 }

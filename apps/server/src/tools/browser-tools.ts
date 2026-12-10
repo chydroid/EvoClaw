@@ -323,6 +323,7 @@ export function registerBrowserTools(
       parameters: {
         action: { type: "string", description: "Action: list, new, switch, or close", required: false, default: "list", enum: ["list", "new", "switch", "close"] },
         tabId: { type: "string", description: "Tab ID for switch/close actions", required: false },
+        url: { type: "string", description: "URL to open in the new tab（action=new 使用；省略则打开 about:blank）", required: false },
       },
     },
     async (params: Record<string, unknown>) => {
@@ -348,9 +349,12 @@ export function registerBrowserTools(
         if (sessionInfo && sessionInfo.tabCount >= MAX_TABS_PER_SESSION) {
           return { success: false, error: `Maximum tab limit (${MAX_TABS_PER_SESSION}) reached. Close an existing tab before opening a new one.`, tabCount: sessionInfo.tabCount };
         }
-        const newTabId = await pwBrowser.newTab(tabId || undefined);
+        // ★ 修复：newTab(url?) 形参是 URL，旧实现误把 tabId（`tab-uuid`）当 URL 传入，
+        //   assertSafeUrl 必然拒绝且 schema 根本没有 url 参数 → 新标签只能开 about:blank。
+        const newTabUrl = String(params.url || "");
+        const newTabId = await pwBrowser.newTab(newTabUrl || undefined);
         if (sessionInfo) sessionInfo.tabCount++;
-        return { success: true, action: "new", tabId: newTabId };
+        return { success: true, action: "new", tabId: newTabId, url: newTabUrl || "about:blank" };
       }
       if (action === "switch") {
         if (!tabId) return { success: false, error: "tabId is required for switch" };
@@ -520,8 +524,16 @@ export function registerBrowserTools(
   const handleBrowserClick = async (params: Record<string, unknown>) => {
     touchBrowserSession();
     const selector = String(params.selector || "");
-    await pwBrowser.click(selector);
-    return { success: true, selector };
+    // 与 hover/check/select 兄弟 handler 一致：缺 selector 必须结构化报错，
+    // 否则 pwBrowser.click("") 的异常以 unhandled rejection 逸出。
+    if (!selector) return { success: false, error: "CSS selector is required" };
+    try {
+      await pwBrowser.click(selector);
+      return { success: true, selector };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { success: false, error: `Click failed: ${msg}`, selector };
+    }
   };
 
   /** 原 browser_click_by_index */

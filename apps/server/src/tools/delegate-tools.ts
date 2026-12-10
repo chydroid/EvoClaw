@@ -29,10 +29,17 @@ function strParam(v: unknown): string | undefined {
   return typeof v === "string" && v.trim() ? v : undefined;
 }
 
-/** 把模型传入的 tasks[] 规范化为引擎输入（未知字段忽略） */
+/** Hermes _MAX_TASK_IMAGES：单任务透传给子代理的图片上限 */
+const MAX_TASK_IMAGES = 8;
+
+/**
+ * 把模型传入的 tasks[] 规范化为引擎输入（未知字段忽略）。
+ * images 对齐 Hermes _normalize_task_images：标量字符串包装为单元素数组；
+ * 非字符串/空串/超上限一律**整批失败**（派发前拒绝，不让任务半途才炸）。
+ */
 function normalizeTasks(raw: unknown): { items: DelegateTaskItem[]; error?: string } {
   if (!Array.isArray(raw)) {
-    return { items: [], error: "tasks must be an array of {goal, context?, output_schema?}" };
+    return { items: [], error: "tasks must be an array of {goal, context?, output_schema?, images?, group?}" };
   }
   const items: DelegateTaskItem[] = [];
   for (let i = 0; i < raw.length; i++) {
@@ -40,12 +47,31 @@ function normalizeTasks(raw: unknown): { items: DelegateTaskItem[]; error?: stri
     if (!t || typeof t !== "object") {
       return { items: [], error: `tasks[${i}] must be an object with a "goal"` };
     }
-    const goal = (t as Record<string, unknown>)["goal"];
+    const entry = t as Record<string, unknown>;
+    const goal = entry["goal"];
     if (typeof goal !== "string" || !goal.trim()) {
       return { items: [], error: `tasks[${i}].goal is required and must be a non-empty string` };
     }
-    const context = (t as Record<string, unknown>)["context"];
-    const outputSchema = (t as Record<string, unknown>)["output_schema"];
+    const context = entry["context"];
+    const outputSchema = entry["output_schema"];
+    const group = entry["group"];
+    let images: string[] | undefined;
+    if (entry["images"] !== undefined && entry["images"] !== null) {
+      const rawImages = typeof entry["images"] === "string" ? [entry["images"]] : entry["images"];
+      if (!Array.isArray(rawImages)) {
+        return { items: [], error: `tasks[${i}].images must be an array of image paths/URLs (max ${MAX_TASK_IMAGES})` };
+      }
+      images = [];
+      for (const img of rawImages) {
+        if (typeof img !== "string" || !img.trim()) {
+          return { items: [], error: `tasks[${i}].images entries must be non-empty strings` };
+        }
+        images.push(img.trim());
+      }
+      if (images.length > MAX_TASK_IMAGES) {
+        return { items: [], error: `tasks[${i}] has ${images.length} images; the per-task limit is ${MAX_TASK_IMAGES}` };
+      }
+    }
     items.push({
       goal,
       context: typeof context === "string" ? context : undefined,
@@ -53,6 +79,8 @@ function normalizeTasks(raw: unknown): { items: DelegateTaskItem[]; error?: stri
         outputSchema && typeof outputSchema === "object" && !Array.isArray(outputSchema)
           ? (outputSchema as Record<string, unknown>)
           : undefined,
+      images,
+      group: typeof group === "string" && group.trim() ? group.trim() : undefined,
     });
   }
   if (items.length === 0) {
@@ -134,6 +162,22 @@ export function registerDelegateTools(deps: DelegateToolDeps): void {
                     "schema_valid, plus schema_errors on failure — the child's raw text is still returned " +
                     "as summary, never discarded). Keep it forgiving — require only fields you will read.",
                 },
+                images: {
+                  type: "array",
+                  items: { type: "string" },
+                  description:
+                    "Images this child must SEE (max 8): local file paths, http(s) or data: URLs — e.g. a " +
+                    "screenshot the user sent, a design mock, a chart. Vision-capable children receive the " +
+                    "pixels on their first turn; non-vision children get path hints for vision_analyze. Text " +
+                    "files do NOT belong here — put paths in 'context' instead.",
+                },
+                group: {
+                  type: "string",
+                  description:
+                    "Result-delivery bucket. Tasks sharing a group return together in ONE message once all of " +
+                    "them finish; a task with its own group returns alone when it finishes. Does not order " +
+                    "execution; if B needs A's output, dispatch B after A returns.",
+                },
               },
               required: ["goal"],
             },
@@ -146,7 +190,9 @@ export function registerDelegateTools(deps: DelegateToolDeps): void {
               "Default 'spawn'. Live control of running children: 'list' = ids/goals/status; " +
               "'steer' = queue course-correction text into one child (subagent_id + message) without stopping it; " +
               "'stop' = end one child early (subagent_id; partial result still returns). " +
-              "Control actions return immediately; goal/tasks are ignored unless spawning.",
+              "Control actions return immediately; goal/tasks are ignored unless spawning. " +
+              "Background results are grouped: tasks sharing `group` re-enter together once all finish; " +
+              "tasks with no group (or their own) re-enter individually.",
           },
           subagent_id: {
             type: "string",
@@ -166,6 +212,9 @@ export function registerDelegateTools(deps: DelegateToolDeps): void {
               "Default false. When true (top-level spawn only), dispatch without waiting; " +
               "child results re-enter as a new message when they finish.",
           },
+          // 单 task 遗留 goal 形态的 images/group（Hermes 顶层 images 仅单任务生效）
+          images: { type: "array", items: { type: "string" }, required: false, description: "Legacy single-goal form: images for the one child (max 8)." },
+          group: { type: "string", required: false, description: "Legacy single-goal form: result-delivery bucket." },
         },
         required: [],
       },
@@ -209,17 +258,16 @@ export function registerDelegateTools(deps: DelegateToolDeps): void {
         }
         items = normalized.items;
       } else if (typeof params.goal === "string") {
-        // 遗留单 goal 形态：包装成单条 batch（Hermes 语义）
-        items = [
-          {
-            goal: params.goal,
-            context: typeof params.context === "string" ? params.context : undefined,
-            output_schema:
-              params.output_schema && typeof params.output_schema === "object" && !Array.isArray(params.output_schema)
-                ? (params.output_schema as Record<string, unknown>)
-                : undefined,
-          },
-        ];
+        // 遗留单 goal 形态：包装成单条 batch（Hermes 语义；images 同单任务语义）
+        const legacy = normalizeTasks([{
+          goal: params.goal,
+          context: params.context,
+          output_schema: params.output_schema,
+          images: params.images,
+          group: params.group,
+        }]);
+        if (legacy.error) return JSON.stringify({ success: false, error: legacy.error });
+        items = legacy.items;
       } else {
         return JSON.stringify({
           success: false,

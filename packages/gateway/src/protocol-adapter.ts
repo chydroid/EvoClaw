@@ -761,6 +761,7 @@ export function drainChatInput(
             sessionId: e.sessionId,
             type: e.type,
             exitCode: e.exitCode,
+            match: e.match,
             output: e.output,
             command: (processRegistry.get(e.sessionId)?.command ?? "").slice(0, 120) || undefined,
           }));
@@ -5655,42 +5656,32 @@ export class ProtocolAdapter {
           // Dynamic import may fail if @evoclaw/agent is not built
         }
 
-        // Fallback: create a minimal stub plugin for community/third-party plugins
-        // This allows any plugin name to be installed as a lightweight passthrough
+        // 已安装的插件（含内置）直接返回成功
         const existing = pluginManager.getPlugins().find((p) => p.manifest.name.toLowerCase() === name.toLowerCase());
         if (existing) {
           res.json({ success: true, message: `Plugin "${name}" is already installed`, plugin: { name: existing.manifest.name, version: existing.manifest.version } });
           return;
         }
 
-        const stubPlugin = {
-          manifest: {
-            name,
-            version: version || "0.1.0",
-            description: `${name} — community plugin (stub, no functionality)`,
-            author: source || "community",
-          },
-          hooks: [] as never[],
-          async init() {
-            process.stdout.write(`[PluginManager] Community plugin "${name}" initialized (stub)\n`);
-          },
-          async shutdown() {},
-          async healthCheck() {
-            return { healthy: false, message: "Community stub — no functionality loaded" };
-          },
-        };
-        const stubBlocked = await guardInstall(name, version || "0.1.0", source || "community");
-        if (stubBlocked) {
-          res.status(403).json({ success: false, error: stubBlocked });
+        // 非内置插件同样先过 before_install 准入（安全门控不因「反正装不上」而跳过）；
+        // guardInstall 异常 fail-closed，返回 403。
+        const communityBlocked = await guardInstall(name, version || "0.1.0", source || "community");
+        if (communityBlocked) {
+          res.status(403).json({ success: false, error: communityBlocked });
           return;
         }
-        await pluginManager.registerPlugin(stubPlugin);
-        // 诚实语义：未下载/加载任何第三方代码，仅注册占位 stub，且不持久化（重启消失）
-        res.json({
-          success: true,
+
+        // ★ 不再为非内置名字注册 no-op stub 并返回 success:true。
+        //   旧行为让「安装插件 xxx」看似成功（CLI 打 ✅、WebUI 显示安装成功），
+        //   实际注册的是 healthCheck=false 的空壳、无工具无 hook、重启即消失。
+        //   既然没有真实下载/加载第三方插件代码的能力，就诚实报错并给出可操作路径。
+        res.status(404).json({
+          success: false,
           stub: true,
-          message: `Plugin "${name}" registered as a community stub (no functionality; not persisted across restarts)`,
-          plugin: { name, version: version || "0.1.0" },
+          error:
+            `Plugin "${name}" is not a built-in plugin and third-party plugin installation is not supported. ` +
+            `Available built-ins: GET /api/plugins/available. ` +
+            `To add a plugin, place it under packages/agent/src/plugins/ (see docs/plugin-development.md) and rebuild.`,
         });
       } catch (err) {
         this.handleError(err, res, "Failed to install plugin");
@@ -5837,12 +5828,32 @@ export class ProtocolAdapter {
         };
         const mappedHandlerType = handlerTypeMap[handlerType] || "custom";
 
+        // ★ R28（Web UI 快捷模板全类修复）：旧 UI 的 system/skills/memory/chat
+        // 四类 handler 在服务端分别映射到 system_cleanup/custom（只 publish
+        // 无人消费的事件），到点被记 success:true 却什么也没做。统一降级为
+        // agent_prompt：用任务描述（模板已填好）当 prompt，真起独立会话执行。
+        // 显式 handlerConfig 优先——高级调用者仍可指定 command/prompt 等原语。
+        const noopLegacyTypes = new Set(["system", "skills", "memory", "chat"]);
+        const hasConfig = handlerConfig && typeof handlerConfig === "object" && Object.keys(handlerConfig).length > 0;
+        let effectiveType = mappedHandlerType;
+        let effectiveConfig = hasConfig ? handlerConfig as Record<string, unknown> : undefined;
+        if (noopLegacyTypes.has(String(handlerType)) && !hasConfig) {
+          effectiveType = "agent_prompt";
+          effectiveConfig = { prompt: String(description || name || "").trim() };
+        }
+        // fail-closed：custom/system_cleanup 没有任何可执行动作时过去的创建
+        // 会静默产生「永远绿色但零产出」的任务；显式拒绝并给出替代路径。
+        if ((effectiveType === "custom" || effectiveType === "system_cleanup") && !effectiveConfig?.prompt && !effectiveConfig?.command) {
+          res.status(400).json({ error: `handlerType "${handlerType}" needs handlerConfig with prompt/command; use agent_prompt with a description for an autonomous task` });
+          return;
+        }
+
         const task = scheduleManager.createTask({
           name,
           ...(runAt ? { runAt: String(runAt) } : { cronExpression: String(cronExpression) }),
           description: description || "",
-          handlerType: mappedHandlerType as "email_check" | "report_generate" | "browser_action" | "system_cleanup" | "custom" | "shell" | "agent_prompt",
-          ...(handlerConfig && typeof handlerConfig === "object" ? { handlerConfig: handlerConfig as Record<string, unknown> } : {}),
+          handlerType: effectiveType as "email_check" | "report_generate" | "browser_action" | "system_cleanup" | "custom" | "shell" | "agent_prompt",
+          ...(effectiveConfig ? { handlerConfig: effectiveConfig } : {}),
           enabled: enabled !== false,
         });
 
@@ -7000,6 +7011,16 @@ export class ProtocolAdapter {
         // EventLedger.query 期望 types (string[]) / from / to (ISO string)，
         // 而非 type (string) / fromTime / toTime (number)。
         if (req.query.type) query.types = [String(req.query.type)];
+        // R28：seq 游标（StreamView 轮询）。ledger 按 seq 倒序返回，
+        // since=上次最大 seq 只取增量，避免 timestamp 重复/倒序导致整窗重拉。
+        if (req.query.since) {
+          const since = parseInt(String(req.query.since), 10);
+          if (!Number.isFinite(since) || since < 0) {
+            res.status(400).json({ error: "Invalid since" });
+            return;
+          }
+          query.since = since;
+        }
         if (req.query.fromTime) {
           const ts = parseInt(String(req.query.fromTime), 10);
           if (!Number.isFinite(ts)) {

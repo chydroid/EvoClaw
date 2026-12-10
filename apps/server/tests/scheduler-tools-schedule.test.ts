@@ -240,4 +240,26 @@ describe("scheduler 工具：NL schedule 参数（R25，hermes parse_schedule �
     expect(task.repeatCount).toBe(5);
     expect(task.repeatCompleted).toBe(0);
   });
+
+  it("update + 自然语言 schedule（R28）：「改成每周三上午9点」真的改排程", async () => {
+    const created = (await tool({
+      action: "create", name: "nl-update-schedule", schedule: "每天上午9点", handlerType: "custom",
+    })) as Record<string, unknown>;
+    const taskId = String(created.taskId);
+    expect(manager.getTask(taskId)!.cronExpression).toBe("0 9 * * *");
+
+    const out = (await tool({ action: "update", taskId, schedule: "每周三上午9点" })) as Record<string, unknown>;
+    expect(out.success, JSON.stringify(out)).toBe(true);
+    expect(manager.getTask(taskId)!.cronExpression).toBe("0 9 * * 3");
+
+    // 显式 cronExpression 优先于 schedule
+    await tool({ action: "update", taskId, schedule: "每周五上午9点", cronExpression: "0 10 * * *" });
+    expect(manager.getTask(taskId)!.cronExpression).toBe("0 10 * * *");
+
+    // 非法 schedule fail-closed，不静默成功
+    const bad = (await tool({ action: "update", taskId, schedule: "每 45 分钟" })) as Record<string, unknown>;
+    expect(bad.success).toBe(false);
+    expect(String(bad.error)).toContain("schedule 解析失败");
+    expect(manager.getTask(taskId)!.cronExpression).toBe("0 10 * * *");
+  });
 });
