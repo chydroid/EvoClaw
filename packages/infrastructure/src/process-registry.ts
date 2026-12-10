@@ -29,7 +29,7 @@ import { WaitPolicyTracker } from "./process-wait-policy";
 
 const MAX_OUTPUT_CHARS = 200_000; // 200KB 滚动输出缓冲
 const FINISHED_TTL_SECONDS = 1800; // 完成进程保留 30 分钟
-const MAX_PROCESSES = 64; // 最大并发追踪进程（LRU 剪枝）
+const MAX_PROCESSES = 64; // 追踪上限（running + finished 合计；只剪 finished，绝不杀运行中进程）
 
 const WATCH_MIN_INTERVAL_SECONDS = 15; // per-session watch 通知最小间隔
 const WATCH_STRIKE_LIMIT = 3; // 连续 strike 上限 → 禁用 watch
@@ -243,10 +243,10 @@ export class ProcessRegistry {
       watchPatterns: opts.watchPatterns ?? [],
     };
 
-    // LRU 剪枝
-    if (this.running.size >= MAX_PROCESSES) {
-      this.pruneOldestRunning();
-    }
+    // ★ R29（P1/P5，对齐 hermes _prune_if_needed）：容量剪枝只淘汰 finished 记录，
+    // 绝不 kill 运行中的用户进程。旧实现在 running 满 64 时杀最旧运行进程——
+    // 注册第 65 个后台任务会静默终止一个仍在工作的任务（数据丢失）。
+    this.pruneIfNeeded();
 
     this.running.set(id, session);
     if (session.watchPatterns.length > 0) {
@@ -765,19 +765,20 @@ export class ProcessRegistry {
   /**
    * 清理过期的已完成会话（超过 FINISHED_TTL_SECONDS）。
    * 用 finishedAt 而非 startedAt 算 age：长任务一完成就立即清理会丢失日志读取窗口。
+   * （有意区别于 hermes 的 started_at 口径——回归测试锁定，勿改回。）
+   * ★ R29（P5）：完成通知尚未送达的会话豁免——剪掉它会抹掉「通知在路上」的唯一
+   * 记录（takeNotificationsForSession 查不到 sessionKey → 通知滞留队列永不投递）。
    */
   pruneExpired(): number {
     const now = Date.now();
     let pruned = 0;
     for (const [id, session] of this.finished.entries()) {
+      if (this.retainedForDelivery(id, session)) continue;
       // 用 finishedAt（若存在）作为 TTL 起点；否则回退到 startedAt
       const baseTime = session.finishedAt ?? session.startedAt;
       const ageSeconds = (now - baseTime) / 1000;
       if (ageSeconds > FINISHED_TTL_SECONDS) {
-        this.finished.delete(id);
-        this.watchState.delete(id);
-        this.completionConsumed.delete(id);
-        this.pollObserved.delete(id);
+        this.dropFinished(id);
         pruned++;
       }
     }
@@ -785,26 +786,44 @@ export class ProcessRegistry {
   }
 
   /**
-   * LRU 剪枝最旧的运行中会话。
-   * kill() 为异步（树终止 + 幸存者验证）：fire-and-forget；markCompleted 成功时
-   * 会话已移入 finished表；验证失败/无句柄时在此移除以维持 MAX_PROCESSES 上限。
+   * 完成通知是否仍在投递途中（对齐 hermes retained_for_delivery）。
+   * 两种在途形态：① 事件仍在 completionQueue 排队；② 已开启完成通知但尚未被
+   * 消费（completionConsumed 未标记）——drain/take 取走事件后、markConsumed 前
+   * 的窗口同样受保护。
    */
-  private pruneOldestRunning(): void {
-    let oldestId: string | null = null;
-    let oldestTime = Infinity;
-    for (const [id, session] of this.running.entries()) {
-      if (session.startedAt < oldestTime) {
-        oldestTime = session.startedAt;
-        oldestId = id;
+  private retainedForDelivery(id: string, session: ProcessSession): boolean {
+    if (session.notifyOnComplete && !this.completionConsumed.has(id)) return true;
+    return this.completionQueue.some((e) => e.sessionId === id);
+  }
+
+  /** 移除一条 finished 记录及其全部伴生状态（单一出口，防漏删）。 */
+  private dropFinished(id: string): void {
+    this.finished.delete(id);
+    this.watchState.delete(id);
+    this.completionConsumed.delete(id);
+    this.pollObserved.delete(id);
+  }
+
+  /**
+   * ★ R29（P1，对齐 hermes _prune_if_needed）：容量剪枝。
+   * 上限按 running + finished 合计；只淘汰 finished（先过期、再最旧），
+   * 运行中进程永不被剪枝路径终止。在途通知的 finished 记录豁免；
+   * 若 finished 全部受保护则允许暂时超限（与 hermes 一致，投递完成后自然回落）。
+   */
+  private pruneIfNeeded(): void {
+    this.pruneExpired();
+    while (this.running.size + this.finished.size >= MAX_PROCESSES) {
+      let oldestId: string | null = null;
+      let oldestTime = Infinity;
+      for (const [id, session] of this.finished.entries()) {
+        if (this.retainedForDelivery(id, session)) continue;
+        if (session.startedAt < oldestTime) {
+          oldestTime = session.startedAt;
+          oldestId = id;
+        }
       }
-    }
-    if (oldestId) {
-      const session = this.running.get(oldestId);
-      if (session) {
-        void this.kill(oldestId).then((ok) => {
-          if (!ok) this.running.delete(oldestId);
-        });
-      }
+      if (!oldestId) break; // 无可剪记录（全运行中 / 全在途）→ 允许暂时超限
+      this.dropFinished(oldestId);
     }
   }
 

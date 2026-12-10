@@ -106,6 +106,12 @@ export class LocalizationService {
 
   saveI18nFile(skillDir: string, i18n: SkillI18n): void {
     const i18nPath = path.join(skillDir, "_i18n.json");
+    // ★ R29（A1 举一反三）：技能目录已不存在（卸载归档 / 安装回滚）时绝不重建。
+    // atomicWriteFileSync 会自动 mkdir 父目录——延迟翻译任务在技能卸载后落盘，
+    // 会把已归档/删除的目录连同 stray _i18n.json 一起「复活」。目录缺失即跳过。
+    if (!fs.existsSync(skillDir)) {
+      return;
+    }
     // 安全：原子写入（tmp + fsync + rename），避免进程崩溃时 _i18n.json 被截断损坏
     try {
       const existing = this.loadI18nFile(skillDir);

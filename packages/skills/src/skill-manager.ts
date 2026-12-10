@@ -47,6 +47,37 @@ interface SkillInstallStep {
   message: string;
   warnings: string[];
   errors: string[];
+  /**
+   * ★ R29（A12）：该步骤因等待人工审批而暂停时，记录审批请求 id。
+   * installSkill 据此把「待审批」状态上抛给工具层（requiresPermission），
+   * 而不是把未执行的安装脚本当成成功。
+   */
+  pendingRequestId?: string;
+}
+
+/**
+ * ★ R29（A12）：安装审批门禁裁决结果。
+ * allow = 放行执行；block = 硬拦（注入/硬线地板）；
+ * pending = 已创建审批请求、等待人工确认（携带 requestId）；denied = 审批被拒。
+ */
+type InstallGateDecision =
+  | { verdict: "allow" }
+  | { verdict: "block"; reason: string }
+  | { verdict: "pending"; requestId: string; reason: string }
+  | { verdict: "denied"; reason: string };
+
+/**
+ * ★ R29（A12）：因等待审批而暂停的安装条目。
+ * 技能在 Phase 3 已注册，但 Phase 4 安装脚本未执行；审批通过后由
+ * installSkill 头部命中此表 → 重跑 Phase 4（5 分钟审批窗口内自动放行）。
+ */
+interface PendingInstallEntry {
+  skill: Skill;
+  parsed: import("@evoclaw/core").SKILLmdDocument;
+  ocMeta: OpenClawSkillMeta | undefined;
+  skillDir: string;
+  requestId: string;
+  createdAt: number;
 }
 
 interface SkillInstallReport {
@@ -117,6 +148,26 @@ export class SkillManager {
   private hookEngine: SkillHookEngine;
   private processedItems = new Map<string, number>();
   private isScanning = false;
+  /**
+   * ★ R29（A1，对齐 hermes uninstall_skill 的 SKILLS_DIR 边界）：
+   * 受管技能根目录集合。只有「严格位于这些根之内」的技能目录才允许被
+   * 安装回滚删除 / 卸载归档移动；就地安装（installPath 指向用户源目录）
+   * 绝不触碰磁盘。由 scanAndInstall 与 installOptionalSkill 登记。
+   */
+  private managedSkillRoots = new Set<string>();
+  /**
+   * ★ R29（A12）：待审批安装表（键 = 归一化后的 SKILL.md 路径）。
+   * 安装脚本/依赖需人工审批时，技能已注册但脚本未跑；此表让审批通过后的
+   * 重入（approveAndExecute 重放工具）能命中并重跑 Phase 4，而不是被
+   * installSkill 头部的 existing 短路直接返回「已安装」。
+   */
+  private pendingInstallScripts = new Map<string, PendingInstallEntry>();
+  /**
+   * ★ R29（A12）：最近一次 installSkill 因审批暂停时的请求 id。
+   * installSkill 返回 Skill（无报告字段），工具层据此读取并上抛
+   * requiresPermission；每次 installSkill 入口重置，避免读到陈旧值。
+   */
+  private lastPendingInstallRequestId: string | null = null;
   private marketplace: SkillMarketplace;
   private skillEcosystem: import("./skill-ecosystem").SkillEcosystem | null = null;
   private skillWorkshop: import("./skill-workshop").SkillWorkshop | null = null;
@@ -250,10 +301,25 @@ export class SkillManager {
   }
 
   async installSkill(skillPath: string, force = false): Promise<Skill> {
+    // ★ R29（A2，举一反三）：目录 → SKILL.md 归一化统一收口在 installSkill。
+    // 旧实现只有 installFromMarketplace 一个调用方做了归一化，skill_manage
+    // create 直接传目录 → parser.readFile EISDIR 恒失败。所有调用方（工具/
+    // 网关/市场/扫描）现在都受益。
+    skillPath = this.normalizeSkillEntryPath(skillPath);
+    // ★ R29（A12）：每次入口重置待审批标记，避免工具层读到上一次安装的陈旧值。
+    this.lastPendingInstallRequestId = null;
     const existing = Array.from(this.skills.values()).find(
       (s) => s.installPath === skillPath
     );
     if (existing) {
+      // ★ R29（A12）：审批续跑。技能在 Phase 3 已注册，但安装脚本因等待人工
+      // 审批而暂停（pendingInstallScripts）。审批通过后 approveAndExecute 重放
+      // 本工具 → 命中此分支重跑 Phase 4（5 分钟窗口内 requestPermission 自动
+      // 放行），而不是被 existing 短路当成「已安装」直接返回、脚本永不执行。
+      const pendingEntry = this.pendingInstallScripts.get(skillPath);
+      if (pendingEntry && pendingEntry.skill.id === existing.id) {
+        return await this.resumePendingInstall(skillPath, pendingEntry);
+      }
       return existing;
     }
 
@@ -643,7 +709,168 @@ export class SkillManager {
 
     await this.hookEngine.executeHook(skill, "onInstall");
 
-    // ── Phase 4: Execute install/build scripts from SKILL.md metadata ──
+    // ── Phase 4/5/6: 依赖安装 + 安装/构建脚本 + 验证 + 回滚 ──
+    // ★ R29（A12）：抽成 runInstallScriptsAndVerify，供首次安装与审批续跑共用。
+    const installReport = await this.runInstallScriptsAndVerify(skill, parsed, ocMeta, skillDir, warnings);
+
+    // ★ R29（A12）：安装脚本/依赖等待人工审批 → 技能已注册但脚本未执行。
+    // 记录待审批条目（供审批通过后重入续跑），并把 requestId 上抛工具层。
+    // 不走 Phase 6 回滚（pending 非 critical 错误），保留注册以便续跑。
+    const pendingStep = installReport.steps.find(s => s.pendingRequestId);
+    if (pendingStep?.pendingRequestId) {
+      this.pendingInstallScripts.set(skillPath, {
+        skill, parsed, ocMeta, skillDir,
+        requestId: pendingStep.pendingRequestId,
+        createdAt: Date.now(),
+      });
+      this.lastPendingInstallRequestId = pendingStep.pendingRequestId;
+      process.stdout.write(
+        `[SkillManager] Skill "${skill.name}" registered; install scripts awaiting approval (request ${pendingStep.pendingRequestId})\n`
+      );
+      return skill;
+    }
+
+    if (installReport.warnings.length > 0 || installReport.steps.some(s => s.warnings.length > 0)) {
+      process.stderr.write(`[SkillManager] Install completed with warnings for "${skill.name}": ${[
+        ...installReport.warnings,
+        ...installReport.steps.flatMap(s => s.warnings),
+      ].join("; ")}\n`);
+    }
+
+    const existingI18n = this.localization.loadI18nFile(skillDir);
+    if (existingI18n) {
+      skill.i18n = existingI18n as SkillI18n;
+    }
+
+    this.localization.enqueueTranslation(async () => {
+      try {
+        // ★ R29（A1 举一反三）：延迟翻译任务执行前复查技能仍注册。
+        // 安装→卸载/回滚可能先于队列任务发生，此时再翻译落盘会复活已移除目录。
+        if (!this.skills.has(skill.id)) return;
+        const i18n = await this.localization.checkAndTranslateSkill(skill);
+        if (i18n) {
+          skill.i18n = i18n;
+        }
+      } catch { /* non-critical */ }
+    });
+
+    // ★ P0-5（缓存命中率）：skill **不再**注册为独立 agent 工具。
+    // 旧行为：每个 skill 通过 registerTool 注册成同名工具，且不在任何
+    // TOOL_GROUP 内 → buildOpenAITools 永不裁剪 → tools 数组携带全部
+    // skill 定义（300 skill ≈ 24-45K tokens/请求），且安装/卸载改变
+    // tools 前缀 → provider 缓存全量失效。
+    // 现行为：skill 统一经 skill_manage(skill: name, params) 调用，
+    // 内容按需经 skill_view(level 1/2) 加载；所有内部执行路径
+    // （SkillDispatcher / SkillOrchestrator / DAG / quick-reply）直接
+    // 调 executeSkill，不依赖工具注册。
+
+    await this.eventBus.publish(SystemEvents.SKILL_INSTALLED, skill, "skill-manager");
+
+    // ── Round 7: 写入 origin.json 建立信任链 ──
+    // 自动推断来源：bundled 目录视为官方内置，其余视为本地安装
+    try {
+      const isBundled = skillDir.includes(path.sep + "bundled" + path.sep) || skillDir.includes("\\bundled\\");
+      writeOriginJson(skillDir, {
+        skillId: skill.id,
+        name: skill.name,
+        version: skill.version || "0.0.0",
+        source: isBundled ? "bundled" : "local",
+        sourceUrl: skill.installPath,
+        installedAt: new Date().toISOString(),
+        installedBy: "system",
+      });
+    } catch (e) {
+      process.stderr.write(`[SkillManager] Failed to write origin.json for ${skill.name}: ${e}\n`);
+      // 非致命错误：信任链缺失但技能仍可用
+    }
+
+    return skill;
+  }
+
+  /**
+   * ★ R29（A12）：最近一次 installSkill 因等待人工审批而暂停时的请求 id。
+   * 工具层（skill_manage install/create）据此上抛 requiresPermission，
+   * 让 llm-caller 登记 pendingOperations、审批通过后 approveAndExecute 续跑。
+   * 非 pending 安装返回 null。
+   */
+  getLastPendingInstallRequestId(): string | null {
+    return this.lastPendingInstallRequestId;
+  }
+
+  /**
+   * ★ R29（A12，举一反三）：包管理器安装命令的统一审批门禁。
+   *
+   * 四个 exec 站点（installDependencies 的 npm/pip、executeStructuredInstall、
+   * installBinaryViaPackageManager）共用此门禁，根除「第二条执行入口规则更松
+   * = 绕过」整类问题（同 R22B1 元脚本纪律）。
+   *
+   * 关键：包安装命令在分级器里是 caution（npm/pip）甚至 safe（apt/brew/winget/
+   * cargo/go/uv），decideShellCommand 在 normal/strict 档对它们返回 allow——
+   * **不能**靠 shell 裁决的 approve 分支来触发审批。因此：
+   *   1. assessShellCommand + decideShellCommand 只用于硬拦（注入/硬线地板/不可逆）；
+   *   2. 非硬拦时，只要当前档位 approveRiskyOperations=true（strict/normal），
+   *      一律走 requestPermission("skill_install") 人工确认；risky 档（false）放行。
+   *
+   * @param commandText 用于风险评估与审批 target 的命令文本（program + args）
+   * @param details     审批详情（kind/skillDir 等）
+   */
+  private gatePackageInstall(
+    commandText: string,
+    details: Record<string, unknown>,
+  ): InstallGateDecision {
+    const risk = assessShellCommand(commandText);
+    const policy = getActiveSecurityPolicy();
+    // 硬拦：注入特征 / 硬线地板 / 不可逆操作 / 档位 block 阈值——任何档位都拒。
+    if (decideShellCommand(policy, risk) === "block") {
+      return {
+        verdict: "block",
+        reason: `${risk.reason ?? "命中高危规则"} (rule=${risk.rule ?? "unknown"})`,
+      };
+    }
+    // risky 档：用户已明确放开高危操作审批 → 放行（硬拦已在上面兜住）。
+    if (!policy.approveRiskyOperations) {
+      return { verdict: "allow" };
+    }
+    // strict/normal 档：包安装一律人工确认。
+    const permMgr = this.svcRegistry?.resolveService<{
+      requestPermission(
+        operation: string,
+        target: string,
+        details: Record<string, unknown>,
+        requestedBy?: string,
+      ): { id: string; status: string; error?: string };
+    }>("permissionManager");
+    if (!permMgr) {
+      // 审批服务不可用：包安装命令本身是 caution/safe（非 critical），与 shell_exec
+      // 对 caution/safe 的处置一致——放行执行（硬线/注入已在上面 block 兜住）。
+      // 仅 critical 命令才 fail-closed，而 critical 包安装命令不存在（已被 block）。
+      // 生产环境 permissionManager 恒注册（index.ts 先于 start() 扫描），此分支
+      // 只在未接审批服务的轻量宿主/测试出现，保持其自动化能力不回退。
+      return { verdict: "allow" };
+    }
+    const perm = permMgr.requestPermission("skill_install", commandText, details, "tool");
+    if (perm.status === "approved") return { verdict: "allow" };
+    if (perm.status === "pending") {
+      return { verdict: "pending", requestId: perm.id, reason: "等待人工审批" };
+    }
+    return { verdict: "denied", reason: perm.error ?? "人工审批拒绝" };
+  }
+
+  /**
+   * ★ R29（A12）：Phase 4（依赖 + 安装/构建脚本）+ Phase 5（验证）+ Phase 6（回滚）。
+   * 从 installSkill 抽出，供首次安装与审批续跑（resumePendingInstall）共用，
+   * 保证两条路径的脚本执行/验证/回滚纪律完全一致。
+   *
+   * 注意：pending（等待审批）步骤的 errors 不计入 critical 回滚——技能保留注册，
+   * 由 installSkill / resumePendingInstall 检测 pendingRequestId 后上抛审批。
+   */
+  private async runInstallScriptsAndVerify(
+    skill: Skill,
+    parsed: import("@evoclaw/core").SKILLmdDocument,
+    ocMeta: OpenClawSkillMeta | undefined,
+    skillDir: string,
+    warnings: string[],
+  ): Promise<SkillInstallReport> {
     const installReport: SkillInstallReport = {
       skillId: skill.id,
       skillName: skill.name,
@@ -662,9 +889,8 @@ export class SkillManager {
       }
     }
 
-    // 4c. Execute openclaw.install script
+    // 4b. Execute openclaw.install script
     if (ocMeta?.install) {
-      // install can be a string (script) or SkillInstallSpec[] (structured)
       if (typeof ocMeta.install === "string") {
         const installStep = this.executeMetaScript("install", ocMeta.install, skillDir);
         installReport.steps.push(installStep);
@@ -672,7 +898,6 @@ export class SkillManager {
           installReport.errors.push(...installStep.errors);
         }
       } else if (Array.isArray(ocMeta.install)) {
-        // Structured install specs - find matching spec for current OS and execute
         const currentOs = process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
         for (const spec of ocMeta.install) {
           if (!spec.os || spec.os.includes(currentOs)) {
@@ -712,12 +937,18 @@ export class SkillManager {
       );
       if (criticalErrors.length > 0) {
         process.stderr.write(`[SkillManager] Install failed with critical errors, rolling back "${skill.name}"\n`);
-        // Roll back: remove from memory and disk
         this.skills.delete(skill.id);
         this.registry.unregisterSkill(skill.id);
         this.lifecycle.deactivate(skill);
+        // ★ R29（A1）：只删除受管目录。就地安装（skillPath 指向用户源目录）
+        // 的旧实现会 rmSync 整个用户源目录——安装失败反而毁掉用户数据。
+        // 非受管 / 仍有兄弟技能引用 → 只注销，不碰磁盘。
         try {
-          if (fs.existsSync(skillDir)) {
+          if (
+            fs.existsSync(skillDir) &&
+            this.isManagedSkillDir(skillDir) &&
+            !this.hasSiblingSkillInDir(skillDir, skill.id)
+          ) {
             fs.rmSync(skillDir, { recursive: true, force: true });
           }
         } catch { /* best effort */ }
@@ -725,57 +956,55 @@ export class SkillManager {
       }
     }
 
-    if (installReport.warnings.length > 0 || installReport.steps.some(s => s.warnings.length > 0)) {
-      process.stderr.write(`[SkillManager] Install completed with warnings for "${skill.name}": ${[
-        ...installReport.warnings,
-        ...installReport.steps.flatMap(s => s.warnings),
+    return installReport;
+  }
+
+  /**
+   * ★ R29（A12）：审批通过后的安装续跑。
+   *
+   * 技能在首次安装时已注册（Phase 3），但安装脚本因等待审批暂停。审批通过后
+   * approveAndExecute 重放 skill_manage → installSkill 头部命中 pendingInstallScripts
+   * → 此方法重跑 Phase 4/5/6。5 分钟审批窗口内 requestPermission 自动放行。
+   *
+   * - 仍 pending（窗口过期/未真正批准）→ 刷新 requestId 再次上抛；
+   * - critical 失败 → runInstallScriptsAndVerify 已回滚注销，清表后抛错；
+   * - 成功 → 清表、补发 SKILL_INSTALLED、返回技能。
+   */
+  private async resumePendingInstall(
+    skillPath: string,
+    entry: PendingInstallEntry,
+  ): Promise<Skill> {
+    const { skill, parsed, ocMeta, skillDir } = entry;
+    // 条目过期（>10 分钟）或技能已被卸载 → 清表，走正常 existing 返回。
+    if (Date.now() - entry.createdAt > 10 * 60 * 1000 || !this.skills.has(skill.id)) {
+      this.pendingInstallScripts.delete(skillPath);
+      return skill;
+    }
+    let report: SkillInstallReport;
+    try {
+      report = await this.runInstallScriptsAndVerify(skill, parsed, ocMeta, skillDir, []);
+    } catch (err) {
+      // critical 失败已回滚注销 → 清表后上抛。
+      this.pendingInstallScripts.delete(skillPath);
+      throw err;
+    }
+    const pendingStep = report.steps.find(s => s.pendingRequestId);
+    if (pendingStep?.pendingRequestId) {
+      // 仍在等待审批（窗口过期等）→ 刷新条目，再次上抛。
+      entry.requestId = pendingStep.pendingRequestId;
+      entry.createdAt = Date.now();
+      this.lastPendingInstallRequestId = pendingStep.pendingRequestId;
+      return skill;
+    }
+    // 审批通过、脚本执行完成 → 清表，补发安装事件。
+    this.pendingInstallScripts.delete(skillPath);
+    if (report.warnings.length > 0 || report.steps.some(s => s.warnings.length > 0)) {
+      process.stderr.write(`[SkillManager] Install (resumed) completed with warnings for "${skill.name}": ${[
+        ...report.warnings,
+        ...report.steps.flatMap(s => s.warnings),
       ].join("; ")}\n`);
     }
-
-    const existingI18n = this.localization.loadI18nFile(skillDir);
-    if (existingI18n) {
-      skill.i18n = existingI18n as SkillI18n;
-    }
-
-    this.localization.enqueueTranslation(async () => {
-      try {
-        const i18n = await this.localization.checkAndTranslateSkill(skill);
-        if (i18n) {
-          skill.i18n = i18n;
-        }
-      } catch { /* non-critical */ }
-    });
-
-    // ★ P0-5（缓存命中率）：skill **不再**注册为独立 agent 工具。
-    // 旧行为：每个 skill 通过 registerTool 注册成同名工具，且不在任何
-    // TOOL_GROUP 内 → buildOpenAITools 永不裁剪 → tools 数组携带全部
-    // skill 定义（300 skill ≈ 24-45K tokens/请求），且安装/卸载改变
-    // tools 前缀 → provider 缓存全量失效。
-    // 现行为：skill 统一经 skill_manage(skill: name, params) 调用，
-    // 内容按需经 skill_view(level 1/2) 加载；所有内部执行路径
-    // （SkillDispatcher / SkillOrchestrator / DAG / quick-reply）直接
-    // 调 executeSkill，不依赖工具注册。
-
     await this.eventBus.publish(SystemEvents.SKILL_INSTALLED, skill, "skill-manager");
-
-    // ── Round 7: 写入 origin.json 建立信任链 ──
-    // 自动推断来源：bundled 目录视为官方内置，其余视为本地安装
-    try {
-      const isBundled = skillDir.includes(path.sep + "bundled" + path.sep) || skillDir.includes("\\bundled\\");
-      writeOriginJson(skillDir, {
-        skillId: skill.id,
-        name: skill.name,
-        version: skill.version || "0.0.0",
-        source: isBundled ? "bundled" : "local",
-        sourceUrl: skill.installPath,
-        installedAt: new Date().toISOString(),
-        installedBy: "system",
-      });
-    } catch (e) {
-      process.stderr.write(`[SkillManager] Failed to write origin.json for ${skill.name}: ${e}\n`);
-      // 非致命错误：信任链缺失但技能仍可用
-    }
-
     return skill;
   }
 
@@ -928,8 +1157,11 @@ export class SkillManager {
    */
   async installMissingBins(skillId: string): Promise<{
     success: boolean;
-    results: Array<{ binary: string; installed: boolean; message: string; error?: string }>;
+    results: Array<{ binary: string; installed: boolean; message: string; error?: string; pendingRequestId?: string }>;
     stillMissing: string[];
+    /** ★ R29（A12）：任一 binary 安装等待人工审批时上抛首个 requestId，供 WebUI 审批后续跑。 */
+    requiresPermission?: boolean;
+    requestId?: string;
   }> {
     const skill = this.skills.get(skillId);
     if (!skill) {
@@ -948,7 +1180,7 @@ export class SkillManager {
     // 不取 dirname 会导致 executeStructuredInstall 的 cwd 指向文件，execFileSync 抛 ENOTDIR。
     const skillDir = path.dirname(skill.installPath);
 
-    const results: Array<{ binary: string; installed: boolean; message: string; error?: string }> = [];
+    const results: Array<{ binary: string; installed: boolean; message: string; error?: string; pendingRequestId?: string }> = [];
 
     for (const bin of missingBins) {
       // 1. 查找匹配的 install spec（spec.bins 包含该 binary）
@@ -963,6 +1195,7 @@ export class SkillManager {
             installed,
             message: step.message || `Installed via ${matchingSpec.kind}`,
             error: step.errors.length > 0 ? step.errors.join("; ") : undefined,
+            pendingRequestId: step.pendingRequestId,
           });
         } catch (err) {
           results.push({
@@ -980,6 +1213,7 @@ export class SkillManager {
           installed: result.installed,
           message: result.message,
           error: result.error,
+          pendingRequestId: result.pendingRequestId,
         });
       }
     }
@@ -987,10 +1221,15 @@ export class SkillManager {
     // 更新 skill.missingBins：重新检测所有原缺失的 binary
     skill.missingBins = missingBins.filter(bin => !this.checkBinaryExists(bin));
 
+    // ★ R29（A12）：任一安装步骤等待审批 → 上抛 requiresPermission + 首个 requestId。
+    const pendingResult = results.find(r => r.pendingRequestId);
     return {
       success: skill.missingBins.length === 0,
       results,
       stillMissing: skill.missingBins,
+      ...(pendingResult?.pendingRequestId
+        ? { requiresPermission: true, requestId: pendingResult.pendingRequestId }
+        : {}),
     };
   }
 
@@ -1026,7 +1265,7 @@ export class SkillManager {
    * Windows → winget，macOS → brew，Linux → apt-get（需 sudo，可能失败）。
    * 使用 execFileSync(shell:false) 安全执行，白名单校验 binary 名防止注入。
    */
-  private installBinaryViaPackageManager(bin: string): { installed: boolean; message: string; error?: string } {
+  private installBinaryViaPackageManager(bin: string): { installed: boolean; message: string; error?: string; pendingRequestId?: string } {
     // 白名单校验 binary 名，防止命令注入
     if (!/^[A-Za-z0-9_.@-]+$/.test(bin)) {
       return { installed: false, message: `Invalid binary name: ${bin}`, error: "Invalid binary name" };
@@ -1048,6 +1287,22 @@ export class SkillManager {
       // Linux: apt-get install（可能需要 sudo，非 root 会失败）
       program = "apt-get";
       args = ["install", "-y", bin];
+    }
+
+    // ★ R29（A12）：系统包管理器安装统一审批门禁（winget/brew/apt 在分级器里
+    // 是 safe，旧实现零护栏裸跑）。pending → 上抛 requestId 供 WebUI 审批后续跑。
+    const gate = this.gatePackageInstall(`${program} ${args.join(" ")}`, {
+      kind: "system-package-manager", bin, program,
+    });
+    if (gate.verdict === "pending") {
+      return { installed: false, message: `Install ${bin} awaiting approval`, pendingRequestId: gate.requestId };
+    }
+    if (gate.verdict !== "allow") {
+      return {
+        installed: false,
+        message: `Install ${bin} ${gate.verdict === "block" ? "blocked by security policy" : "denied"}`,
+        error: gate.reason,
+      };
     }
 
     try {
@@ -1244,10 +1499,17 @@ export class SkillManager {
       this.skills.delete(skillId);
 
       // Archive skill files to data/skills-archive/ (遵循 AGENTS.md "Never delete; archive" 原则)
+      // ★ R29（A1）：只移动受管目录。就地安装（installPath 指向用户源目录）
+      // 的旧实现会 renameSync 把用户源目录整个搬走——卸载一个技能毁掉用户数据；
+      // 两个技能共享目录时还会连带毁掉另一个。非受管 / 有兄弟技能 → 只注销。
       try {
         const skillDir = path.dirname(skill.installPath);
-        if (fs.existsSync(skillDir)) {
-          const archiveBase = path.resolve(skillDir, "..", "..", "skills-archive");
+        if (
+          fs.existsSync(skillDir) &&
+          this.isManagedSkillDir(skillDir) &&
+          !this.hasSiblingSkillInDir(skillDir, skillId)
+        ) {
+          const archiveBase = this.resolveSkillsArchiveDir();
           if (!fs.existsSync(archiveBase)) {
             fs.mkdirSync(archiveBase, { recursive: true });
           }
@@ -1446,6 +1708,9 @@ export class SkillManager {
   }
 
   async scanAndInstall(skillsDir: string): Promise<{ installed: Skill[]; skipped: string[] }> {
+    // ★ R29（A1）：登记扫描根为受管根——其下技能目录归 EvoClaw 管理，
+    // 卸载/回滚可归档/删除；根之外的就地安装永不触碰磁盘。
+    this.managedSkillRoots.add(path.resolve(skillsDir));
     // Prevent processedItems from growing indefinitely
     if (this.processedItems.size > 1000) {
       this.processedItems.clear();
@@ -1581,6 +1846,117 @@ export class SkillManager {
   }
 
   /**
+   * ★ R29（A2）：data/skills 根的公开访问器。
+   * skill-tools create / 网关 refresh 等外部调用方必须用它取根，
+   * 不得各自 __dirname/cwd 相对拼接（曾出现 apps/server/data/skills 与
+   * repo/data/skills 两棵树、cwd 相对解析到 /home/chy/data/skills 的错配）。
+   */
+  getDataSkillsDir(): string {
+    return this.resolveDataSkillsDir();
+  }
+
+  /**
+   * ★ R29（A2，举一反三）：内置 bundled 技能根的公开访问器。
+   * 与 isManagedSkillDir 的 builtinRoots 同口径（__dirname 相对，dist/src 均正确），
+   * 供网关 refresh 等外部调用方取根，不得各自 cwd 相对拼接。
+   */
+  getBundledSkillsDir(): string {
+    return path.resolve(__dirname, "..", "bundled");
+  }
+
+  /**
+   * ★ R29（A2）：技能入口路径归一化——目录 → 其下 SKILL.md。
+   * 文件路径原样返回；目录缺 SKILL.md 时抛明确错误（而非 EISDIR）。
+   */
+  private normalizeSkillEntryPath(skillPath: string): string {
+    const p = String(skillPath || "").trim();
+    if (!p) {
+      throw new Error("Skill path is required (SKILL.md file or skill folder)");
+    }
+    const resolved = path.resolve(p);
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(resolved);
+    } catch {
+      throw new Error(`Skill path does not exist: ${resolved}`);
+    }
+    if (stat.isDirectory()) {
+      const md = path.join(resolved, "SKILL.md");
+      if (!fs.existsSync(md)) {
+        throw new Error(`Skill folder has no SKILL.md: ${resolved}`);
+      }
+      return md;
+    }
+    return resolved;
+  }
+
+  /**
+   * ★ R29（A1，对齐 hermes uninstall_skill「whatever reaches rmtree MUST be
+   * inside SKILLS_DIR and MUST NOT be SKILLS_DIR itself」+ _resolve_lock_install_path
+   * 拒绝符号链接重定向）：判定技能目录是否归 EvoClaw 管理、可被删除/移动。
+   *
+   * 受管 = 严格位于受管根（data/skills、市场 installed、扫描登记根）之内，
+   * 且不是根本身、不是内置 bundled/optional 源目录、realpath 与词法路径一致
+   * （符号链接/junction 重定向到受管根之外的一律拒绝）。
+   * 就地安装（用户源目录）返回 false → 调用方只注销、不碰磁盘。
+   */
+  private isManagedSkillDir(skillDir: string): boolean {
+    const resolved = path.resolve(skillDir);
+    // 内置/可选源目录是仓库资产，永不删除/移动（即便被登记为扫描根）
+    const builtinRoots = [
+      this.getBundledSkillsDir(),
+      this.resolveOptionalDir(),
+    ];
+    for (const root of builtinRoots) {
+      if (resolved === root || resolved.startsWith(root + path.sep)) return false;
+    }
+    const roots = new Set<string>([
+      this.resolveDataSkillsDir(),
+      // 市场安装根：与 SkillMarketplace 默认 cacheDir("data/marketplace")/installed
+      // 同口径（cwd 相对）；自定义 cacheDir 经 scanAndInstall 登记兜底。
+      path.resolve("data", "marketplace", "installed"),
+      ...this.managedSkillRoots,
+    ]);
+    let inside = false;
+    for (const root of roots) {
+      const r = path.resolve(root);
+      // 严格子目录：根本身（data/skills）绝不可被整体删除/移动
+      if (resolved.startsWith(r + path.sep)) { inside = true; break; }
+    }
+    if (!inside) return false;
+    // 符号链接/junction 重定向防护：realpath 必须仍在受管根内且与词法路径一致
+    try {
+      const real = fs.realpathSync(resolved);
+      if (real !== resolved) return false;
+    } catch {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * ★ R29（A1）：是否有其他已注册技能仍引用同一目录。
+   * 两个技能共享一个目录时，卸载/回滚其一不得移动/删除该目录（会连带毁掉另一个）。
+   */
+  private hasSiblingSkillInDir(skillDir: string, excludeId: string): boolean {
+    const resolved = path.resolve(skillDir);
+    for (const s of this.skills.values()) {
+      if (s.id === excludeId) continue;
+      if (path.resolve(path.dirname(s.installPath)) === resolved) return true;
+    }
+    return false;
+  }
+
+  /**
+   * ★ R29（A1）：卸载归档目标根统一为 <dataDir>/skills-archive。
+   * 旧实现 path.resolve(skillDir,"..","..","skills-archive") 对 tmpdir 就地
+   * 安装会解析到 /skills-archive（EACCES 静默吞掉），对深层目录则散落各处。
+   */
+  private resolveSkillsArchiveDir(): string {
+    return path.join(path.dirname(this.resolveDataSkillsDir()), "skills-archive");
+  }
+
+  /**
    * 扫描 optional/ 目录下的可选技能（不安装，仅列出）。
    * 可选技能较重或小众，不默认启用，需通过 installOptionalSkill() 显式激活。
    */
@@ -1657,6 +2033,8 @@ export class SkillManager {
     }
 
     const dstDir = destDir || this.resolveDataSkillsDir();
+    // ★ R29（A1）：自定义目标根也登记为受管根（其下目录由本方法复制创建）
+    this.managedSkillRoots.add(path.resolve(dstDir));
     const dstSkillDir = path.join(dstDir, skillName);
 
     // 创建目标目录
@@ -1685,7 +2063,9 @@ export class SkillManager {
   private archiveOptionalSkillDir(skillDir: string): void {
     try {
       if (!fs.existsSync(skillDir)) return;
-      const archiveBase = path.resolve(skillDir, "..", "..", "skills-archive");
+      // ★ R29（A1）：归档根统一 <dataDir>/skills-archive；只移动受管目录
+      if (!this.isManagedSkillDir(skillDir)) return;
+      const archiveBase = this.resolveSkillsArchiveDir();
       if (!fs.existsSync(archiveBase)) {
         fs.mkdirSync(archiveBase, { recursive: true });
       }
@@ -2903,6 +3283,11 @@ export class SkillManager {
 
     const npmPkgs: string[] = [];
     const pipPkgs: string[] = [];
+    // ★ R29（A12）：记录每个包的「必需」属性。旧实现 npm/pip 安装失败一律
+    // 降级为 warning（"non-critical, skill may still work"），必需依赖装不上
+    // 也报成功——技能实际不可用却显示安装完成。现在必需包失败计入 errors。
+    const npmRequired = new Set<string>();
+    const pipRequired = new Set<string>();
 
     for (const dep of requires) {
       const name = dep.name.toLowerCase();
@@ -2936,21 +3321,27 @@ export class SkillManager {
       } else if (name.startsWith("pip:")) {
         const pkgName = name.slice(4);
         if (this.isValidPipPackageName(pkgName)) {
-          pipPkgs.push(dep.version !== "*" ? `${pkgName}==${dep.version}` : pkgName);
+          const spec = dep.version !== "*" ? `${pkgName}==${dep.version}` : pkgName;
+          pipPkgs.push(spec);
+          if (!dep.optional) pipRequired.add(spec);
         } else {
           step.warnings.push(`Invalid pip package name "${pkgName}" — skipped`);
         }
       } else if (name.startsWith("npm:")) {
         const pkgName = name.slice(4);
         if (this.isValidNpmPackageName(pkgName)) {
-          npmPkgs.push(dep.version !== "*" ? `${pkgName}@${dep.version}` : pkgName);
+          const spec = dep.version !== "*" ? `${pkgName}@${dep.version}` : pkgName;
+          npmPkgs.push(spec);
+          if (!dep.optional) npmRequired.add(spec);
         } else {
           step.warnings.push(`Invalid npm package name "${pkgName}" — skipped`);
         }
       } else {
         // Default: treat as npm package
         if (this.isValidNpmPackageName(name)) {
-          npmPkgs.push(dep.version !== "*" ? `${name}@${dep.version}` : name);
+          const spec = dep.version !== "*" ? `${name}@${dep.version}` : name;
+          npmPkgs.push(spec);
+          if (!dep.optional) npmRequired.add(spec);
         } else {
           step.warnings.push(`Invalid npm package name "${name}" — skipped`);
         }
@@ -2966,6 +3357,23 @@ export class SkillManager {
 
     // Install npm packages in skill directory
     if (npmPkgs.length > 0) {
+      // ★ R29（A12）：包安装统一审批门禁（与 executeStructuredInstall /
+      // installBinaryViaPackageManager / 元脚本共用 gatePackageInstall）。
+      const gate = this.gatePackageInstall(`npm install --save ${npmPkgs.join(" ")}`, {
+        kind: "npm", skillDir, packages: npmPkgs,
+      });
+      if (gate.verdict === "pending") {
+        step.pendingRequestId = gate.requestId;
+        step.status = "warning";
+        step.message = `npm install awaiting approval`;
+        return step;
+      }
+      if (gate.verdict !== "allow") {
+        step.status = "failed";
+        step.errors.push(`dependency install failed: npm install ${gate.verdict === "block" ? "blocked by security policy" : "denied"} (${gate.reason})`);
+        step.message = `npm install ${gate.verdict}`;
+        return step;
+      }
       try {
         const npmResult = execFileSync("npm", ["install", "--save", ...npmPkgs], {
           cwd: skillDir,
@@ -2976,15 +3384,37 @@ export class SkillManager {
         process.stdout.write(`[SkillManager] Installed npm packages in ${skillDir}: ${npmPkgs.join(", ")}\n`);
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
-        step.warnings.push(`npm install failed (non-critical, skill may still work): ${errMsg.slice(0, 200)}`);
+        // ★ R29（A12）：必需 npm 包安装失败 → errors（触发 Phase 6 回滚），
+        // 可选包失败 → warning（技能仍可能可用）。旧实现一律 warning 报假成功。
+        const failedRequired = npmPkgs.filter((p) => npmRequired.has(p));
+        if (failedRequired.length > 0) {
+          step.errors.push(`dependency install failed: required npm package(s) [${failedRequired.join(", ")}]: ${errMsg.slice(0, 200)}`);
+        } else {
+          step.warnings.push(`npm install failed (optional, skill may still work): ${errMsg.slice(0, 200)}`);
+        }
         process.stderr.write(`[SkillManager] npm install failed for skill at ${skillDir}: ${errMsg.slice(0, 200)}\n`);
       }
     }
 
     // Install pip packages
     if (pipPkgs.length > 0) {
+      const pipCmd = this.checkBinaryExists("pip3") ? "pip3" : "pip";
+      const gate = this.gatePackageInstall(`${pipCmd} install ${pipPkgs.join(" ")}`, {
+        kind: "pip", skillDir, packages: pipPkgs,
+      });
+      if (gate.verdict === "pending") {
+        step.pendingRequestId = gate.requestId;
+        step.status = "warning";
+        step.message = `pip install awaiting approval`;
+        return step;
+      }
+      if (gate.verdict !== "allow") {
+        step.status = "failed";
+        step.errors.push(`dependency install failed: pip install ${gate.verdict === "block" ? "blocked by security policy" : "denied"} (${gate.reason})`);
+        step.message = `pip install ${gate.verdict}`;
+        return step;
+      }
       try {
-        const pipCmd = this.checkBinaryExists("pip3") ? "pip3" : "pip";
         const pipResult = execFileSync(pipCmd, ["install", ...pipPkgs], {
           cwd: skillDir,
           timeout: pipTimeout,
@@ -2994,7 +3424,12 @@ export class SkillManager {
         process.stdout.write(`[SkillManager] Installed pip packages: ${pipPkgs.join(", ")}\n`);
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
-        step.warnings.push(`pip install failed (non-critical, skill may still work): ${errMsg.slice(0, 200)}`);
+        const failedRequired = pipPkgs.filter((p) => pipRequired.has(p));
+        if (failedRequired.length > 0) {
+          step.errors.push(`dependency install failed: required pip package(s) [${failedRequired.join(", ")}]: ${errMsg.slice(0, 200)}`);
+        } else {
+          step.warnings.push(`pip install failed (optional, skill may still work): ${errMsg.slice(0, 200)}`);
+        }
         process.stderr.write(`[SkillManager] pip install failed for skill at ${skillDir}: ${errMsg.slice(0, 200)}\n`);
       }
     }
@@ -3128,6 +3563,24 @@ export class SkillManager {
           return step;
       }
 
+      // ★ R29（A12）：结构化安装统一审批门禁。apt/brew/winget/cargo/go/uv
+      // 在分级器里是 safe（连 caution 都不是），decideShellCommand 恒 allow——
+      // 必须靠 gatePackageInstall 的 approveRiskyOperations 强制人工确认。
+      const gate = this.gatePackageInstall(`${program} ${args.join(" ")}`, {
+        kind: spec.kind, skillDir, specId: spec.id,
+      });
+      if (gate.verdict === "pending") {
+        step.pendingRequestId = gate.requestId;
+        step.status = "warning";
+        step.message = `Install via ${spec.kind} awaiting approval`;
+        return step;
+      }
+      if (gate.verdict !== "allow") {
+        step.status = "failed";
+        step.errors.push(`Install ${gate.verdict === "block" ? "blocked by security policy" : "denied"} (${spec.kind}): ${gate.reason}`);
+        step.message = `Install via ${spec.kind} ${gate.verdict}`;
+        return step;
+      }
       process.stdout.write(`[SkillManager] Executing structured install: ${program} ${args.join(" ")}\n`);
       execFileSync(program, args, { cwd: skillDir, timeout: 120_000, stdio: "pipe", shell: false });
       step.message = `Successfully installed via ${spec.kind}`;
@@ -3586,7 +4039,18 @@ export class SkillManager {
           { risk: "critical", rule: risk.rule, reason: risk.reason, scriptName, skillDir },
           "tool",
         );
-        if (perm.status === "denied") {
+        // ★ R29（A12）：只有「approved」才放行。旧实现只挡 denied，
+        // pending（等待人工确认）会穿透到下面的 execFileSync 裸跑——审批形同虚设。
+        if (perm.status === "pending") {
+          step.pendingRequestId = perm.id;
+          step.status = "warning";
+          step.message = `${scriptName} script awaiting approval`;
+          process.stdout.write(
+            `[SkillManager] ${scriptName} script awaiting approval in ${skillDir} (request ${perm.id})\n`
+          );
+          return step;
+        }
+        if (perm.status !== "approved") {
           step.status = "failed";
           step.errors.push(
             `${scriptName} script blocked: 高危脚本执行已被人工审批拒绝（${risk.reason ?? risk.rule}）`

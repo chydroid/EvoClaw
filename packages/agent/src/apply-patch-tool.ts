@@ -7,7 +7,7 @@
  * 设计要点：
  *   - parsePatch 支持标准 SEARCH/REPLACE 块格式 + 简化版 unified diff
  *   - applyPatch 两阶段：Phase 1 计算所有新内容，Phase 2 原子写盘
- *   - 4-pass 匹配：exact → rstrip → strip → unicode normalize + strip
+ *   - 匹配委托共享引擎 fuzzy-match（9 策略 + 歧义拒绝，R29 起不再首命中即改）
  *   - 路径安全检查：resolve + startsWith + realpath 验证（防 symlink 逃逸）
  *   - tmp 文件名加 .${pid}.${timestamp}.tmp 防并发覆盖
  *   - 失败时找相似度 > 0.6 的行作为 hint
@@ -16,7 +16,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { atomicWriteFile } from "@evoclaw/infrastructure";
-import { isAlreadyApplied } from "./fuzzy-match";
+import { fuzzyFindAndReplace, isAlreadyApplied } from "./fuzzy-match";
 
 export interface PatchHunk {
   relativePath: string;
@@ -48,29 +48,6 @@ export interface PatchResult {
  *   这里用回调把同样的记账交给调用方（工具层持有 sessionId 与两个 registry）。
  */
 export type PatchWriteObserver = (absPath: string, newContent: string) => void;
-
-// ── Unicode 归一化 ───────────────────────────────────────────
-
-const UNICODE_REPLACEMENTS: ReadonlyArray<[RegExp, string]> = [
-  [/\u2018/g, "'"],
-  [/\u2019/g, "'"],
-  [/\u201C/g, '"'],
-  [/\u201D/g, '"'],
-  [/\u2014/g, "-"],
-  [/\u2013/g, "-"],
-  [/\u00A0/g, " "],
-  [/\u2026/g, "..."],
-  [/\u3000/g, " "],
-  [/\uFEFF/g, ""],
-];
-
-function normalizeUnicode(text: string): string {
-  let result = text;
-  for (const [pattern, replacement] of UNICODE_REPLACEMENTS) {
-    result = result.replace(pattern, replacement);
-  }
-  return result;
-}
 
 // ── parsePatch ───────────────────────────────────────────────
 
@@ -134,14 +111,36 @@ export function parsePatch(patchText: string): PatchHunk[] {
       curFile = relativePath;
       i++;
       if (line.includes("Add")) {
-        // Add File：后续行直到下一个 *** 标记即全量内容
+        // Add File：后续行直到下一个 *** 标记即全量内容。
+        // ★ R29（对齐 hermes parse_v4a_patch ADD 语义）：标准 V4A 的 Add File
+        //   正文每行带 `+` 前缀，旧实现原样保留 → 新建文件每行多一个 `+`，
+        //   代码直接语法错误。这里剥掉行首 `+`；同时保留对「无前缀裸内容」
+        //   的容错（历史锁定用例：模型直接写 `export const x = 1;`）。
         const body: string[] = [];
         while (i < lines.length && !lines[i].startsWith("*** ")) {
-          body.push(lines[i]);
+          body.push(lines[i].startsWith("+") ? lines[i].slice(1) : lines[i]);
           i++;
         }
         hunks.push({ relativePath, search: "", replace: body.join("\n"), wholeFile: true });
         continue;
+      }
+      // ★ R29（对齐 hermes lazy-hunk 语义）：Update File 的 hunk 可以**不带 @@**
+      //   直接开始（首行即 hunk 起点）。旧实现 `while startsWith("@@")` 会把
+      //   无 @@ 的整块正文丢弃 → 解析为 0 hunk，报 "No valid hunks" 幽灵错误。
+      //   这里先把无 @@ 的块当单个 hunk 解析，再处理后续显式 @@ hunk。
+      //   守卫：首行必须是 hunk 行（+/-/空格/空行），否则是 SEARCH 块等其它
+      //   语法，留给主循环处理（parseUnifiedHunk 对非 hunk 行会立即 break）。
+      if (
+        i < lines.length &&
+        !lines[i].startsWith("@@") &&
+        !lines[i].startsWith("*** ") &&
+        isHunkBodyLine(lines[i])
+      ) {
+        const lazy = parseUnifiedHunk(lines, i - 1);
+        if (lazy.search || lazy.replace) {
+          hunks.push({ relativePath, search: lazy.search, replace: lazy.replace });
+        }
+        i = lazy.nextI;
       }
       while (i < lines.length && lines[i].startsWith("@@")) {
         const result = parseUnifiedHunk(lines, i);
@@ -329,13 +328,23 @@ function parseDiffPath(s: string): string {
   return cleanPatchPath(s);
 }
 
+/**
+ * hunk 正文行判别：+/-/空格前缀或空行。
+ * 注意 `---`/`+++` 是 unified diff 头而非删除/新增行，必须排除，
+ * 否则 lazy-hunk 会把下一个文件的 diff 头吞进当前块。
+ */
+function isHunkBodyLine(line: string): boolean {
+  if (line.startsWith("---") || line.startsWith("+++")) return false;
+  return line === "" || line.startsWith("+") || line.startsWith("-") || line.startsWith(" ");
+}
+
 function parseUnifiedHunk(
   lines: string[],
   startI: number,
 ): { search: string; replace: string; nextI: number } {
   const searchLines: string[] = [];
   const replaceLines: string[] = [];
-  let i = startI + 1; // 跳过 @@ 行
+  let i = startI + 1; // 跳过 @@ 行（lazy-hunk 调用传 i-1，即从首行开始）
   while (i < lines.length) {
     const line = lines[i];
     if (line.startsWith("@@") || line.startsWith("---") || line.startsWith("+++")) break;
@@ -437,19 +446,28 @@ export async function applyPatch(
       }
     }
 
+    // ★ R29：已落盘检测必须在模糊匹配**之前**（对齐 hermes 两阶段一致性）。
+    // 旧顺序先 seek 再判 already-applied：context_aware 等宽松策略会把
+    // 「新文本已在文件里」的重发 patch 当成高相似命中再替换一遍（幂等但
+    // 丢失 alreadyAppliedHunks 语义），甚至把无关块当匹配静默改写。
+    // 保守判据（new ≥8 字符逐字在、old 已消失）保证不误吞真未应用的编辑。
+    if (isAlreadyApplied(content, hunk.search, hunk.replace)) {
+      alreadyAppliedHunks++; // 语义上已经达成，不写盘
+      continue;
+    }
+
     const result = seekAndReplace(content, hunk.search, hunk.replace);
     if (!result.found) {
-      // 已落盘检测（hermes patch_parser 的两阶段一致性）：上一次 patch 其实
-      // 已经生效、模型又发了一遍时，报「SEARCH 未命中」会把模型推去重读/重发。
-      // 保守判据同 fuzzy-match 的 isAlreadyApplied。
-      if (isAlreadyApplied(content, hunk.search, hunk.replace)) {
-        alreadyAppliedHunks++; // 语义上已经达成，不写盘
-        continue;
-      }
       const hint = result.hint ? ` (similar: ${result.hint})` : "";
+      // 引擎的失败原因（歧义拒绝附行号/escape-drift）比相似行 hint 更可执行，
+      // 有则优先透出；「所有策略均失败」的泛化文案不重复，保留 similar hint。
+      const engineErr =
+        result.error && !result.error.startsWith("未能在文件中找到")
+          ? `：${result.error}`
+          : "";
       errors.push({
         path: hunk.relativePath,
-        reason: `SEARCH block not found${hint}`,
+        reason: `SEARCH block not found${engineErr}${hint}`,
       });
       failedHunks++;
       continue;
@@ -501,79 +519,34 @@ export async function applyPatch(
   return result;
 }
 
-// ── 4-pass 匹配 ──────────────────────────────────────────────
+// ── 匹配（委托共享模糊引擎）──────────────────────────────────
 
 interface SeekResult {
   found: boolean;
   newContent: string;
   hint: string | null;
+  /** 引擎给出的失败原因（歧义拒绝/escape-drift 等），优先于相似行 hint */
+  error?: string | null;
 }
 
+/**
+ * ★ R29（H3 治本，对齐 hermes `_apply_update` → `fuzzy_find_and_replace`）：
+ * 旧实现是 4-pass **首个命中即替换**（exact→rstrip→strip→unicode），
+ * search 在文件里出现多处时静默改第一处——可能改错位置且无任何提示。
+ * 现委托共享引擎 fuzzyFindAndReplace：9 策略 + 歧义拒绝（多处匹配报错并
+ * 附行号/片段，模型下轮即可加上下文）+ escape-drift 检测 + 缩进对齐。
+ * 同包 patch-parser.ts applyHunks 早已走同一引擎，这里是补齐漏网兄弟。
+ */
 function seekAndReplace(content: string, search: string, replace: string): SeekResult {
   if (!search) return { found: false, newContent: content, hint: null };
-
-  // Pass 1: exact substring
-  const idx = content.indexOf(search);
-  if (idx >= 0) {
-    const newContent = content.slice(0, idx) + replace + content.slice(idx + search.length);
-    return { found: true, newContent, hint: null };
-  }
-
-  const contentLines = content.split("\n");
-  const searchLines = search.split("\n");
-
-  // Pass 2: rstrip（行尾去空白）
-  {
-    const pos = findSubarray(contentLines, searchLines, (a, b) => a.replace(/\s+$/, "") === b.replace(/\s+$/, ""));
-    if (pos >= 0) return makeReplace(contentLines, pos, searchLines.length, replace);
-  }
-
-  // Pass 3: strip（首尾去空白）
-  {
-    const pos = findSubarray(contentLines, searchLines, (a, b) => a.trim() === b.trim());
-    if (pos >= 0) return makeReplace(contentLines, pos, searchLines.length, replace);
-  }
-
-  // Pass 4: Unicode 归一化 + strip
-  {
-    const pos = findSubarray(contentLines, searchLines, (a, b) => normalizeUnicode(a).trim() === normalizeUnicode(b).trim());
-    if (pos >= 0) return makeReplace(contentLines, pos, searchLines.length, replace);
-  }
-
-  return { found: false, newContent: content, hint: findSimilarLine(content, search) };
-}
-
-function makeReplace(
-  contentLines: string[],
-  pos: number,
-  searchLen: number,
-  replace: string,
-): SeekResult {
-  const newLines = [
-    ...contentLines.slice(0, pos),
-    ...replace.split("\n"),
-    ...contentLines.slice(pos + searchLen),
-  ];
-  return { found: true, newContent: newLines.join("\n"), hint: null };
-}
-
-function findSubarray(
-  haystack: string[],
-  needle: string[],
-  eq: (a: string, b: string) => boolean,
-): number {
-  if (needle.length === 0 || needle.length > haystack.length) return -1;
-  for (let i = 0; i <= haystack.length - needle.length; i++) {
-    let match = true;
-    for (let j = 0; j < needle.length; j++) {
-      if (!eq(haystack[i + j], needle[j])) {
-        match = false;
-        break;
-      }
-    }
-    if (match) return i;
-  }
-  return -1;
+  const r = fuzzyFindAndReplace(content, search, replace, false);
+  if (r.success) return { found: true, newContent: r.newContent, hint: null };
+  return {
+    found: false,
+    newContent: content,
+    hint: findSimilarLine(content, search),
+    error: r.error,
+  };
 }
 
 // ── 相似行 hint ──────────────────────────────────────────────

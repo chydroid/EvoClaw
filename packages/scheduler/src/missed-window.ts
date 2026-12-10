@@ -92,10 +92,36 @@ export interface MissedCountResult {
  * 双封顶：MAX_COUNTED_SLOTS 槽 或 MAX_WALK_MS 墙钟（超长停机 count 为下界并标注 capped）。
  * 表达式无法解析时返回 0（不应发生——createTask 已校验）。
  */
+/**
+ * ★ R29（A11）：把绝对时刻投影到指定 IANA 时区的墙上钟字段。
+ * CronExpression.matches 读 date.getHours()（宿主本地时区），任务级 timezone
+ * 非宿主时区时 missed 窗口计数会整段漂移。Intl 分解出目标时区的年月日时分
+ * 再匹配；无效时区回退宿主本地（与 node-cron 校验路径一致）。
+ */
+function zonedWallClock(date: Date, timezone?: string): Date {
+  if (!timezone) return date;
+  let parts: Intl.DateTimeFormatPart[];
+  try {
+    parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+    }).formatToParts(date);
+  } catch {
+    return date;
+  }
+  const value = (type: Intl.DateTimeFormatPartTypes) =>
+    Number(parts.find((p) => p.type === type)?.value ?? 0);
+  // 本地时间构造器生成「墙上钟投影」——CronExpression.matches 读本地 getters，
+  // 故必须让本地 getters 返回目标时区的字段值（不能用 UTC setter）。
+  const wall = new Date(value("year"), value("month") - 1, value("day"), value("hour"), value("minute"), 0, 0);
+  return wall;
+}
+
 export function countMissedSlots(
   expr: string,
   fromMs: number,
   toMs: number,
+  timezone?: string,
 ): MissedCountResult {
   let parser;
   try {
@@ -119,7 +145,8 @@ export function countMissedSlots(
   candidate.setSeconds(0, 0);
   for (let cursor = cursor0; cursor <= horizon; cursor += 60_000) {
     candidate.setTime(cursor);
-    if (parser.matches(candidate)) {
+    const wall = zonedWallClock(candidate, timezone);
+    if (parser.matches(wall)) {
       count += 1;
       lastMissedAt = cursor;
       if (count >= MAX_COUNTED_SLOTS) return { count, capped: true, lastMissedAt };

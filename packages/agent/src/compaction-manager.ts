@@ -13,6 +13,18 @@
 import * as fs from "fs";
 import * as path from "path";
 import { atomicWriteFileSync } from "@evoclaw/core";
+import { redactSensitiveText } from "@evoclaw/security";
+
+/**
+ * ★ R29（C11，对齐 hermes _redact_compaction_text）：压缩派生文本统一脱敏。
+ * 摘要/keyFacts/decisions/pendingItems 会持久化到 data/compactions/*.json 并
+ * 冲刷长期记忆——LLM 摘要 prompt 里的 NEVER-credentials 只是软约束，规则提取
+ * 路径更是逐字复制对话原文。确定性兜底：所有派生文本在入库/注入前过一遍
+ * redactSensitiveText（30+ 前缀模式 + 凭据语境裸值）。
+ */
+function redactCompactionText(text: string): string {
+  return redactSensitiveText(text).redacted;
+}
 
 export interface CompactionSummary {
   /** Unique ID for this compaction */
@@ -185,6 +197,16 @@ export class CompactionManager {
   // ── 反抖动与失败冷却（借鉴 hermes-agent context_compressor.py） ──
   /** 连续无效压缩次数（节省 < 10%）。>=2 时跳过后续压缩。 */
   private ineffectiveCompressionCount = 0;
+  /**
+   * ★ R29（C11/C2，hermes _anti_thrash_recovery_deadline）：反抖熔断**不得永久**。
+   * 达到 2 strikes 后记录恢复截止时间（wall-clock 5min）；到期在 shouldSkipCompaction
+   * 中允许一次探针（计数降到 1 strike）——探针仍无效则立即重新熔断，但会话在积累了
+   * 可压缩内容后能够自动恢复，而不是永远撞到 provider 硬上限。
+   */
+  private antiThrashRecoveryAt = 0;
+  /** 探针已放行、等待 recordCompressionEffect 裁决期间为 true——防止重复调用重复挂截止。 */
+  private antiThrashProbeGranted = false;
+  private static readonly ANTI_THRASH_RECOVERY_MS = 300_000;
   /** 摘要失败冷却到期时间戳（ms）。冷却期内跳过压缩。 */
   private summaryFailureCooldownUntil = 0;
   /** 瞬态错误冷却时长（ms） */
@@ -222,8 +244,20 @@ export class CompactionManager {
    * @returns true 表示应跳过压缩
    */
   shouldSkipCompaction(): boolean {
-    // 反抖动：连续无效压缩
+    // ★ R29（C2）：反抖熔断的 5min  probation 探针（hermes #14694 同语义）。
+    // 熔断时惰性挂恢复截止（只挂一次），到期把计数降到 1 strike，允许一次压缩；
+    // 若探针仍无效，recordCompressionEffect 会立即重新累积到 2 并再次熔断。
     if (this.ineffectiveCompressionCount >= CompactionManager.INEFFECTIVE_LIMIT) {
+      if (this.antiThrashProbeGranted) return false; // 探针已放行，等裁决
+      const now = Date.now();
+      if (this.antiThrashRecoveryAt <= 0) {
+        this.antiThrashRecoveryAt = now + CompactionManager.ANTI_THRASH_RECOVERY_MS;
+      } else if (now >= this.antiThrashRecoveryAt) {
+        this.antiThrashRecoveryAt = 0;
+        this.antiThrashProbeGranted = true;
+        this.ineffectiveCompressionCount = 1;
+        return false;
+      }
       return true;
     }
     // 失败冷却
@@ -244,9 +278,12 @@ export class CompactionManager {
     const savedRatio = 1 - compactedTokens / originalTokens;
     if (savedRatio < CompactionManager.INEFFECTIVE_RATIO) {
       this.ineffectiveCompressionCount++;
+      this.antiThrashProbeGranted = false; // 探针已裁决：无效 → 立即重熔断
     } else {
-      // 有效压缩 → 重置计数器
+      // 有效压缩 → 重置计数器（含恢复探针成功后的解除熔断）
       this.ineffectiveCompressionCount = 0;
+      this.antiThrashRecoveryAt = 0;
+      this.antiThrashProbeGranted = false;
     }
   }
 
@@ -303,6 +340,8 @@ export class CompactionManager {
   /** 重置反抖动和冷却状态（用于测试或手动恢复）。 */
   resetCompactionState(): void {
     this.ineffectiveCompressionCount = 0;
+    this.antiThrashRecoveryAt = 0;
+    this.antiThrashProbeGranted = false;
     this.summaryFailureCooldownUntil = 0;
   }
 
@@ -401,7 +440,9 @@ export class CompactionManager {
     // 添加摘要结束标记，明确界定摘要边界
     summaryParts.push(SUMMARY_END_MARKER);
 
-    let summary = summaryParts.join("\n");
+    // ★ R29（C11）：先脱敏再截断——hermes 同款顺序。截断先行会把密钥身体
+    // 切成两半，正则匹配不到完整前缀+长度门槛，残段原样落盘。
+    let summary = redactCompactionText(summaryParts.join("\n"));
     // CJK 安全截断：不在 UTF-16 代理对中间截断
     if (summary.length > this.config.maxSummaryLength) {
       const maxLen = this.config.maxSummaryLength - 3;
@@ -421,9 +462,10 @@ export class CompactionManager {
       parentSessionId: sessionId,
       successorSessionId: successorId,
       summary,
-      keyFacts: keyFacts.slice(0, 10),
-      decisions: decisions.slice(0, 8),
-      pendingItems: pendingItems.slice(0, 8),
+      // ★ R29（C11）：规则提取逐字复制对话原文，凭据同样可能进入这三个数组
+      keyFacts: keyFacts.slice(0, 10).map(redactCompactionText),
+      decisions: decisions.slice(0, 8).map(redactCompactionText),
+      pendingItems: pendingItems.slice(0, 8).map(redactCompactionText),
       compactedTurnCount: olderTurns.length,
       timestamp: new Date().toISOString(),
     };
@@ -448,7 +490,11 @@ export class CompactionManager {
   /** Build system prompt injection for successor session */
   buildSuccessorPrompt(compaction: CompactionSummary): string {
     // 剥离历史前缀，防止过时指令（如"resume exactly"）存活
-    const cleanSummary = stripHistoricalPrefixes(compaction.summary, HISTORICAL_SUMMARY_PREFIXES);
+    // ★ R29（C11）：摘要可能来自 LLM/prepared 替换（绕过 buildSummary 的脱敏），
+    // 注入 successor prompt 前统一兜底（hermes _with_summary_prefix 同点位）。
+    const cleanSummary = redactCompactionText(
+      stripHistoricalPrefixes(compaction.summary, HISTORICAL_SUMMARY_PREFIXES),
+    );
     const parts: string[] = [
       `${SUCCESSOR_PREFIX} "${compaction.parentSessionId}". Previous context has been compacted.]`,
       ``,
@@ -463,13 +509,13 @@ export class CompactionManager {
 
     if (compaction.keyFacts.length > 0) {
       parts.push(
-        `Key facts remembered: ${compaction.keyFacts.join("; ")}`,
+        `Key facts remembered: ${compaction.keyFacts.map(redactCompactionText).join("; ")}`,
       );
     }
 
     if (compaction.pendingItems.length > 0) {
       parts.push(
-        `Items still pending: ${compaction.pendingItems.join("; ")}`,
+        `Items still pending: ${compaction.pendingItems.map(redactCompactionText).join("; ")}`,
       );
     }
 
@@ -508,7 +554,8 @@ export class CompactionManager {
     };
   } {
     return {
-      content: compaction.summary,
+      // ★ R29（C11）：长期记忆冲刷是第二个持久化出口，同样确定性脱敏
+      content: redactCompactionText(compaction.summary),
       type: "conversation",
       metadata: {
         source: "session_compaction",
@@ -516,9 +563,9 @@ export class CompactionManager {
         successorSessionId: compaction.successorSessionId,
         tags: ["compaction", "conversation"],
         importance: 0.7,
-        keyFacts: compaction.keyFacts,
-        decisions: compaction.decisions,
-        pendingItems: compaction.pendingItems,
+        keyFacts: compaction.keyFacts.map(redactCompactionText),
+        decisions: compaction.decisions.map(redactCompactionText),
+        pendingItems: compaction.pendingItems.map(redactCompactionText),
       },
     };
   }
@@ -570,13 +617,17 @@ export class CompactionManager {
     const LANGUAGE_RULE = hasUserTurn
       ? "Write the summary in the language of the user's own messages (not assistant replies, earlier summaries, or tool output) — do not translate or switch to another language."
       : "This session contains no user-authored turns. Write the summary in the dominant natural language of the source turns being summarized.";
+    // ★ R29（C11，hermes _serialize_turns 同点位）：先脱敏再截断——
+    // 摘要 prompt 会发给辅助 LLM provider，对话原文里的凭据不应原样出境；
+    // 截断先行会把密钥切成残段逃过正则（与 buildSummary 同一顺序纪律）。
     const conversation = turns
       .filter((t) => t.content)
-      .map((t) =>
-        t.role === "user"
-          ? `<real_user_turn>\n${t.content!.slice(0, 500)}\n</real_user_turn>`
-          : `<assistant_turn>\n${t.content!.slice(0, 500)}\n</assistant_turn>`
-      )
+      .map((t) => {
+        const safe = redactCompactionText(t.content!).slice(0, 500);
+        return t.role === "user"
+          ? `<real_user_turn>\n${safe}\n</real_user_turn>`
+          : `<assistant_turn>\n${safe}\n</assistant_turn>`;
+      })
       .join("\n\n");
 
     // ★ R15：结构化章节 + 脱敏 + 认识论姿态 + 过去时（见方法注释）。
@@ -761,7 +812,16 @@ export class CompactionManager {
         } catch (err) { process.stderr.write(`[CompactionManager] Failed to parse existing compaction file "${filePath}":` + " " + err + "\n"); }
       }
 
-      existing.push(compaction);
+      // ★ R29（C11）：落盘前最后一道确定性脱敏。compaction 可能携带 LLM/prepared
+      // 替换后的 summary（绕过 buildSummary），磁盘是泄漏的终点站，必须兜底。
+      const safeCompaction: CompactionSummary = {
+        ...compaction,
+        summary: redactCompactionText(compaction.summary),
+        keyFacts: compaction.keyFacts.map(redactCompactionText),
+        decisions: compaction.decisions.map(redactCompactionText),
+        pendingItems: compaction.pendingItems.map(redactCompactionText),
+      };
+      existing.push(safeCompaction);
       // 使用原子写入，防止崩溃时产生截断 JSON
       atomicWriteFileLocal(filePath, JSON.stringify(existing, null, 2));
     } catch (err) {

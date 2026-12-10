@@ -121,3 +121,92 @@ describe("coerceToolArguments：dispatch 级契约（对齐 hermes terminal noti
     expect(r.args.message_id).toBe("1734567890123456789"); // 9.1e18 > 2^53，精确保留
   });
 });
+
+/**
+ * R29（对齐 hermes arg_coercion.py 保守契约）：部分解析腐蚀缺陷族治本。
+ * 旧实现 parseInt/parseFloat 部分解析（"42abc"→42、"1e3"→1）、""→false、
+ * 原生 number→boolean、number→string 全是静默语义改写。
+ */
+describe("R29：整串解析 + 保守契约", () => {
+  it("integer：部分解析字符串保留原文（'42abc' 不再腐蚀成 42）", () => {
+    const schema: JsonSchema = { type: "integer" };
+    const r = coerceValue("42abc", schema);
+    expect(r.value).toBe("42abc");
+    expect(r.coerced).toBe(false);
+  });
+
+  it("integer：科学记数法整串解析（'1e3' → 1000，不再被 parseInt 截成 1）", () => {
+    const schema: JsonSchema = { type: "integer" };
+    expect(coerceValue("1e3", schema).value).toBe(1000);
+  });
+
+  it("integer：小数字符串保留原文（'3.7' 不再 trunc 成 3——截断是信息丢失）", () => {
+    const schema: JsonSchema = { type: "integer" };
+    const r = coerceValue("3.7", schema);
+    expect(r.value).toBe("3.7");
+    expect(r.coerced).toBe(false);
+  });
+
+  it("integer：整值小数形式可转（'3.0' → 3，无信息丢失）", () => {
+    const schema: JsonSchema = { type: "integer" };
+    expect(coerceValue("3.0", schema).value).toBe(3);
+  });
+
+  it("number：'Infinity'/'NaN' 拒绝（JSON.stringify 会变 null，等于丢参数）", () => {
+    const schema: JsonSchema = { type: "number" };
+    expect(coerceValue("Infinity", schema).value).toBe("Infinity");
+    expect(coerceValue("-Infinity", schema).value).toBe("-Infinity");
+    expect(coerceValue("NaN", schema).value).toBe("NaN");
+    expect(coerceValue("12abc", schema).value).toBe("12abc");
+  });
+
+  it("number：空串/纯空白不转 0（'' 不是数字）", () => {
+    const schema: JsonSchema = { type: "number" };
+    expect(coerceValue("", schema).value).toBe("");
+    expect(coerceValue("   ", schema).value).toBe("   ");
+  });
+
+  it("boolean：只认 true/false；'1'/'yes'/'' 不猜（空串→false 是静默改写）", () => {
+    const schema: JsonSchema = { type: "boolean" };
+    expect(coerceValue("TRUE", schema).value).toBe(true);
+    expect(coerceValue(" False ", schema).value).toBe(false);
+    expect(coerceValue("1", schema).value).toBe("1");
+    expect(coerceValue("yes", schema).value).toBe("yes");
+    expect(coerceValue("", schema).value).toBe("");
+    expect(coerceValue("", schema).coerced).toBe(false);
+  });
+
+  it("原生 number/boolean 不跨类型改写（hermes：只修字符串）", () => {
+    expect(coerceValue(1, { type: "boolean" }).value).toBe(1);
+    expect(coerceValue(0, { type: "boolean" }).value).toBe(0);
+    expect(coerceValue(true, { type: "integer" }).value).toBe(true);
+    expect(coerceValue(42, { type: "string" }).value).toBe(42);
+    expect(coerceValue(3.7, { type: "integer" }).value).toBe(3.7); // 不再 trunc
+  });
+
+  it("schema 允许 null 时字符串 'null' → null（hermes _coerce_value）", () => {
+    expect(coerceValue("null", { type: ["string", "null"] }).value).toBeNull();
+    expect(coerceValue(" NULL ", { anyOf: [{ type: "string" }, { type: "null" }] }).value).toBeNull();
+    // 不允许 null 的 schema：'null' 是合法字符串，原样
+    expect(coerceValue("null", { type: "string" }).value).toBe("null");
+  });
+
+  it("嵌套容器内的字符串仍按 schema 修复（JSON 字符串元素/子字段）", () => {
+    const schema: JsonSchema = {
+      type: "object",
+      properties: {
+        nums: { type: "array", items: { type: "integer" } },
+        cfg: { type: "object", properties: { flag: { type: "boolean" } } },
+      },
+    };
+    const r = coerceToolArguments({ nums: ["1", "2"], cfg: { flag: "true" } }, schema);
+    expect(r.args.nums).toEqual([1, 2]);
+    expect((r.args.cfg as Record<string, unknown>).flag).toBe(true);
+  });
+
+  it("type:string 的 JSON 形字符串不被误解析（schema-guided）", () => {
+    const schema: JsonSchema = { type: "string" };
+    expect(coerceValue('{"a":1}', schema).value).toBe('{"a":1}');
+    expect(coerceValue("[1,2]", schema).value).toBe("[1,2]");
+  });
+});

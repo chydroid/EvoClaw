@@ -13,7 +13,7 @@
  * 6. trimmed_boundary    — 仅首尾行去空白
  * 7. unicode_normalized  — 智能引号/em-dash 等 Unicode 归一化
  * 8. block_anchor        — 首尾行锚定 + 中间相似度
- * 9. context_aware       — 50% 行相似度阈值
+ * 9. context_aware       — 锚定逐行相似度（每非空行 ≥0.80，hermes 安全地板）
  *
  * 命中后：
  * - escape-drift 检测：阻止 `\'` / `\"` 序列化伪影污染文件
@@ -193,51 +193,121 @@ function strategyUnicodeNormalized(content: string, oldStr: string): Match[] {
   const normContent = unicodeNormalize(content);
   const normOld = unicodeNormalize(oldStr);
   if (normContent === content && normOld === oldStr) return [];
-  return findViaStringMatch(normContent, normOld, content);
+  // ★ R29（对齐 hermes _strategy_unicode_normalized）：归一化可能**变长**
+  //   （em-dash→"--"、省略号→"..."），旧 findViaStringMatch 在长度变化时直接
+  //   放弃 → 策略 7 对含 em-dash/省略号的文件整体失效。现按 hermes
+  //   _build_orig_to_norm_map 建位置映射，把归一化空间的命中映射回原文区间；
+  //   并补 hermes 的 line_trimmed 回退（exact 不中时按行去空白再试）。
+  const normMatches =
+    strategyExact(normContent, normOld).length > 0
+      ? strategyExact(normContent, normOld)
+      : strategyLineTrimmed(normContent, normOld);
+  if (normMatches.length === 0) return [];
+  return mapNormSpansToOrig(content, normMatches);
+}
+
+/**
+ * 原文索引 → 归一化索引映射（长度 len(content)+1，末位哨兵）。
+ * 对标 hermes `_build_orig_to_norm_map`：单字符可展开成多字符。
+ */
+function buildOrigToNormMap(original: string): number[] {
+  const result: number[] = [];
+  let normPos = 0;
+  for (const ch of original) {
+    result.push(normPos);
+    const repl = UNICODE_MAP[ch];
+    normPos += repl !== undefined ? repl.length : ch.length;
+  }
+  result.push(normPos);
+  return result;
+}
+
+/** 归一化空间命中区间 → 原文区间（对标 hermes _map_positions_norm_to_orig） */
+function mapNormSpansToOrig(original: string, normMatches: Match[]): Match[] {
+  const origToNorm = buildOrigToNormMap(original);
+  const normToOrigStart = new Map<number, number>();
+  for (let origPos = 0; origPos < origToNorm.length - 1; origPos++) {
+    const n = origToNorm[origPos];
+    if (!normToOrigStart.has(n)) normToOrigStart.set(n, origPos);
+  }
+  const results: Match[] = [];
+  for (const [normStart, normEnd] of normMatches) {
+    const origStart = normToOrigStart.get(normStart);
+    if (origStart === undefined) continue;
+    let origEnd = origStart;
+    while (origEnd < origToNorm.length - 1 && origToNorm[origEnd] < normEnd) origEnd++;
+    results.push([origStart, origEnd]);
+  }
+  return results;
 }
 
 /** 8. block_anchor — 首尾行锚定 + 中间相似度 */
 function strategyBlockAnchor(content: string, oldStr: string): Match[] {
-  const oldLines = oldStr.split("\n");
-  if (oldLines.length < 3) return [];
+  // ★ R29（对齐 hermes _strategy_block_anchor）：
+  //   - 锚行在**归一化**空间比较（em-dash 等漂移不破坏锚定），区间仍按原文行计算；
+  //   - 候选唯一时阈值 0.50，多候选 0.70（hermes 注释：0.10/0.30 曾匹配无关块，
+  //     这是安全地板）；旧实现固定 0.6 且只取首个尾锚，漏配/误配两头都占。
+  const oldLines = unicodeNormalize(oldStr).split("\n");
+  if (oldLines.length < 2) return [];
   const firstLine = oldLines[0].trim();
   const lastLine = oldLines[oldLines.length - 1].trim();
+  const n = oldLines.length;
 
   const lines = content.split("\n");
+  const normLines = unicodeNormalize(content).split("\n");
+  const candidates: number[] = [];
+  for (let i = 0; i + n <= normLines.length; i++) {
+    if (normLines[i].trim() === firstLine && normLines[i + n - 1].trim() === lastLine) {
+      candidates.push(i);
+    }
+  }
+  const threshold = candidates.length === 1 ? 0.5 : 0.7;
+  const patternMiddle = oldLines.slice(1, -1).join("\n");
+
   const matches: Match[] = [];
   let charIdx = 0;
+  const offsets: number[] = [];
   for (let i = 0; i < lines.length; i++) {
-    if (lines[i].trim() !== firstLine) { charIdx += lines[i].length + 1; continue; }
-    for (let j = i + oldLines.length - 1; j < lines.length; j++) {
-      if (lines[j].trim() !== lastLine) continue;
-      const actual = lines.slice(i, j + 1).join("\n");
-      const sim = similarity(oldStr, actual);
-      if (sim >= 0.6) {
-        const start = charIdx;
-        const end = start + actual.length;
-        matches.push([start, end]);
-      }
-      break;
-    }
+    offsets.push(charIdx);
     charIdx += lines[i].length + 1;
+  }
+  for (const i of candidates) {
+    if (n > 2) {
+      const contentMiddle = normLines.slice(i + 1, i + n - 1).join("\n");
+      if (similarity(contentMiddle, patternMiddle) < threshold) continue;
+    }
+    const block = lines.slice(i, i + n).join("\n");
+    matches.push([offsets[i], offsets[i] + block.length]);
   }
   return matches;
 }
 
-/** 9. context_aware — 50% 行相似度阈值 */
+/**
+ * 9. context_aware — 锚定逐行相似度（最后手段）。
+ * ★ R29（对齐 hermes _strategy_context_aware 安全地板）：旧实现「50% 的行
+ *   相似度 ≥0.5 即接受」会把**无关块**当成匹配（实证：search `function baz() {}`
+ *   命中 `function foo() {}`，LCS≈0.82）——静默改错位置比匹配失败更危险。
+ *   hermes 判据：首/尾锚行 ≥0.80，且**每个非空行** ≥0.80（空行豁免）。
+ */
 function strategyContextAware(content: string, oldStr: string): Match[] {
   const oldLines = oldStr.split("\n");
   const lines = content.split("\n");
+  const n = oldLines.length;
+  if (n > lines.length) return [];
+  const firstPat = oldLines[0].trim();
+  const lastPat = oldLines[n - 1].trim();
+
   const matches: Match[] = [];
   let charIdx = 0;
-  for (let i = 0; i <= lines.length - oldLines.length; i++) {
-    let matched = 0;
-    for (let k = 0; k < oldLines.length; k++) {
-      if (similarity(oldLines[k], lines[i + k]) >= 0.5) matched++;
-    }
-    if (matched / oldLines.length >= 0.5) {
-      const block = lines.slice(i, i + oldLines.length).join("\n");
-      matches.push([charIdx, charIdx + block.length]);
+  for (let i = 0; i <= lines.length - n; i++) {
+    const block = lines.slice(i, i + n);
+    if (
+      similarity(firstPat, block[0].trim()) >= 0.8 &&
+      similarity(lastPat, block[n - 1].trim()) >= 0.8 &&
+      oldLines.every((p, k) => !p.trim() || similarity(p.trim(), block[k].trim()) >= 0.8)
+    ) {
+      const joined = block.join("\n");
+      matches.push([charIdx, charIdx + joined.length]);
     }
     charIdx += lines[i].length + 1;
   }
@@ -273,30 +343,6 @@ function findViaLineNormalization(
       matches.push([charIdx, charIdx + block.length]);
     }
     charIdx += contentLines[i].length + 1;
-  }
-  return matches;
-}
-
-/** 归一化字符串匹配，返回原 content 的位置区间 */
-function findViaStringMatch(
-  normContent: string,
-  normOld: string,
-  origContent: string,
-): Match[] {
-  // 简化：归一化后位置一一对应（仅适用于字符级归一化，不改变长度的情况）
-  if (normContent === origContent) {
-    return strategyExact(normContent, normOld);
-  }
-  // 对于长度不变的归一化（如 Unicode→ASCII 多对一），用归一化后做 indexOf
-  // 然后通过累计偏移映射回原 content。这里保守处理：仅当长度不变时使用。
-  if (normContent.length !== origContent.length) return [];
-  const matches: Match[] = [];
-  let from = 0;
-  while (true) {
-    const idx = normContent.indexOf(normOld, from);
-    if (idx === -1) break;
-    matches.push([idx, idx + normOld.length]);
-    from = idx + 1;
   }
   return matches;
 }

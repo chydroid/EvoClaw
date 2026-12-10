@@ -1,4 +1,4 @@
-import { type LongTermMemory, type MemoryEntry, type MemorySearchQuery, type MemorySearchResult, DEFAULT_EMBEDDING_DIMENSION, COSINE_SIMILARITY_THRESHOLD, atomicWriteFileSync } from "@evoclaw/core";
+import { type LongTermMemory, type MemoryEntry, type MemorySearchQuery, type MemorySearchResult, DEFAULT_EMBEDDING_DIMENSION, COSINE_SIMILARITY_THRESHOLD, atomicWriteFileSync, readJsonArraySafe } from "@evoclaw/core";
 import { applyPragmas, DEFAULT_PRODUCTION_PRAGMAS } from "@evoclaw/infrastructure";
 import { randomUUID } from "crypto";
 import * as fs from "fs";
@@ -36,6 +36,8 @@ export class LongTermMemoryStore implements LongTermMemory {
   private saveTimer: NodeJS.Timeout | null = null;
   private expireTimer: NodeJS.Timeout | null = null;
   private dirty = false;
+  /** ★ R29（A9）：JSON 文件损坏已隔离 → fail-closed 停止写回，避免空数组覆盖备份外的原数据。 */
+  private loadCorrupted = false;
   private sqliteDb: SqliteDatabase | null = null;
   /**
    * SQLite 降级标志：saveToSqlite 失败时置为 true。
@@ -142,9 +144,12 @@ export class LongTermMemoryStore implements LongTermMemory {
     // Fallback to JSON file（sqliteDegraded 时为合并路径：JSON 条目以 id 覆盖 SQLite 条目）
     try {
       if (fs.existsSync(MEMORY_FILE)) {
-        const raw = fs.readFileSync(MEMORY_FILE, "utf-8");
-        const data = JSON.parse(raw);
-        if (Array.isArray(data)) {
+        // ★ R29（A9）：损坏文件先隔离为 .bak 再以空集启动；loadCorrupted=true
+        // 让 saveToDisk fail-closed——绝不把空数组原子写回覆盖原数据。
+        const data = readJsonArraySafe<MemoryEntry>(MEMORY_FILE);
+        if (data === null) {
+          this.loadCorrupted = true;
+        } else {
           for (const item of data) {
             const entry: MemoryEntry = {
               ...item,
@@ -172,6 +177,10 @@ export class LongTermMemoryStore implements LongTermMemory {
 
   private saveToDisk(): void {
     if (!this.dirty) return;
+    if (this.loadCorrupted) {
+      process.stderr.write("[LongTermMemory] Refusing to overwrite corrupt long-term.json (quarantined .bak kept; restore or rebuild explicitly)\n");
+      return;
+    }
     // 安全：仅在成功写入后才清除 dirty 标志。
     // 旧实现在 try 之前就 dirty=false，写入失败时数据永久丢失且不重试。
     try {

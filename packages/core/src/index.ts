@@ -133,7 +133,7 @@ export { ConfigRPC } from "./config-rpc";
 export type { ConfigValue, ConfigChange, ConfigValidator as ConfigRPCValidator, ConfigSchemaEntry, ConfigRPCConfig } from "./config-rpc";
 
 // Atomic file writes — temp + fsync + rename with EXDEV fallback
-export { atomicWriteFileSync, atomicReplaceSync } from "./atomic-write";
+export { atomicWriteFileSync, atomicReplaceSync, readJsonArraySafe } from "./atomic-write";
 export type { AtomicWriteOptions } from "./atomic-write";
 
 export { OnboardingWizard } from "./onboarding";

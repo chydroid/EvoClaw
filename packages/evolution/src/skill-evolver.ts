@@ -516,6 +516,12 @@ Reason: <brief reason>`;
           throw new Error(`path escape: ${relative}`);
         }
         if (op.type === "add") {
+          // ★ R29（M7 举一反三，对齐 hermes `_apply_add` fail-closed）：
+          // Add File 拒绝覆盖已存在文件——进化 patch 误发 Add 时旧实现会
+          // 静默毁掉技能现有内容。改用 Update File 才是合法修改路径。
+          if (!planned.has(full) && fs.existsSync(full)) {
+            throw new Error(`add ${relative} 失败：文件已存在 — 请改用 Update File，不要用 Add File 覆盖`);
+          }
           planned.set(full, op.addContent ?? "");
           continue;
         }

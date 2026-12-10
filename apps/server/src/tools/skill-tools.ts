@@ -107,9 +107,30 @@ export function registerAutoSkillTools(
 
   // ── action=install（原 skill_install）────────────────────────
   const handleInstall = async (params: Record<string, unknown>) => {
-    const skillPath = String(params.path || "");
+    const skillPath = String(params.path || "").trim();
+    // ★ R29（A2）：空路径早拒。旧实现把 "" 传给 installSkill → normalizeSkillEntryPath
+    // 对空串抛模糊错误，模型难以据此修正。明确告知需要 path 参数。
+    if (!skillPath) {
+      return { success: false, error: "install 需要 path 参数（SKILL.md 文件路径或技能目录）" };
+    }
     try {
       const installed = await skillManager.installSkill(skillPath);
+      // ★ R29（A12）：安装脚本/依赖等待人工审批 → 上抛 requiresPermission，
+      // 让 llm-caller 登记 pendingOperations，审批通过后 approveAndExecute 重放
+      // 本 handler → installSkill 命中 pendingInstallScripts 续跑 Phase 4。
+      const pendingRequestId = skillManager.getLastPendingInstallRequestId();
+      if (pendingRequestId) {
+        return {
+          success: false,
+          requiresPermission: true,
+          requestId: pendingRequestId,
+          operation: "skill_install",
+          skillId: installed.id,
+          skillName: installed.name,
+          description: `技能「${installed.name}」已注册，安装脚本/依赖等待人工审批`,
+          error: "Awaiting approval: 安装脚本/依赖需人工确认后执行",
+        };
+      }
       return { success: true, skillId: installed.id, skillName: installed.name, description: installed.description };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
@@ -326,7 +347,7 @@ export function registerAutoSkillTools(
           s.name.toLowerCase().replace(/[-_\s]/g, "") === name.toLowerCase().replace(/[-_\s]/g, "")
         );
         if (exact.length > 0) {
-          errors.push(`A skill with the same name "${exact[0].name}" already exists. Use skill_improve to update it instead.`);
+          errors.push(`A skill with the same name "${exact[0].name}" already exists. To update it, edit that skill's SKILL.md and reload it (skillManager.reloadSkillFromDisk or the WebUI skills page refresh).`);
         } else {
           // Fuzzy match: check if name is too similar to existing skills
           const normalize = (s: string) => s.toLowerCase().replace(/[-_\s]/g, "");
@@ -335,7 +356,7 @@ export function registerAutoSkillTools(
             const existingNorm = normalize(s.name);
             // Levenshtein-like check: if one name is a substring of the other or they share most characters
             if (existingNorm.includes(normalizedName) || normalizedName.includes(existingNorm)) {
-              errors.push(`Skill name "${name}" is too similar to existing skill "${s.name}". Use skill_improve to update it instead.`);
+              errors.push(`Skill name "${name}" is too similar to existing skill "${s.name}". To update it, edit that skill's SKILL.md and reload it (skillManager.reloadSkillFromDisk or the WebUI skills page refresh).`);
               break;
             }
             // Jaccard similarity on character bigrams
@@ -348,7 +369,7 @@ export function registerAutoSkillTools(
             const union = bigramsA.size + bigramsB.size - intersection;
             const similarity = union > 0 ? intersection / union : 0;
             if (similarity > 0.7) {
-              errors.push(`Skill name "${name}" is too similar to existing skill "${s.name}" (similarity ${(similarity * 100).toFixed(0)}%). Use skill_improve to update it instead.`);
+              errors.push(`Skill name "${name}" is too similar to existing skill "${s.name}" (similarity ${(similarity * 100).toFixed(0)}%). To update it, edit that skill's SKILL.md and reload it (skillManager.reloadSkillFromDisk or the WebUI skills page refresh).`);
               break;
             }
           }
@@ -374,8 +395,22 @@ export function registerAutoSkillTools(
     // --- Create the skill ---
     try {
       const fsLib = await import("node:fs");
-      const skillDir = path.resolve(__dirname, "..", "..", "..", "data", "skills", name);
-      const skillContent = `# ${name}\n\n> ${desc}\n\n## Instructions\n\n${instructions}\n\n## Config\n\n\`\`\`yaml\nname: ${name}\ndescription: "${desc.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r')}"\nversion: 1.0.0\ncategory: custom\ninputs:\n  query:\n    type: string\n    required: true\n\`\`\`\n`;
+      // ★ R29（A2）：技能根必须取 skillManager.getDataSkillsDir()（单一真相，
+      // 尊重 EvoClaw_DATA_DIR）。旧实现 __dirname 相对拼到 apps/server/data/skills，
+      // 与 server 启动扫描的 repo/data/skills 是两棵树 → 创建的技能永不被加载。
+      const skillDir = path.join(skillManager.getDataSkillsDir(), name);
+      // ★ R29（A2）：description 等字段必须写进 YAML frontmatter。旧实现只把
+      // name/description 放进正文 ```yaml Config 块，核心解析器（gray-matter）读不到
+      // → meta.description="" → validateManifest 报「description required」硬拒，
+      // 且质量分缺 name/description/tools 三项扣到 0.3 < 0.4 门槛。frontmatter 用
+      // 扁平键值（agentskills 拒绝嵌套 metadata；tools 供质量校验，核心解析器忽略）。
+      const yamlEscape = (s: string) => s
+        .replace(/\\/g, "\\\\")
+        .replace(/"/g, '\\"')
+        .replace(/\n/g, "\\n")
+        .replace(/\r/g, "\\r");
+      const frontmatter = `---\nname: ${name}\nversion: 1.0.0\ndescription: "${yamlEscape(desc)}"\nauthor: EvoClaw\ncategory: custom\ntools: [skill_manage]\n---\n\n`;
+      const skillContent = `${frontmatter}# ${name}\n\n> ${desc}\n\n## Instructions\n\n${instructions}\n\n## Config\n\n\`\`\`yaml\nname: ${name}\ndescription: "${yamlEscape(desc)}"\nversion: 1.0.0\ncategory: custom\ninputs:\n  query:\n    type: string\n    required: true\n\`\`\`\n`;
       // 修复（SKILL-1）：原实现把**绝对**路径传给 FileSystemManager.createFile，
       // 其 resolvePath 拒绝任何绝对路径（"absolute paths are not allowed"）→
       // fileSystemManager 已注册时 skill_create 恒失败。且 server 中该服务
@@ -385,6 +420,21 @@ export function registerAutoSkillTools(
       fsLib.mkdirSync(skillDir, { recursive: true });
       fsLib.writeFileSync(path.join(skillDir, "SKILL.md"), skillContent, "utf-8");
       const installed = await skillManager.installSkill(skillDir);
+      // ★ R29（A12）：与 handleInstall 同口径——安装脚本/依赖若挂起人工审批，
+      // 如实回报 requiresPermission，不得谎报「ready to use」。
+      const pendingRequestId = skillManager.getLastPendingInstallRequestId();
+      if (pendingRequestId) {
+        return {
+          success: false,
+          requiresPermission: true,
+          requestId: pendingRequestId,
+          operation: "skill_install",
+          skillId: installed.id,
+          skillName: installed.name,
+          description: `技能「${installed.name}」已创建并注册，安装脚本/依赖等待人工审批`,
+          error: "Awaiting approval: 安装脚本/依赖需人工确认后执行",
+        };
+      }
       return { success: true, skillId: installed.id, skillName: installed.name, message: `Skill "${name}" has been created, installed, and is ready to use!` };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };

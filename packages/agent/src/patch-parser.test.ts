@@ -192,6 +192,32 @@ describe("applyV4AOperations", () => {
     expect(result.applied.get("new.txt")).toBe("hello");
   });
 
+  it("R29 M7：add 目标已存在时拒绝覆盖（hermes _apply_add fail-closed）", async () => {
+    const readFile = vi.fn().mockResolvedValue("existing content");
+    const writeFile = vi.fn();
+    const deleteFile = vi.fn();
+    const ops: V4AOperation[] = [
+      { type: "add", path: "exists.txt", addContent: "clobber", hunks: [] },
+    ];
+    const result = await applyV4AOperations(ops, readFile, writeFile, deleteFile);
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("已存在");
+    expect(writeFile).not.toHaveBeenCalled();
+  });
+
+  it("R29 M7：同 patch 内前序 delete 释放的路径允许 add（hermes 同语义）", async () => {
+    const readFile = vi.fn().mockResolvedValue("old");
+    const writeFile = vi.fn().mockResolvedValue(undefined);
+    const deleteFile = vi.fn().mockResolvedValue(undefined);
+    const ops: V4AOperation[] = [
+      { type: "delete", path: "reborn.txt" },
+      { type: "add", path: "reborn.txt", addContent: "new", hunks: [] },
+    ];
+    const result = await applyV4AOperations(ops, readFile, writeFile, deleteFile);
+    expect(result.success).toBe(true);
+    expect(writeFile).toHaveBeenCalledWith("reborn.txt", "new");
+  });
+
   it("应应用 delete 操作", async () => {
     const readFile = vi.fn();
     const writeFile = vi.fn();

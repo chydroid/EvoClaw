@@ -218,6 +218,27 @@ export function sessionFilePath(deps: SessionPersistenceDeps, sessionId: string)
   return filePath;
 }
 
+/**
+ * ★ R29（A7）：删除会话时同步清理扁平 JSONL 遗留文件。
+ * 旧 deleteSession 只删 sessions/<agentId>/<sid>/ 目录；扁平布局
+ * sessions/<sid>.jsonl 残留，loadSessionHistory 会把它当作同一 sessionId
+ * 的历史重新读出（用户删会话后旧对话/工具调用复活）。这里按与写入端
+ * sessionFilePath 完全一致的 safeId 规则定位，且只允许删除 sessionsDir
+ * 直属文件（不递归、不跟随子目录）；找不到文件是正常情况。
+ */
+export function deleteFlatSessionTranscript(sessionDataDir: string, sessionId: string): void {
+  try {
+    const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const filePath = path.join(sessionDataDir, `${safeId}.jsonl`);
+    const root = path.resolve(sessionDataDir);
+    if (path.dirname(path.resolve(filePath)) !== root) return;
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return;
+    fs.unlinkSync(filePath);
+  } catch (err) {
+    process.stderr.write(`[SessionPersistence] Failed to remove flat transcript for "${sessionId}": ${err instanceof Error ? err.message : String(err)}\n`);
+  }
+}
+
 /** Persist a single conversation turn to the session file */
 export function persistSessionTurn(
   deps: SessionPersistenceDeps,
@@ -591,8 +612,16 @@ async function runCompactionBody(
     return;
   }
 
-  const recentEntries = history.slice(-keepRecentTurns * 2);
-  const olderEntries = history.slice(0, -(keepRecentTurns * 2));
+  // ── R11 GAP-2：取用预压缩摘要（若窗口仍一致）。命中 → 跳过同步 LLM 摘要
+  // 调用（首 token 延迟的来源）；失配/无候选 → 照常内联（fail-closed）。
+  // ★ R29（C9）：必须在切分前取用——命中时用候选覆盖边界（而非固定尾 6 条）
+  // 切分，否则准备后纯追加的新回合落在「摘要未覆盖、tail 未保留」的空洞里被静默丢弃。
+  const prepared = takePreparedSummary(sessionId, history);
+  const tailStart = prepared
+    ? prepared.coveredCount // 摘要恰好覆盖 [0, coveredCount)；其余必须原样留尾（C9）
+    : history.length - keepRecentTurns * 2;
+  const recentEntries = history.slice(tailStart);
+  const olderEntries = history.slice(0, tailStart);
 
   // ★ 2026-11-23 P2 接线：before_compaction（Memory Enhancer 借此在压缩前
   //   落盘会话洞察；instructions 返回目前无消费方，仅透传结果不阻断压缩）。
@@ -614,9 +643,7 @@ async function runCompactionBody(
   let successorId = sessionId;
   /** R15 遥测：本次摘要方法（prepared 命中 / llm 成功 / rule 回退）。 */
   let summaryMethod: "prepared" | "llm" | "rule" = "rule";
-  // ── R11 GAP-2：取用预压缩摘要（若窗口仍一致）。命中 → 跳过同步 LLM 摘要
-  // 调用（首 token 延迟的来源）；失配/无候选 → 照旧内联（fail-closed）。
-  const prepared = takePreparedSummary(sessionId, history);
+  // ── R11 GAP-2：预压缩摘要已在切分前取用（见上方 prepared）；命中则跳过同步 LLM 摘要。
   if (deps.compactionManager) {
     const olderTurnData = olderEntries.map((e) => ({ role: e.role, content: e.content }));
 
@@ -637,7 +664,7 @@ async function runCompactionBody(
       // GAP-2：预压缩摘要直接替换（后台 pass 已用同一 buildLLMSummaryPrompt 生成）
       compaction = {
         ...compaction,
-        summary: prepared,
+        summary: prepared.summary,
       };
       summaryMethod = "prepared";
       process.stdout.write(`[SessionPersistence] Used prepared compaction summary for session "${sessionId}" (spliced, no inline LLM call)\n`);
@@ -699,7 +726,7 @@ async function runCompactionBody(
     // Fallback to simple compaction
     if (prepared) {
       // GAP-2：预压缩摘要命中（无 compactionManager 的路径）
-      summary = prepared;
+      summary = prepared.summary;
       summaryMethod = "prepared";
       process.stdout.write(`[SessionPersistence] Used prepared compaction summary for session "${sessionId}" (spliced, no inline LLM call)\n`);
     } else {
@@ -710,12 +737,16 @@ async function runCompactionBody(
         .filter((e) => e.role === "assistant" && e.content)
         .map((e) => e.content as string);
       if (userMessages.length > 0 || assistantMessages.length > 0) {
+        // ★ R29（C11）：无 compactionManager 的回退路径同样逐字复制对话原文，
+        // 先脱敏再截断（与 buildSummary 同纪律），凭据不进 successor prompt。
+        const safeUser = userMessages.map((m) => (redactContent(m) ?? "").slice(0, 80));
+        const safeAssistant = assistantMessages.map((m) => (redactContent(m) ?? "").slice(0, 80));
         summary = `[Compacted ${olderEntries.length} turns. `;
-        if (userMessages.length > 0) {
-          summary += `User discussed: ${userMessages.map((m) => m.slice(0, 80)).join("; ")}. `;
+        if (safeUser.length > 0) {
+          summary += `User discussed: ${safeUser.join("; ")}. `;
         }
-        if (assistantMessages.length > 0) {
-          summary += `Assistant covered: ${assistantMessages.map((m) => m.slice(0, 80)).join("; ")}.`;
+        if (safeAssistant.length > 0) {
+          summary += `Assistant covered: ${safeAssistant.join("; ")}.`;
         }
         summary += "]";
       }

@@ -144,7 +144,7 @@ import type { HumanApprovalManager } from "./human-approval";
 import { summarizeToolResult as summarizeToolResultFn, stripWebNoise as stripWebNoiseImpl } from "./text-processor";
 import { isTruncatedOrSpilled, sanitizeExecResult, truncateExecJson, truncateHeadTail, writeToolSpill } from "./tool-output-spill";
 import { SUBAGENT_BLOCKED_TOOLS } from "./delegate-engine";
-import { sanitizeToolSchemas, reactiveSanitize, type BackendType } from "./schema-sanitizer";
+import { sanitizeToolSchemas, reactiveSanitize, unrenameToolArgs, type BackendType } from "./schema-sanitizer";
 import { getToolResultPersistenceManager } from "./tool-result-persistence";
 import { getToolResultMiddleware } from "./tool-result-middleware";
 import { getConcurrentToolExecutor } from "./concurrent-tool-executor";
@@ -696,6 +696,20 @@ const providerHealthTracker = new ProviderHealthTracker();
 // ★ P0-5：稳定性评估计数器（每 10 次评估输出命中率摘要行）。
 let stabilityEvalCount = 0;
 
+/**
+ * ★ R29（C1）：轨迹压缩的**输入**预算（窗口上限 - 输出预留的 80%）。
+ * 与 agent-model-executor.effectiveCompactionTokenThreshold 同口径；
+ * 窗口解析倒挂时回退旧的 maxTokens×0.8 保底（绝不为 0）。
+ */
+export function trajectoryBudgetTokens(config: { model: string; provider: string; maxTokens: number }): number {
+  const contextLimit = resolveContextWindow({ model: config.model, provider: config.provider }).limit;
+  const outputReservation = Number.isFinite(config.maxTokens) ? config.maxTokens : 0;
+  return Math.max(
+    Math.floor(config.maxTokens * 0.8),
+    Math.floor(Math.max(0, contextLimit - outputReservation) * 0.8),
+  );
+}
+
 function isProviderTripped(providerName: string): boolean {
   return providerHealthTracker.isTripped(providerName);
 }
@@ -1017,12 +1031,26 @@ export function normalizeToolParameters(
  *   不是属性内部字段。OpenAI 兼容网关严格校验：属性内部的 required: true/false
  *   会导致 400 "True/False is not of type 'array'"。
  *
- *   工具定义使用了 flat 风格的 required: true/false 在属性内部——包括嵌套在
- *   items.properties 内部的子属性（如 document-tools.ts 的表格行/单元格定义）。
+ * ★ R29 升级（hermes _sanitize_node legacy 提升）：旧实现**只删不升**——
+ *   嵌套对象（document-tools 的表格行/单元格等 items.properties）里作者声明的
+ *   required:true 被静默丢弃，模型看不到子字段必填性。现在删除前先把 true
+ *   标志提升进父级 required 列表（数组形 required 保留），信息不丢失。
  *   递归处理：properties → items → additionalProperties → allOf → anyOf → oneOf。
  */
 function stripNestedRequired(schema: Record<string, unknown>): void {
-  if (schema.required !== undefined) {
+  // 先收集属性级 legacy true 标志（在删除前），提升进本节点 required 列表
+  if (schema.properties && typeof schema.properties === "object") {
+    const props = schema.properties as Record<string, Record<string, unknown>>;
+    const lifted: string[] = [];
+    for (const [key, prop] of Object.entries(props)) {
+      if (prop && typeof prop === "object" && prop.required === true) lifted.push(key);
+    }
+    if (lifted.length > 0) {
+      const existing = Array.isArray(schema.required) ? (schema.required as unknown[]).filter((r): r is string => typeof r === "string") : [];
+      schema.required = [...existing, ...lifted.filter((k) => !existing.includes(k))];
+    }
+  }
+  if (schema.required !== undefined && !Array.isArray(schema.required)) {
     delete schema.required;
   }
   if (schema.properties && typeof schema.properties === "object") {
@@ -5635,7 +5663,12 @@ export async function tryCallLLM(
               (m.tool_calls ? Math.ceil(JSON.stringify(m.tool_calls).length / 3) : 0),
             0
           );
-          const trajectoryBudget = Math.floor(deps.config.maxTokens * 0.8); // 留 20% 给 system/skills/tail
+          // ★ R29（C1）：trajectoryBudget 是**输入上下文**预算，不能用 maxTokens
+          // （输出上限，常 4k/8k）当分母——此前 128k 窗口被压到 3.2k，
+          // 每几轮就误触发 TrajectoryCompressor 把可恢复历史摘要成极小片段。
+          // 与 agent-model-executor.effectiveCompactionTokenThreshold 同口径：
+          // 窗口上限 - 输出预留，再取 80%（留 20% 给 system/skills/tail）。
+          const trajectoryBudget = trajectoryBudgetTokens(deps.config);
           if (historyTokens > trajectoryBudget) {
             const { TrajectoryCompressor } = await import("./trajectory-compressor.js");
             const compressor = new TrajectoryCompressor({
@@ -8283,6 +8316,14 @@ if (deps.contextPruningManager && !prunerNoop) {
           //   string→int/number/boolean、JSON string→object/array、bare→[value]。
           if (toolEntry?.definition.parameters) {
             try {
+              // R29（hermes unrename_tool_args）：模型看到的是**清洗后**的 schema
+              // （非法属性键被重命名成 provider 安全形）；dispatch 前先把这些键
+              // 映射回注册表的原始 wire 键，否则 handler 按原键读参数会落空。
+              // 无重命名时逐键原样返回（幂等，缓存键不受影响）。
+              const unrenamed = unrenameToolArgs(toolEntry.definition.parameters, args);
+              if (unrenamed && typeof unrenamed === "object" && !Array.isArray(unrenamed)) {
+                args = unrenamed as Record<string, unknown>;
+              }
               const { properties } = normalizeToolParameters(toolEntry.definition.parameters);
               const coercion = coerceToolArguments(args, { type: "object", properties });
               if (coercion.coerced) {

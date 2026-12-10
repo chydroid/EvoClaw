@@ -646,4 +646,62 @@ describe("applyPatch", () => {
     ]);
     expect(r2.success).toBe(false);
   });
+
+  // ── R29：V4A "+" 前缀 / lazy-hunk / 歧义拒绝（对齐 hermes patch_parser）──
+
+  it("R29 H1：Add File 正文带 '+' 前缀时剥掉（标准 V4A 形不再每行多一个 +）", async () => {
+    const hunks = parsePatch(
+      ["*** Begin Patch", "*** Add File: plus.py", "+print(1)", "+print(2)", "*** End Patch"].join("\n"),
+    );
+    expect(hunks[0]?.wholeFile).toBe(true);
+    const r = await applyPatch(tmpDir, hunks);
+    expect(r.success).toBe(true);
+    expect(fs.readFileSync(path.join(tmpDir, "plus.py"), "utf-8")).toBe("print(1)\nprint(2)");
+  });
+
+  it("R29 M8：Update File 无 @@ 的 lazy-hunk 正文不再被丢弃", async () => {
+    fs.writeFileSync(path.join(tmpDir, "lazy.py"), "a = 1\nb = 2\n");
+    const hunks = parsePatch(
+      ["*** Begin Patch", "*** Update File: lazy.py", "-a = 1", "+a = 9", " b = 2", "*** End Patch"].join("\n"),
+    );
+    expect(hunks.length).toBeGreaterThan(0);
+    const r = await applyPatch(tmpDir, hunks);
+    expect(r.success).toBe(true);
+    expect(fs.readFileSync(path.join(tmpDir, "lazy.py"), "utf-8")).toBe("a = 9\nb = 2\n");
+  });
+
+  it("R29 M8 守卫：lazy-hunk 不吞下一个文件的 ---/+++ diff 头", async () => {
+    fs.writeFileSync(path.join(tmpDir, "d1.py"), "x = 1\n");
+    fs.writeFileSync(path.join(tmpDir, "d2.py"), "y = 1\n");
+    const hunks = parsePatch(
+      [
+        "*** Begin Patch",
+        "*** Update File: d1.py",
+        "-x = 1",
+        "+x = 2",
+        "--- a/d2.py",
+        "+++ b/d2.py",
+        "@@ -1 +1 @@",
+        "-y = 1",
+        "+y = 2",
+        "*** End Patch",
+      ].join("\n"),
+    );
+    const r = await applyPatch(tmpDir, hunks);
+    expect(r.success).toBe(true);
+    expect(fs.readFileSync(path.join(tmpDir, "d1.py"), "utf-8")).toBe("x = 2\n");
+    expect(fs.readFileSync(path.join(tmpDir, "d2.py"), "utf-8")).toBe("y = 2\n");
+  });
+
+  it("R29 H3：search 多处命中时歧义拒绝（不再首命中即改），报错附行号", async () => {
+    fs.writeFileSync(path.join(tmpDir, "amb.ts"), "const v = 1;\nconst v = 1;\n");
+    const r = await applyPatch(tmpDir, [
+      { relativePath: "amb.ts", search: "const v = 1;", replace: "const v = 2;" },
+    ]);
+    expect(r.success).toBe(false);
+    expect(r.errors[0].reason).toContain("2 处匹配");
+    expect(r.errors[0].reason).toMatch(/L1:/);
+    // 两处都没被动
+    expect(fs.readFileSync(path.join(tmpDir, "amb.ts"), "utf-8")).toBe("const v = 1;\nconst v = 1;\n");
+  });
 });

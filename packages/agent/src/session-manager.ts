@@ -16,6 +16,10 @@ import { atomicWriteFileSync } from "@evoclaw/core";
 import { redactSessionTurn } from "./transcript-redactor";
 import type { ThinkingStep } from "./thinking-trace";
 import { applyDerivedTitle } from "./session-title";
+import { deleteFlatSessionTranscript } from "./session-persistence";
+
+// ★ R29（A7）：树形 transcript 与扁平 <sid>.jsonl 共享同一 sessionsDir；
+// 删除会话必须同时清两处，否则 loadSessionHistory 会复活已删历史。
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -303,6 +307,7 @@ export class SessionManager {
 
         // Remove session directory recursively
         this.rmdirRecursive(sessionDir);
+        deleteFlatSessionTranscript(this.config.sessionsDir, sessionId);
 
         // Remove from cache
         this.sessionCache.delete(sessionId);
@@ -348,6 +353,7 @@ export class SessionManager {
         }
 
         this.rmdirRecursive(sessionDir);
+        deleteFlatSessionTranscript(this.config.sessionsDir, sessionId);
         this.sessionCache.delete(sessionId);
 
         process.stdout.write(`[SessionManager] Deleted session ${sessionId} for agent "${agentId}"\n`);

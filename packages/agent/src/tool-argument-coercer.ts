@@ -1,22 +1,31 @@
 /**
  * ToolArgumentCoercer — 工具参数类型强制转换器
  *
- * 借鉴 hermes-agent model_tools.py _coerce_value / _coerce_json：
+ * 对齐 hermes tools/arg_coercion.py（31a161a6d2b）：
  *
  * 核心机制：
  *   LLM 有时返回的参数类型与 schema 声明不匹配（例如 integer 字段返回 "42" 字符串）。
  *   本模块在工具调用前对参数进行类型强制转换，避免运行时类型错误。
  *
- * 支持的转换：
- *   - string → integer/number/boolean
- *   - string → JSON object/array（_coerce_json）
- *   - bare value → array（当 schema 声明 array）
- *   - null 检查（_schema_allows_null）
+ * 保守契约（R29 对齐 hermes，修复「部分解析腐蚀」缺陷族）：
+ *   - 只修**字符串**值：原生 number/boolean/null 不做跨类型改写
+ *     （旧实现把 "" 转成 false、把原生 number 转成 boolean、把 number 转成
+ *     string——全是静默腐蚀，hermes 一律保留原值交给 handler 校验）。
+ *   - 数值转换必须**整串解析**：parseInt/parseFloat 的部分解析会把 "42abc"
+ *     腐蚀成 42、"1e3" 腐蚀成 1；现在用 Number() 全串解析，失败保留原文。
+ *   - 拒绝 NaN/Infinity（JSON.stringify 会把它们变成 null，等于丢参数）。
+ *   - integer 字段收到小数字符串（"3.7"）保留原文（hermes：decimals kept），
+ *     不做 trunc——截断是信息丢失，不是修复。
+ *   - boolean 只认 "true"/"false"（大小写不敏感）；"1"/"yes"/"" 不猜。
+ *   - 大整数（>2^53）保留精确字符串（R23C 精度守卫，沿用）。
+ *   - schema 允许 null 时，字符串 "null" → null（hermes _coerce_value）。
+ *   - 转换失败时保留原值（不抛异常）。
  *
- * 安全性：
- *   - 转换失败时保留原值（不抛异常）
- *   - 只做安全转换（不会丢失信息）
- *   - 兼容 OpenAI/Anthropic 的 JSON 字符串参数
+ * 与 hermes 的有意差异（留痕）：
+ *   - coerceToolArguments 末尾补 schema default（hermes 不补）——EvoClaw
+ *     handler 依赖该行为，保留。
+ *   - 联合体（anyOf/oneOf 无顶层 type）按 R23C 去糖成类型列表逐分支尝试，
+ *     比 hermes 只看顶层 type 更宽，但同样只对字符串值生效。
  */
 
 // ── 类型 ────────────────────────────────────────────────────────────────────
@@ -154,8 +163,14 @@ export function coerceValue(value: unknown, schema: JsonSchema | undefined): Coe
     if (schemaAllowsNull(schema)) {
       return { value, coerced: false };
     }
-    // schema 不允许 null，尝试转换为默认值
+    // schema 不允许 null，保留原值并告警（不猜默认值）
     return { value, coerced: false, warning: "null value but schema does not allow null" };
+  }
+
+  // R29（hermes _coerce_value）：schema 允许 null 时，字符串 "null" → null。
+  // 模型常把可空参数写成字面量 "null"；不修的话 handler 收到的是 4 字符串。
+  if (typeof value === "string" && value.trim().toLowerCase() === "null" && schemaAllowsNull(schema)) {
+    return { value: null, coerced: true };
   }
 
   const targetTypes = getSchemaTypes(schema);
@@ -175,7 +190,15 @@ export function coerceValue(value: unknown, schema: JsonSchema | undefined): Coe
     return { value, coerced: false };
   }
 
-  // 类型转换
+  // R29（hermes 保守契约）：原生 number/boolean 不做跨类型改写。
+  // 旧实现把原生 number 转 boolean（value!==0）、boolean 转 1/0、number 转
+  // string——模型给的原生值即使类型不符也应交给 handler 校验报错，而不是
+  // 静默改写成另一个语义（"" → false 同族）。字符串才是修复对象。
+  if (typeof value !== "string") {
+    return { value, coerced: false };
+  }
+
+  // 类型转换（此时 value 必为 string）
   if (targetTypes.length === 1) {
     switch (targetTypes[0]) {
       case "integer":
@@ -185,7 +208,7 @@ export function coerceValue(value: unknown, schema: JsonSchema | undefined): Coe
       case "boolean":
         return coerceToBoolean(value);
       case "string":
-        return coerceToString(value);
+        return { value, coerced: false }; // 字符串对 string schema 原样合法
       case "array":
         return coerceToArray(value, schema);
       case "object":
@@ -196,48 +219,27 @@ export function coerceValue(value: unknown, schema: JsonSchema | undefined): Coe
   }
 
   // 多类型联合体（R23C：type-less anyOf/oneOf 去糖成类型列表）：
-  // 只对**字符串**值逐分支尝试（hermes 语义：coercion 只修 string-typed args；
-  // 原生值若已被某分支接受即原样保留，不做跨类型改写——原生 number 42 对
-  // ["integer","string"] 保持 42，不得被 string 分支腐蚀成 "42"）。
-  // 原生容器仍走既有归一（JSON 字符串元素展开）。
+  // 只对**字符串**值逐分支尝试（hermes 语义：coercion 只修 string-typed args）。
   if (targetTypes.length > 1) {
-    if (typeof value === "string") {
-      for (const t of targetTypes) {
-        let result: CoerceResult;
-        switch (t) {
-          case "integer": result = coerceToInteger(value); break;
-          case "number": result = coerceToNumber(value); break;
-          case "boolean": result = coerceToBoolean(value); break;
-          case "string": result = { value, coerced: false }; break; // 字符串分支接受原文，原样即成功
-          case "array": result = coerceToArray(value, schema); break;
-          case "object": result = coerceToObject(value); break;
-          default: result = { value, coerced: false };
-        }
-        // 只接受「值确实变化且无 warning」的转换（值变化即转换成功——
-        // coerceArrayItems 对已合规数组返回 coerced:false，不能只看该标志）；
-        // 失败分支静默落到下一个。值变化时如实置 coerced（供统计/日志）。
-        if (result.value !== value && !result.warning) {
-          return result.coerced ? result : { ...result, coerced: true };
-        }
+    for (const t of targetTypes) {
+      let result: CoerceResult;
+      switch (t) {
+        case "integer": result = coerceToInteger(value); break;
+        case "number": result = coerceToNumber(value); break;
+        case "boolean": result = coerceToBoolean(value); break;
+        case "string": result = { value, coerced: false }; break; // 字符串分支接受原文，原样即成功
+        case "array": result = coerceToArray(value, schema); break;
+        case "object": result = coerceToObject(value); break;
+        default: result = { value, coerced: false };
       }
-      // 全分支无有效转换：保留原字符串（值本身对某个分支合法，不制造 warning 噪声）
-      return { value, coerced: false };
-    }
-    if (Array.isArray(value)) {
-      return targetTypes.includes("array") ? coerceArrayItems(value, schema) : { value, coerced: false };
-    }
-    if (typeof value === "object" && value !== null) {
-      return targetTypes.includes("object") ? coerceObjectProperties(value as Record<string, unknown>, schema) : { value, coerced: false };
-    }
-    // 原生 number/boolean：任一分支类型与之兼容即保留原值（不跨类型改写）
-    if (typeof value === "number") {
-      if (targetTypes.includes("number") || (targetTypes.includes("integer") && Number.isInteger(value))) {
-        return { value, coerced: false };
+      // 只接受「值确实变化且无 warning」的转换（值变化即转换成功——
+      // coerceArrayItems 对已合规数组返回 coerced:false，不能只看该标志）；
+      // 失败分支静默落到下一个。值变化时如实置 coerced（供统计/日志）。
+      if (result.value !== value && !result.warning) {
+        return result.coerced ? result : { ...result, coerced: true };
       }
     }
-    if (typeof value === "boolean" && targetTypes.includes("boolean")) {
-      return { value, coerced: false };
-    }
+    // 全分支无有效转换：保留原字符串（值本身对某个分支合法，不制造 warning 噪声）
     return { value, coerced: false };
   }
 
@@ -246,9 +248,8 @@ export function coerceValue(value: unknown, schema: JsonSchema | undefined): Coe
 
 /**
  * R23C（对齐 hermes dc9afec5048 精度族）：字符串整数字面量超出 2^53 时
- * JS number 无法精确表示（Discord snowflake / Telegram id 等）——parseInt/
- * parseFloat 会静默腐蚀成舍入值。此时保留原字符串（值在 handler 眼里仍精确），
- * 不做数值化。
+ * JS number 无法精确表示（Discord snowflake / Telegram id 等）——数值化
+ * 会静默腐蚀成舍入值。此时保留原字符串（值在 handler 眼里仍精确）。
  */
 function isUnsafeBigIntLiteral(str: string): boolean {
   const digits = str.trim().replace(/^[+-]/, "");
@@ -260,130 +261,75 @@ function isUnsafeBigIntLiteral(str: string): boolean {
   return digits > "9007199254740991";
 }
 
-function coerceToInteger(value: unknown): CoerceResult {
-  if (typeof value === "number") {
-    if (Number.isInteger(value)) {
-      return { value, coerced: false };
-    }
-    return { value: Math.trunc(value), coerced: true };
-  }
-  if (typeof value === "string") {
-    // 大整数字面量（>2^53）不做数值化——number 会丢精度（保留精确字符串）
-    if (isUnsafeBigIntLiteral(value)) {
-      return { value, coerced: false, warning: "integer literal exceeds 2^53; kept as exact string (JS number would corrupt it)" };
-    }
-    const parsed = parseInt(value, 10);
-    if (!isNaN(parsed)) {
-      return { value: parsed, coerced: true };
-    }
-    // 尝试 parseFloat 后 trunc
-    const floatVal = parseFloat(value);
-    if (!isNaN(floatVal)) {
-      return { value: Math.trunc(floatVal), coerced: true };
-    }
-  }
-  if (typeof value === "boolean") {
-    return { value: value ? 1 : 0, coerced: true };
-  }
-  return { value, coerced: false, warning: `cannot coerce ${typeof value} to integer` };
+/**
+ * R29（hermes _coerce_number）：整串数值解析。
+ * Number() 全串解析（"42abc" → NaN 而非 parseInt 的 42；"1e3" → 1000 而非 1），
+ * 拒绝 NaN/±Infinity（JSON.stringify 会序列化成 null，等于静默丢参数）。
+ * 空串/纯空白 Number() 得 0，显式拒绝（"" 不是数字）。
+ */
+function parseFiniteNumber(str: string): number | null {
+  const trimmed = str.trim();
+  if (trimmed === "") return null;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n)) return null;
+  return n;
 }
 
-function coerceToNumber(value: unknown): CoerceResult {
-  if (typeof value === "number") {
-    return { value, coerced: false };
+function coerceToInteger(value: string): CoerceResult {
+  // 大整数字面量（>2^53）不做数值化——number 会丢精度（保留精确字符串）
+  if (isUnsafeBigIntLiteral(value)) {
+    return { value, coerced: false, warning: "integer literal exceeds 2^53; kept as exact string (JS number would corrupt it)" };
   }
-  if (typeof value === "string") {
-    const parsed = parseFloat(value);
-    if (!isNaN(parsed)) {
-      return { value: parsed, coerced: true };
-    }
+  const n = parseFiniteNumber(value);
+  if (n === null) {
+    return { value, coerced: false, warning: "cannot parse string as integer (kept original)" };
   }
-  if (typeof value === "boolean") {
-    return { value: value ? 1 : 0, coerced: true };
+  if (!Number.isInteger(n)) {
+    // hermes：integer_only 收到小数保留原文——trunc 是信息丢失，不是修复
+    return { value, coerced: false, warning: "decimal string for integer schema; kept original" };
   }
-  return { value, coerced: false, warning: `cannot coerce ${typeof value} to number` };
+  return { value: n, coerced: true };
 }
 
-function coerceToBoolean(value: unknown): CoerceResult {
-  if (typeof value === "boolean") {
-    return { value, coerced: false };
+function coerceToNumber(value: string): CoerceResult {
+  const n = parseFiniteNumber(value);
+  if (n === null) {
+    return { value, coerced: false, warning: "cannot parse string as number (kept original)" };
   }
-  if (typeof value === "string") {
-    const lower = value.toLowerCase().trim();
-    if (lower === "true" || lower === "1" || lower === "yes") {
-      return { value: true, coerced: true };
-    }
-    if (lower === "false" || lower === "0" || lower === "no" || lower === "") {
-      return { value: false, coerced: true };
-    }
-  }
-  if (typeof value === "number") {
-    return { value: value !== 0, coerced: true };
-  }
-  return { value, coerced: false, warning: `cannot coerce ${typeof value} to boolean` };
+  return { value: n, coerced: true };
 }
 
-function coerceToString(value: unknown): CoerceResult {
-  if (typeof value === "string") {
-    return { value, coerced: false };
-  }
-  if (typeof value === "number" || typeof value === "boolean") {
-    return { value: String(value), coerced: true };
-  }
-  if (value === null) {
-    return { value: "", coerced: true };
-  }
-  if (typeof value === "object") {
-    try {
-      return { value: JSON.stringify(value), coerced: true };
-    } catch {
-      return { value: String(value), coerced: true };
-    }
-  }
-  return { value, coerced: false };
+function coerceToBoolean(value: string): CoerceResult {
+  // hermes _coerce_boolean：只认 "true"/"false"（大小写不敏感、容忍首尾空白）。
+  // "1"/"yes"/"0"/"no"/"" 不猜——空串转 false 是静默语义改写。
+  const lower = value.trim().toLowerCase();
+  if (lower === "true") return { value: true, coerced: true };
+  if (lower === "false") return { value: false, coerced: true };
+  return { value, coerced: false, warning: "cannot coerce string to boolean (kept original)" };
 }
 
-function coerceToArray(value: unknown, schema: JsonSchema): CoerceResult {
-  if (Array.isArray(value)) {
-    return coerceArrayItems(value, schema);
+function coerceToArray(value: string, schema: JsonSchema): CoerceResult {
+  // JSON 字符串 → 数组
+  const parsed = tryParseJson(value);
+  if (Array.isArray(parsed)) {
+    return coerceArrayItems(parsed, schema);
   }
-
-  // bare value → [value]（当 schema 声明 array）
-  // 借鉴 hermes-agent：数组包装
-  if (value !== null && value !== undefined) {
-    // 如果是 JSON 字符串，尝试解析
-    if (typeof value === "string") {
-      const parsed = tryParseJson(value);
-      if (Array.isArray(parsed)) {
-        return coerceArrayItems(parsed, schema);
-      }
-    }
-    // 包装为单元素数组
-    const itemsSchema = schema.items as JsonSchema | undefined;
-    if (itemsSchema) {
-      const itemResult = coerceValue(value, itemsSchema);
-      return { value: [itemResult.value], coerced: true };
-    }
-    return { value: [value], coerced: true };
+  // bare value → [value]（当 schema 声明 array；hermes 数组包装）
+  const itemsSchema = schema.items as JsonSchema | undefined;
+  if (itemsSchema) {
+    const itemResult = coerceValue(value, itemsSchema);
+    return { value: [itemResult.value], coerced: true };
   }
-
-  return { value, coerced: false, warning: `cannot coerce ${typeof value} to array` };
+  return { value: [value], coerced: true };
 }
 
-function coerceToObject(value: unknown): CoerceResult {
-  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-    return coerceObjectProperties(value as Record<string, unknown>, { type: "object", properties: {} });
-  }
-
+function coerceToObject(value: string): CoerceResult {
   // JSON 字符串 → object
-  if (typeof value === "string") {
-    const parsed = tryParseJson(value);
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      return { value: parsed, coerced: true };
-    }
+  const parsed = tryParseJson(value);
+  if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+    return { value: parsed, coerced: true };
   }
-
-  return { value, coerced: false, warning: `cannot coerce ${typeof value} to object` };
+  return { value, coerced: false, warning: "cannot coerce string to object (kept original)" };
 }
 
 function coerceArrayItems(arr: unknown[], schema: JsonSchema): CoerceResult {
@@ -532,7 +478,7 @@ export function coerceToolArguments(
     }
   }
 
-  // 补充默认值
+  // 补充默认值（与 hermes 的有意差异：EvoClaw handler 依赖该行为，保留）
   for (const [key, propSchema] of Object.entries(properties)) {
     if (!(key in result) && typeof propSchema === "object" && propSchema !== null) {
       if ("default" in propSchema) {

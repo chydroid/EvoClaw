@@ -185,6 +185,31 @@ export class PermissionManager {
       requireExplicitConsent: true,
       description: "推送代码到远程仓库",
     });
+
+    // ★ R29（A12，举一反三）：补齐三个「调用方已写审批分支、但规则缺失」的操作。
+    // 旧实现 requestPermission 对未注册操作一律返回 denied（未知操作类型），
+    // 导致 shell_exec / browser_vault_fill_payment 的 pending 分支永不可达、
+    // skill_install 元脚本审批恒被拒。注册后这些高危操作才真正走人工确认通道。
+    this.rules.set("skill_install", {
+      operation: "skill_install",
+      autoApprove: false,
+      requireExplicitConsent: true,
+      description: "安装技能依赖 / 执行安装脚本",
+    });
+
+    this.rules.set("shell_exec", {
+      operation: "shell_exec",
+      autoApprove: false,
+      requireExplicitConsent: true,
+      description: "执行高危 shell 命令",
+    });
+
+    this.rules.set("browser_vault_fill_payment", {
+      operation: "browser_vault_fill_payment",
+      autoApprove: false,
+      requireExplicitConsent: true,
+      description: "填充支付卡信息",
+    });
   }
 
   addToWhitelist(operation: string, target: string): WhitelistEntry {

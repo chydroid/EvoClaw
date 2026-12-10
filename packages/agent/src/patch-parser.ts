@@ -283,12 +283,37 @@ export async function applyV4AOperations(
   // 阶段 1：预校验 + 准备变更
   const changes: Array<{ type: "write" | "delete"; path: string; content?: string }> = [];
   const applied = new Map<string, string>();
+  // ★ R29（M7，对齐 hermes `_apply_add` fail-closed）：Add File 拒绝覆盖已存在
+  // 文件。旧实现「宽容处理：允许覆盖」会把模型误发的 Add 当成整文件重写，
+  // 静默毁掉已有内容。本 patch 内前序 delete 释放的路径视为空闲（hermes 同语义）。
+  const freedByDelete = new Set<string>();
+  const plannedWrites = new Set<string>();
 
   try {
     for (const op of ops) {
       if (op.type === "add") {
-        // add：目标文件不应已存在（宽容处理：允许覆盖）
-        changes.push({ type: "write", path: op.path!, content: op.addContent ?? "" });
+        const target = op.path!;
+        if (!freedByDelete.has(target)) {
+          let exists = false;
+          try {
+            const c = await readFile(target);
+            // 只有真读到内容才算「已存在」；undefined/空返回视为路径空闲
+            //（注入式 readFile 契约不一：有的缺失 throw，有的返回 undefined）。
+            exists = typeof c === "string" && c.length > 0;
+          } catch {
+            exists = false;
+          }
+          if (exists || plannedWrites.has(target)) {
+            return {
+              success: false,
+              applied,
+              error: `add ${target} 失败：文件已存在 — 请改用 Update File，不要用 Add File 覆盖`,
+              failedFile: target,
+            };
+          }
+        }
+        plannedWrites.add(target);
+        changes.push({ type: "write", path: target, content: op.addContent ?? "" });
       } else if (op.type === "update") {
         const oldContent = await readFile(op.path!);
         const newContent = applyHunks(oldContent, op.hunks!);
@@ -297,6 +322,7 @@ export async function applyV4AOperations(
         }
         changes.push({ type: "write", path: op.path!, content: newContent });
       } else if (op.type === "delete") {
+        freedByDelete.add(op.path!);
         changes.push({ type: "delete", path: op.path! });
       } else if (op.type === "move") {
         const srcContent = await readFile(op.sourcePath!);

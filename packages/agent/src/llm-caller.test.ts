@@ -538,6 +538,55 @@ describe("llm-caller > Optional 参数不进 required", () => {
     expect(validateToolParams("t", {}, reg.get("t")!.definition)).toMatch(/Missing required parameter "x"/);
   });
 
+  // ★ R29（hermes _sanitize_node legacy 提升）：stripNestedRequired 旧实现只删不升——
+  //   嵌套 items.properties 里作者声明的 required:true 被静默丢弃（document-tools
+  //   表格行/单元格子字段必填性对模型不可见）。现在删除前提升进父级 required 列表。
+  it("R29：嵌套 required:true 提升进父级 required 列表（不再只删不升）", () => {
+    const p = {
+      rows: {
+        type: "array",
+        description: "table rows",
+        items: {
+          type: "object",
+          properties: {
+            text: { type: "string", required: true },
+            note: { type: "string" },
+          },
+        },
+      },
+    };
+    const reg = new Map([["t", { definition: { name: "t", description: "d", parameters: p }, handler: async () => ({}) }]]);
+    const out = buildOpenAITools(reg, "m", (fn) => fn());
+    const fn = out.find((t) => t.function.name === "t")!;
+    const params = fn.function.parameters as { properties: Record<string, Record<string, unknown>> };
+    const items = params.properties.rows.items as { required?: string[]; properties: Record<string, Record<string, unknown>> };
+    expect(items.required).toEqual(["text"]);
+    expect(items.properties.text.required).toBeUndefined(); // legacy 标志已剥（400 防护不回退）
+    expect(items.properties.note.required).toBeUndefined();
+  });
+
+  it("R29：嵌套已有 required 数组时提升去重合并，非数组 required 仍剥除", () => {
+    const p = {
+      cfg: {
+        type: "object",
+        description: "config",
+        required: ["a"],
+        properties: {
+          a: { type: "string", required: true },
+          b: { type: "number", required: true },
+          c: { type: "string", required: false },
+        },
+      },
+    };
+    const reg = new Map([["t", { definition: { name: "t", description: "d", parameters: p }, handler: async () => ({}) }]]);
+    const out = buildOpenAITools(reg, "m", (fn) => fn());
+    const fn = out.find((t) => t.function.name === "t")!;
+    const params = fn.function.parameters as { properties: Record<string, Record<string, unknown>> };
+    const cfg = params.properties.cfg as { required?: string[]; properties: Record<string, Record<string, unknown>> };
+    expect(cfg.required).toEqual(["a", "b"]); // a 去重，b 提升，c(false) 不进
+    expect(cfg.properties.c.required).toBeUndefined(); // required:false 也剥（Agnes 400 防护）
+  });
+
   // ★ 2026-11-26 取证：62 次「Missing required parameter action for file_write」
   //   中，模型多数在收到旧文案（"Check the parameter types and required fields."）
   //   后原样重发。校验失败必须回一份**该工具当前真实接受的参数清单**，模型一次

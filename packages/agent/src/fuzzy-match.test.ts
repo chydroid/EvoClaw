@@ -133,6 +133,75 @@ describe("fuzzyFindAndReplace", () => {
   });
 });
 
+// ══ R29：策略 7/8/9 对齐 hermes（位置映射 + 安全地板）══
+describe("R29：unicode_normalized 位置映射（em-dash 变长归一化）", () => {
+  it("em-dash→'--' 变长后仍能命中并映射回原文区间（旧实现长度不等直接放弃）", () => {
+    const content = "prefix — suffix\nnext line";
+    const oldStr = "prefix -- suffix"; // 模型输出 ASCII 形
+    const newStr = "changed";
+    const result = fuzzyFindAndReplace(content, oldStr, newStr, false);
+    expect(result.success).toBe(true);
+    expect(result.strategy).toBe("unicode_normalized");
+    // 替换区间必须精确覆盖原文 em-dash 行，不能错位腐蚀相邻内容
+    expect(result.newContent).toBe("changed\nnext line");
+  });
+
+  it("省略号→'...' 变长归一化同样命中（多字符展开）", () => {
+    const content = "a…b\nc";
+    const result = fuzzyFindAndReplace(content, "a...b", "X", false);
+    expect(result.success).toBe(true);
+    expect(result.newContent).toBe("X\nc");
+  });
+
+  it("归一化空间 line_trimmed 回退：行首尾空白 + em-dash 双重漂移", () => {
+    const content = "  hello — world  \nfoo";
+    const result = fuzzyFindAndReplace(content, "hello -- world", "hi", false);
+    expect(result.success).toBe(true);
+    expect(result.strategy).toBe("unicode_normalized");
+    expect(result.newContent).toContain("hi");
+    expect(result.newContent).toContain("foo");
+  });
+});
+
+describe("R29：context_aware 安全地板（每非空行 ≥0.80）", () => {
+  it("无关块不再被 50%/0.5 旧规则误命中（baz vs foo 静默改错位置）", () => {
+    const content = "function foo() {}\nfunction bar() {}";
+    const result = fuzzyFindAndReplace(content, "function baz() {}", "function qux() {}", false);
+    // 旧实现 context_aware 会把 foo/bar 行当匹配（LCS≈0.82 ≥0.5）→ 静默改错。
+    // 新地板下所有策略都不接受无关块 → 明确失败。
+    expect(result.success).toBe(false);
+    expect(result.newContent).toBe(content);
+  });
+
+  it("高相似漂移（每行 ≥0.80）仍可由 context_aware 兜底命中", () => {
+    const content = "const alpha = 1;\nconst beta = 2;\nconst gamma = 3;";
+    // 每行仅个别字符漂移，逐行相似度 ≥0.80
+    const oldStr = "const alpha = 1;\nconst betb = 2;\nconst gamma = 3;";
+    const result = fuzzyFindAndReplace(content, oldStr, "replaced block", false);
+    expect(result.success).toBe(true);
+    expect(result.newContent).toBe("replaced block");
+  });
+});
+
+describe("R29：block_anchor 归一化锚定 + 唯一候选宽阈值", () => {
+  it("首尾锚行含 em-dash 漂移时仍锚定命中（归一化空间比较）", () => {
+    const content = "// start — header\nmiddle A\nmiddle B\n// end — footer";
+    // 中间行保持一定相似度（唯一候选阈值 0.50），锚行 em-dash→"--" 漂移
+    const oldStr = "// start -- header\nmiddle X\nmiddle Y\n// end -- footer";
+    const result = fuzzyFindAndReplace(content, oldStr, "new block", false);
+    expect(result.success).toBe(true);
+    expect(result.strategy).toBe("block_anchor");
+    expect(result.newContent).toBe("new block");
+  });
+
+  it("两行块（n=2）也可锚定（旧实现要求 ≥3 行）", () => {
+    const content = "alpha — one\nbeta — two";
+    const result = fuzzyFindAndReplace(content, "alpha -- one\nbeta -- two", "replaced", false);
+    expect(result.success).toBe(true);
+    expect(result.newContent).toBe("replaced");
+  });
+});
+
 // ══ 2026-11-26：isAlreadyApplied（hermes tools/fuzzy_match.py 对齐）══
 // 生产中最常见的 patch 失败是「上一次编辑其实已经成功，模型又发了一遍」。
 // 报「找不到 old_string」会把模型推去重读/重发/整文件重写，白烧好几轮。

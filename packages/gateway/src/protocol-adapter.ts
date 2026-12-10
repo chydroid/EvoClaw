@@ -779,6 +779,92 @@ export function drainChatInput(
   };
 }
 
+/**
+ * ★ R29（A3）：DLQ 重试必须真正重新投递，而非仅标记 replayed。
+ * 旧 /api/dlq/:id/retry 只调 markReplayed(id, true)——条目被标成 "dead" 但消息
+ * 从未重新发给渠道，用户永久丢消息。这里经 ChannelManager 的 adapter 真发；
+ * 投递成功才 markReplayed(true)，失败则 markReplayed(false)（保留在队列重试）。
+ * 无 adapter（渠道未启用）→ 保持 unreplayed 并如实报错，绝不假成功。
+ */
+interface DlqRetryDeps {
+  dlq: DeadLetterQueue;
+  channelManager?: {
+    getAdapter(type: string): { sendMessage(target: string, text: string, options?: Record<string, unknown>): Promise<{ success: boolean; error?: string }> } | undefined;
+  };
+}
+
+/**
+ * ★ R29（A6）：retention 过期判据的单一真相。
+ * 旧 stats/run 两处都用 OR：`now - created > maxAgeDays` 会删掉每天都在用的
+ * 活跃会话（30 天前创建但昨天还在聊）。hermes session_retention 只按
+ * last-active 截止（AND 语义）；这里保留 maxAge 上限，但改为两个阈值
+ * 同时满足才过期——避免活跃会话被静默删除，也避免统计与实际清理漂移。
+ * 时间解析失败（0）一律视为不过期：宁可漏清，绝不误删。
+ */
+export function isSessionExpiredForRetention(
+  session: { createdAt?: unknown; updatedAt?: unknown; lastActivityAt?: unknown },
+  now: number,
+  policy: { maxAgeDays?: number; maxInactiveDays?: number },
+): boolean {
+  const lastActive = Date.parse(String(session.lastActivityAt ?? session.updatedAt ?? session.createdAt ?? "")) || 0;
+  const created = Date.parse(String(session.createdAt ?? "")) || 0;
+  if (!lastActive || !created) return false;
+  const maxAgeMs = (policy.maxAgeDays || 30) * 86400000;
+  const maxInactiveMs = (policy.maxInactiveDays || 7) * 86400000;
+  return now - lastActive > maxInactiveMs && now - created > maxAgeMs;
+}
+
+export async function retryDeadLetter(
+  registry: ServiceRegistry,
+  id: string,
+  deps?: Partial<DlqRetryDeps>,
+): Promise<{ success: boolean; id: string; error?: string; sent?: boolean } | null> {
+  const dlq = deps?.dlq ?? registry.resolveService<DeadLetterQueue>("deadLetterQueue");
+  const cm = deps?.channelManager ?? registry.resolveService<DlqRetryDeps["channelManager"]>("channelManager");
+  if (!dlq) return null;
+  const entry = dlq.get(id);
+  if (!entry) return null;
+  const adapter = cm?.getAdapter(entry.channel);
+  if (!adapter) {
+    return { success: false, id, error: `No active adapter for channel "${entry.channel}" — re-enable the channel and retry` };
+  }
+  try {
+    const result = await adapter.sendMessage(entry.target ?? "", entry.content, {
+      ...(entry.target ? { target: entry.target } : {}),
+    });
+    if (!result.success) {
+      // 投递失败：保留死信（retryCount++），返回 502 让 UI 显示失败。
+      dlq.markReplayed(id, false);
+      return { success: false, id, error: result.error ?? "Channel send failed" };
+    }
+    dlq.markReplayed(id, true);
+    return { success: true, id, sent: true };
+  } catch (err) {
+    dlq.markReplayed(id, false);
+    return { success: false, id, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** retry-all：逐条真投递，返回成功/失败/跳过（无 adapter）三类计数。 */
+export async function retryAllDeadLetters(
+  registry: ServiceRegistry,
+  deps?: Partial<DlqRetryDeps>,
+): Promise<{ success: boolean; retried: number; failed: number; skipped: number; total: number }> {
+  const dlq = deps?.dlq ?? registry.resolveService<DeadLetterQueue>("deadLetterQueue");
+  if (!dlq) return { success: false, retried: 0, failed: 0, skipped: 0, total: 0 };
+  const unreplayed = dlq.getUnreplayed();
+  let retried = 0;
+  let failed = 0;
+  let skipped = 0;
+  for (const entry of unreplayed) {
+    const result = await retryDeadLetter(registry, entry.id, deps);
+    if (result?.success) retried++;
+    else if (result?.error?.startsWith("No active adapter")) skipped++;
+    else failed++;
+  }
+  return { success: true, retried, failed, skipped, total: unreplayed.length };
+}
+
 export class ProtocolAdapter {
   private savedLLMProviders: Record<string, unknown>[] | null = null;
   private savedImageGenProviders: Record<string, unknown>[] | null = null;
@@ -2006,14 +2092,19 @@ export class ProtocolAdapter {
       try {
         const skillManager = this.registry.resolveService<{
           scanAndInstall(dir: string): Promise<{ installed: unknown[]; skipped: string[] }>;
+          getDataSkillsDir(): string;
+          getBundledSkillsDir(): string;
         }>("skillManager");
         if (!skillManager) {
           res.status(503).json({ error: "Skill manager not available" });
           return;
         }
-        // 扫描 data/skills（用户安装的技能）与 packages/skills/bundled（内置技能）
-        const skillsDir = path.resolve(process.cwd(), "..", "..", "data", "skills");
-        const bundledSkillsDir = path.resolve(process.cwd(), "..", "..", "packages", "skills", "bundled");
+        // ★ R29（A2，举一反三）：扫描根取 skillManager 的公开访问器（单一真相，
+        // 尊重 EvoClaw_DATA_DIR、__dirname 相对 dist/src 均正确）。旧实现 cwd 相对
+        // 拼 "../../data/skills"，从 repo 根启动时解析到 /home/chy/data/skills（错树），
+        // 刷新按钮扫不到任何技能。与 server 启动扫描（index.ts）同口径。
+        const skillsDir = skillManager.getDataSkillsDir();
+        const bundledSkillsDir = skillManager.getBundledSkillsDir();
         const dirsToScan: string[] = [skillsDir];
         if (fs.existsSync(bundledSkillsDir)) {
           dirsToScan.push(bundledSkillsDir);
@@ -2646,14 +2737,16 @@ export class ProtocolAdapter {
       try {
         const skillManager = this.registry.resolveService<{
           refreshLockfile(skillsRoot: string): boolean;
+          getDataSkillsDir(): string;
         }>("skillManager");
         if (!skillManager) {
           res.status(503).json({ error: "Skill manager not available" });
           return;
         }
+        // ★ R29（A2）：默认根取 getDataSkillsDir()，与 refresh/启动扫描同口径。
         const skillsRoot = (req.body && typeof req.body.skillsRoot === "string")
           ? req.body.skillsRoot
-          : path.resolve(process.cwd(), "data", "skills");
+          : skillManager.getDataSkillsDir();
         const ok = skillManager.refreshLockfile(skillsRoot);
         res.json({ success: ok, skillsRoot });
       } catch (err) {
@@ -2666,14 +2759,17 @@ export class ProtocolAdapter {
       try {
         const skillManager = this.registry.resolveService<{
           verifyLockfile(skillsRoot: string): { ok: boolean; missingOrigin: boolean; missingFiles: string[]; mismatchedFiles: unknown[]; lockMismatches: string[]; errors: string[] };
+          getDataSkillsDir(): string;
         }>("skillManager");
         if (!skillManager) {
           res.status(503).json({ error: "Skill manager not available" });
           return;
         }
+        // ★ R29（A2）：默认根取 getDataSkillsDir()，与 refresh-lock 写入位置一致，
+        // 否则 verify 读不到 refresh 写的 lock.json（cwd 相对 vs 受管根两棵树）。
         const skillsRoot = (typeof req.query.skillsRoot === "string")
           ? req.query.skillsRoot
-          : path.resolve(process.cwd(), "data", "skills");
+          : skillManager.getDataSkillsDir();
         const result = skillManager.verifyLockfile(skillsRoot);
         res.json({ success: true, result });
       } catch (err) {
@@ -7900,31 +7996,23 @@ export class ProtocolAdapter {
       }
     });
 
-    app.post("/api/dlq/:id/retry", (req: Request, res: Response) => {
+    app.post("/api/dlq/:id/retry", async (req: Request, res: Response) => {
       try {
-        const dlq = this.getDeadLetterQueue();
-        const id = String(req.params.id);
-        const entry = dlq.get(id);
-        if (!entry) {
+        const result = await retryDeadLetter(this.registry, String(req.params.id));
+        if (!result) {
           res.status(404).json({ error: "Dead letter not found" });
           return;
         }
-        const ok = dlq.markReplayed(id, true);
-        res.json({ success: ok, id });
+        res.json(result);
       } catch (err) {
         this.handleError(err, res, "Failed to retry dead letter");
       }
     });
 
-    app.post("/api/dlq/retry-all", (req: Request, res: Response) => {
+    app.post("/api/dlq/retry-all", async (_req: Request, res: Response) => {
       try {
-        const dlq = this.getDeadLetterQueue();
-        const unreplayed = dlq.getUnreplayed();
-        let retried = 0;
-        for (const entry of unreplayed) {
-          if (dlq.markReplayed(entry.id, true)) retried++;
-        }
-        res.json({ success: true, retried, total: unreplayed.length });
+        const result = await retryAllDeadLetters(this.registry);
+        res.json(result);
       } catch (err) {
         this.handleError(err, res, "Failed to retry all dead letters");
       }
@@ -8919,18 +9007,9 @@ export class ProtocolAdapter {
         }
         const totalSessions = allSessions.length;
         const now = Date.now();
-        const maxAgeMs = (this.retentionPolicy.maxAgeDays || 30) * 86400000;
-        const maxInactiveMs = (this.retentionPolicy.maxInactiveDays || 7) * 86400000;
         let expiredSessions = 0;
-        // ★ R27：SessionInfo 时间戳是 ISO 字符串（无 lastActivityAt 数值字段），
-        // 裸 `now - ISO字符串` 得 NaN → 比较恒 false → 过期统计恒 0（同 runRetentionPass
-        // R18E 已修过的 NaN 族——stats 端点此处漏修，两路径判据又双份漂移）。
         for (const s of allSessions) {
-          const lastActive = Date.parse(s.lastActivityAt ?? s.updatedAt ?? s.createdAt ?? "") || 0;
-          const created = Date.parse(s.createdAt) || 0;
-          if ((now - lastActive > maxInactiveMs) || (now - created > maxAgeMs)) {
-            expiredSessions++;
-          }
+          if (isSessionExpiredForRetention(s, now, this.retentionPolicy)) expiredSessions++;
         }
         res.json({
           totalSessions,
@@ -8953,23 +9032,14 @@ export class ProtocolAdapter {
       let cleaned = 0;
       if (sessionManager) {
         const now = Date.now();
-        const maxAgeMs = (this.retentionPolicy.maxAgeDays || 30) * 86400000;
-        const maxInactiveMs = (this.retentionPolicy.maxInactiveDays || 7) * 86400000;
         const executor = this.registry.resolveService<{ isSessionBusy?(sessionId: string): boolean; clearChatHistory(sessionId?: string): void }>("agentModelExecutor");
         const agents: string[] = sessionManager.listAgents?.() || [];
         for (const agentId of agents) {
           const agentSessions: any[] = sessionManager.listSessions?.(agentId) || [];
           for (const s of agentSessions) {
-            // ★ R18E：SessionManager.listSessions 返回 SessionInfo——时间戳是
-            // ISO 字符串（createdAt/updatedAt），无 lastActivityAt 数值字段。
-            // 旧实现 `now - s.lastActivityAt` 对 ISO 字符串做 ToNumber 得 NaN →
-            // 比较恒 false → 自动清理**从不生效**（hermes retention 是真实运转
-            // 的对照；EvoClaw 此处静默空转）。Date.parse 归一到数值再比较。
-            const lastActive = Date.parse(s.updatedAt ?? s.createdAt ?? "") || 0;
-            const created = Date.parse(s.createdAt) || 0;
-            if (!lastActive) continue;
-            // 策略禁用：只统计不动数据（dry-run 语义）
-            const stale = now - lastActive > maxInactiveMs || now - created > maxAgeMs;
+            // ★ R29（A6）：stats/run 共用判据（AND：创建够老 且 最近不活跃）。
+            // 旧 OR 会把每天都在用的老会话删掉；与 stats 双份漂移也已消除。
+            const stale = isSessionExpiredForRetention(s, now, this.retentionPolicy);
             if (!stale || this.retentionPolicy.enabled === false) continue;
             const sid = s.sessionId || s.id;
             // R19E：live-lease 守卫（同 DELETE 路由）——在途会话本轮跳过，

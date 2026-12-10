@@ -211,6 +211,91 @@ describe("process-registry", () => {
       const reg = new ProcessRegistry();
       expect(reg.pruneExpired()).toBe(0);
     });
+
+    it("R29 P5：完成通知未送达的过期会话豁免剪枝；markConsumed 后才可剪", () => {
+      // 旧实现 pruneExpired 直接删 finished + 伴生状态：takeNotificationsForSession
+      // 查不到 sessionKey → 通知滞留队列永不投递（后台结果丢失）。
+      const reg = new ProcessRegistry();
+      const session = reg.register({ command: "bg job", sessionKey: "S1", notifyOnComplete: true });
+      reg.markCompleted(session.id, 0);
+      vi.advanceTimersByTime(1_800_000 + 1); // 超过 finished TTL
+
+      expect(reg.pruneExpired()).toBe(0); // 在途通知 → 豁免
+      expect(reg.listFinished().some((s) => s.id === session.id)).toBe(true);
+
+      // 按会话取走通知（事件出队但尚未 markConsumed）→ 仍受保护
+      const taken = reg.takeNotificationsForSession("S1");
+      expect(taken.some((e) => e.sessionId === session.id)).toBe(true);
+      expect(reg.pruneExpired()).toBe(0);
+
+      reg.markConsumed(session.id);
+      expect(reg.pruneExpired()).toBe(1);
+      expect(reg.listFinished().some((s) => s.id === session.id)).toBe(false);
+    });
+  });
+
+  describe("R29 P1：容量剪枝只淘汰 finished，绝不杀运行中进程（hermes _prune_if_needed 对齐）", () => {
+    it("running 满 64 后注册第 65 个 → 不 kill 任何运行中进程", async () => {
+      // 旧实现 pruneOldestRunning 会 fire-and-forget kill 最旧运行进程——
+      // 注册新后台任务静默终止一个仍在工作的用户任务（数据丢失）。
+      const reg = new ProcessRegistry();
+      const killSpy = vi.spyOn(reg, "kill");
+      const mk = (): ChildProcess => ({ kill: vi.fn(() => true) } as unknown as ChildProcess);
+      const sessions = Array.from({ length: 64 }, (_, i) =>
+        reg.register({ command: `job-${i}`, process: mk() }),
+      );
+      const extra = reg.register({ command: "job-64", process: mk() });
+
+      expect(killSpy).not.toHaveBeenCalled();
+      for (const s of sessions) {
+        expect(reg.listRunning().some((r) => r.id === s.id)).toBe(true);
+        expect(s.exited).toBe(false);
+      }
+      expect(reg.listRunning().some((r) => r.id === extra.id)).toBe(true);
+      killSpy.mockRestore();
+    });
+
+    it("running+finished 合计达上限 → 淘汰最旧 finished（非最旧 running）", () => {
+      const reg = new ProcessRegistry();
+      // 60 条 finished（startedAt 递增）+ 4 条 running = 64
+      const finishedIds: string[] = [];
+      for (let i = 0; i < 60; i++) {
+        const s = reg.register({ command: `done-${i}` });
+        reg.markCompleted(s.id, 0);
+        finishedIds.push(s.id);
+      }
+      const runningIds = Array.from({ length: 4 }, (_, i) =>
+        reg.register({ command: `live-${i}` }).id,
+      );
+
+      const extra = reg.register({ command: "new-job" });
+      // 最旧 finished 被淘汰，running 一个不少
+      expect(reg.listFinished().some((s) => s.id === finishedIds[0])).toBe(false);
+      expect(reg.listFinished().some((s) => s.id === finishedIds[1])).toBe(true);
+      for (const id of runningIds) {
+        expect(reg.listRunning().some((s) => s.id === id)).toBe(true);
+      }
+      expect(reg.listRunning().some((s) => s.id === extra.id)).toBe(true);
+      expect(reg.listRunning().length + reg.listFinished().length).toBe(64);
+    });
+
+    it("finished 全部在途通知 → 允许暂时超限，不丢通知也不杀进程", () => {
+      const reg = new ProcessRegistry();
+      const pendingIds: string[] = [];
+      for (let i = 0; i < 64; i++) {
+        const s = reg.register({ command: `notify-${i}`, sessionKey: "S1", notifyOnComplete: true });
+        reg.markCompleted(s.id, 0);
+        pendingIds.push(s.id);
+      }
+      const extra = reg.register({ command: "over-cap" });
+      // 全部受保护 → 超限但一条不丢
+      expect(reg.listFinished().length).toBe(64);
+      expect(reg.listRunning().some((s) => s.id === extra.id)).toBe(true);
+      // 消费后回落：下一条注册触发剪枝
+      for (const id of pendingIds) reg.markConsumed(id);
+      reg.register({ command: "after-consume" });
+      expect(reg.listRunning().length + reg.listFinished().length).toBeLessThanOrEqual(64);
+    });
   });
 
   describe("killAll", () => {

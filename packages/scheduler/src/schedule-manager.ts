@@ -1,4 +1,4 @@
-import { ServiceRegistry, EventBus, atomicWriteFileSync } from "@evoclaw/core";
+import { ServiceRegistry, EventBus, atomicWriteFileSync, readJsonArraySafe } from "@evoclaw/core";
 import * as cron from "node-cron";
 import * as fs from "fs";
 import * as path from "path";
@@ -148,6 +148,11 @@ function zoneOffsetMs(tz: string, probeUtc: number): number {
  *   （与 node-cron 静默回退同语义；显式指定 task.timezone 已被 createTask 校验）。
  * @returns 绝对时刻 ms；不可解析时 NaN（调用方同既有 Invalid 门判定）
  */
+/** 任务时区生效链：任务级 > EVOCLAW_TIMEZONE > Asia/Shanghai（单一真相）。 */
+export function effectiveSchedulerTimezone(zone?: string): string {
+  return zone || process.env.EVOCLAW_TIMEZONE || DEFAULT_SCHEDULER_TZ;
+}
+
 export function resolveOneShotRunAtMs(runAt: string, zone?: string): number {
   const trimmed = runAt.trim();
   if (/[zZ]$|[+-]\d{2}:?\d{2}$/.test(trimmed)) {
@@ -157,7 +162,7 @@ export function resolveOneShotRunAtMs(runAt: string, zone?: string): number {
   if (!trimmed.includes(":")) return Date.parse(trimmed);
   const naiveAsUtc = Date.parse(trimmed + "Z");
   if (!Number.isFinite(naiveAsUtc)) return NaN;
-  const tz = zone || process.env.EVOCLAW_TIMEZONE || DEFAULT_SCHEDULER_TZ;
+  const tz = effectiveSchedulerTimezone(zone);
   try {
     // 单次偏移求值（探测点 = 墙上钟当 UTC）：常规墙上钟精确；
     // 两个 DST corner（每年各 1h 窗口）取标准语义：
@@ -191,6 +196,14 @@ export class ScheduleManager {
   private cronJobs: Map<string, cron.ScheduledTask> = new Map();
   /** 一次性任务（runAt 原语）：taskId → 定时器。触发一次后自动停用，不进 cronJobs。 */
   private oneShotTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
+  /**
+   * ★ R29（A4/A5）：阶梯重试的活定时器（taskId → timer）。
+   * 旧实现 armUnreachableRetry 只写磁盘、不挂 timer——运行中失败后 5/15/30min 阶梯
+   * 永不到期（只有下次 start() 才检查）；start() 里挂的 timer 又是裸 setTimeout，
+   * stop()/停用/删除任务均不清理（停机后仍会在后台触发），且无指纹复核。
+   * 统一由本表管理：arm 即挂表，stop/变更/删除即清表（含指纹失效），到期单次触发。
+   */
+  private retryTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   private runHistory: TaskRunResult[] = [];
   private handlers: Map<string, (task: ScheduledTask) => Promise<unknown>> = new Map();
   private runningTasks: Set<string> = new Set();
@@ -198,6 +211,8 @@ export class ScheduleManager {
   private cancelRequests = new Map<string, { reason: string; cancelled: boolean; requested: boolean }>();
   private dataDir: string;
   private started = false;
+  /** ★ R29（A10）：tasks.json 损坏已隔离 → fail-closed 停止写回，避免空任务集覆盖原数据。 */
+  private loadCorrupted = false;
   private failureNudgeThreshold: number;
   /** 批次①：创建/更新路径的凭据泄露门禁（对标 hermes cron base_url 凭据阻断） */
   private credentialGuard: CredentialGuard;
@@ -366,7 +381,7 @@ export class ScheduleManager {
       failureStreak: 0,
       maxRetries: options.maxRetries ?? 3,
       retryDelayMs: options.retryDelayMs ?? 60000,
-      nextRun: hasRunAt ? new Date(pinnedRunAt!) : this.calculateNextRun(options.cronExpression as string),
+      nextRun: hasRunAt ? new Date(pinnedRunAt!) : this.calculateNextRun(options.cronExpression as string, effectiveSchedulerTimezone(options.timezone)),
       createdAt: new Date(),
       updatedAt: new Date(),
       ...(options.timezone ? { timezone: options.timezone } : {}),
@@ -589,19 +604,28 @@ export class ScheduleManager {
       // 清一次性定时器（stopTask 已清 cronJob；oneShotTimers 单独清）
       const timer = this.oneShotTimers.get(taskId);
       if (timer) { clearTimeout(timer); this.oneShotTimers.delete(taskId); }
+      // ★ R29（A5）：变更时旧阶梯失效（指纹/表达式可能变了），先清定时器
+      this.clearRetryTimer(taskId);
+      if (task.unreachableRetry && exprFingerprint(task.cronExpression) !== task.unreachableRetry.exprFingerprint) {
+        task.unreachableRetry = undefined;
+      }
 
       if (cronChanged && !isOneShot) {
-        task.nextRun = this.calculateNextRun(task.cronExpression);
+        task.nextRun = this.calculateNextRun(task.cronExpression, effectiveSchedulerTimezone(task.timezone));
       }
 
       if (task.enabled) {
         if (isOneShot) this.armOneShot(task);
         else this.startTask(task);
+        // ★ R29（A5）：更新路径清表后，未失效的阶梯必须重新挂表，
+        // 否则「改了描述」也会永久丢掉 5/15/30min 重试。
+        if (!isOneShot && task.unreachableRetry) this.armRetryTimer(task);
       }
     } else if (wasEnabled && updates.enabled === false) {
       this.stopTask(taskId);
       const timer = this.oneShotTimers.get(taskId);
       if (timer) { clearTimeout(timer); this.oneShotTimers.delete(taskId); }
+      this.clearRetryTimer(taskId);
     }
 
     this.saveTasks();
@@ -612,6 +636,7 @@ export class ScheduleManager {
     this.stopTask(taskId);
     const timer = this.oneShotTimers.get(taskId);
     if (timer) { clearTimeout(timer); this.oneShotTimers.delete(taskId); }
+    this.clearRetryTimer(taskId);
     const removed = this.tasks.delete(taskId);
     if (removed) {
       this.saveTasks();
@@ -866,7 +891,7 @@ export class ScheduleManager {
           : resolveGraceMs(periodMs);
       if (graceMs === 0) {
         // graceMinutes===0：显式永不补跑——槽位全部记账 missed（skipped, never catch-up）
-        const missed = countMissedSlots(task.cronExpression, anchorMs, now);
+        const missed = countMissedSlots(task.cronExpression, anchorMs, now, effectiveSchedulerTimezone(task.timezone));
         if (missed.count > 0) {
           this.bookMissed(task, missed.count, "skipped, grace_minutes=0 (never catch up)", now);
           task.nextRun = new Date(now);
@@ -877,7 +902,7 @@ export class ScheduleManager {
       if (elapsedMs <= graceMs) continue; // 宽限窗口内（正常 tick 容差），不记账
 
       const catchUp = resolveCatchUp(task.catchUp, task.graceMinutes, this.defaultCatchUp);
-      const missed = countMissedSlots(task.cronExpression, anchorMs, now);
+      const missed = countMissedSlots(task.cronExpression, anchorMs, now, effectiveSchedulerTimezone(task.timezone));
 
       if (catchUp) {
         // 折叠补跑：补跑最新一次，其余 (count-1) 槽位记账 missed ×N（collapsed）
@@ -946,6 +971,7 @@ export class ScheduleManager {
       if (!r) continue;
       if (!task.enabled) {
         task.unreachableRetry = undefined;
+        this.clearRetryTimer(task.id);
         changed = true;
         continue;
       }
@@ -953,20 +979,15 @@ export class ScheduleManager {
       if (r.exprFingerprint !== fp) {
         // 表达式变更：旧阶梯不得继承（hermes expr 指纹不变量）
         task.unreachableRetry = undefined;
+        this.clearRetryTimer(task.id);
         changed = true;
         process.stderr.write(`[ScheduleManager] Task "${task.name}" retry ladder invalidated (expression changed)\n`);
         continue;
       }
       if (Date.parse(r.nextRetryAt) > now) {
-        // 未到期：挂一次性 timer（unref，不阻止退出）
-        const delay = Date.parse(r.nextRetryAt) - now;
-        const remaining = r.attemptsLeft;
-        const timer = setTimeout(() => {
-          void this.runUnreachableRetry(task.id, remaining).catch((err) => {
-            process.stderr.write(`[ScheduleManager] unreachable retry failed for "${task.id}": ${err}\n`);
-          });
-        }, Math.max(delay, 0));
-        timer.unref?.();
+        // 未到期：挂一次性 timer（unref，不阻止退出）；走统一挂表口，
+        // stop()/任务变更/删除均会清掉——裸 timer 会在停机后误触发（A5）。
+        this.armRetryTimer(task);
         continue;
       }
       // 到期：立即补跑（先取剩余步数再清 ladder）
@@ -976,6 +997,38 @@ export class ScheduleManager {
       void this.runUnreachableRetry(task.id, remaining);
     }
     if (changed) this.saveTasksSync();
+  }
+
+  /**
+   * ★ R29（A4/A5）：统一挂表口。timer 到期时**重新读取**任务的 ladder 并复核指纹/
+   * 启用态——挂表后用户改了表达式或停用了任务，定时器不得再用旧快照触发。
+   */
+  private armRetryTimer(task: ScheduledTask): void {
+    this.clearRetryTimer(task.id);
+    const r = task.unreachableRetry;
+    if (!r || !this.started || !task.enabled) return;
+    const delay = Math.max(0, Date.parse(r.nextRetryAt) - Date.now());
+    const fp = r.exprFingerprint;
+    const remaining = r.attemptsLeft;
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(task.id);
+      const current = this.tasks.get(task.id);
+      const currentLadder = current?.unreachableRetry;
+      if (!current || !current.enabled || !currentLadder) return;
+      if (currentLadder.exprFingerprint !== fp || currentLadder.attemptsLeft !== remaining) return;
+      void this.runUnreachableRetry(task.id, remaining).catch((err: unknown) => {
+        process.stderr.write(`[ScheduleManager] unreachable retry failed for "${task.id}": ${err}\n`);
+      });
+    }, delay);
+    timer.unref?.();
+    this.retryTimers.set(task.id, timer);
+  }
+
+  /** 清掉某任务的阶梯定时器（停用/删除/表达式变更/停机时调用）。 */
+  private clearRetryTimer(taskId: string): void {
+    const timer = this.retryTimers.get(taskId);
+    if (timer) clearTimeout(timer);
+    this.retryTimers.delete(taskId);
   }
 
   /** ③：执行一次阶梯重试（不计配额/不写 pendingSlot——同 extra_fire，hermes is_retry_run 不占 repeat 预算）。
@@ -997,6 +1050,7 @@ export class ScheduleManager {
           attemptsLeft: newRemaining,
           exprFingerprint: exprFingerprint(task.cronExpression),
         };
+        this.armRetryTimer(task);
         this.saveTasksSync();
       }
     }
@@ -1010,6 +1064,7 @@ export class ScheduleManager {
   private armUnreachableRetry(task: ScheduledTask, errorMessage: string | undefined): void {
     if (!isTransientRunError(errorMessage)) {
       task.unreachableRetry = undefined;
+      this.clearRetryTimer(task.id);
       this.saveTasksSync();
       return;
     }
@@ -1019,6 +1074,9 @@ export class ScheduleManager {
       attemptsLeft: UNREACHABLE_RETRY_OFFSETS_MS.length, // 5/15/30min 共三步
       exprFingerprint: exprFingerprint(task.cronExpression),
     };
+    // ★ R29（A4）：arm 即挂活定时器——旧实现只写磁盘，运行中失败后必须等重启
+    // 才会检查阶梯（5/15/30min 的首次重试永不发生）。
+    this.armRetryTimer(task);
     // 持久化——阶梯需跨重启存活（停机前 arm，下次 start() 的 scheduleUnreachableRetries 检查）
     this.saveTasksSync();
   }
@@ -1030,6 +1088,9 @@ export class ScheduleManager {
       clearTimeout(timer);
       this.oneShotTimers.delete(id);
     }
+    // ★ R29（A5）：阶梯重试定时器一并清理——裸 timer 在 stop() 后仍会
+    // 触发一次后台重跑（用户已停机却看到任务被执行）。
+    for (const id of [...this.retryTimers.keys()]) this.clearRetryTimer(id);
     for (const [id] of this.tasks) {
       this.stopTask(id);
     }
@@ -1058,12 +1119,12 @@ export class ScheduleManager {
         await this.runTask(task);
       }, {
         scheduled: true,
-        // P7：任务级时区优先；老任务无该字段时保持原全局行为，避免静默平移
-        timezone: task.timezone || process.env.EVOCLAW_TIMEZONE || "Asia/Shanghai",
+        // ★ R29（A11）：任务级时区优先；老任务无该字段时保持原全局行为，避免静默平移
+        timezone: effectiveSchedulerTimezone(task.timezone),
       });
 
       this.cronJobs.set(task.id, job);
-      task.nextRun = this.calculateNextRun(task.cronExpression);
+      task.nextRun = this.calculateNextRun(task.cronExpression, effectiveSchedulerTimezone(task.timezone));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.eventBus.publish("scheduler.task_error", {
@@ -1355,7 +1416,7 @@ export class ScheduleManager {
     }
     task.lastRun = result.runAt;
     // 一次性任务（runAt，无周期表达式）不重排 nextRun；周期任务照旧
-    task.nextRun = task.cronExpression ? this.calculateNextRun(task.cronExpression) : undefined;
+    task.nextRun = task.cronExpression ? this.calculateNextRun(task.cronExpression, effectiveSchedulerTimezone(task.timezone)) : undefined;
     task.updatedAt = new Date();
 
     // 投递闭环：运行终态落 SQLite 执行台账（best-effort，失败不阻断主流程）。
@@ -1396,12 +1457,17 @@ export class ScheduleManager {
     this.saveTasks();
   }
 
-  private calculateNextRun(cronExpression: string): Date | undefined {
+  private calculateNextRun(cronExpression: string, timezone?: string): Date | undefined {
     // BUG 10.2 fix: 原代码若 nextDate() 抛错，interval.stop() 不会执行，
     // 导致 cron interval 定时器泄漏。改用 try/finally 确保释放。
     let interval: { nextDate(): { toJSDate(): Date }; stop(): void } | null = null;
     try {
-      interval = cron.schedule(cronExpression, () => {}, { scheduled: false }) as unknown as { nextDate(): { toJSDate(): Date }; stop(): void };
+      interval = cron.schedule(cronExpression, () => {}, {
+        scheduled: false,
+        // ★ R29（A11）：nextRun 预览必须与实际任务使用同一时区，
+        // 否则 recoverPendingSlots / missed 窗口拿错误时刻做锚点。
+        timezone: effectiveSchedulerTimezone(timezone),
+      }) as unknown as { nextDate(): { toJSDate(): Date }; stop(): void };
       const next = interval.nextDate();
       return next.toJSDate();
     } catch {
@@ -1424,8 +1490,13 @@ export class ScheduleManager {
     try {
       const filePath = path.join(this.dataDir, "tasks.json");
       if (fs.existsSync(filePath)) {
-        const raw = fs.readFileSync(filePath, "utf-8");
-        const data = JSON.parse(raw) as ScheduledTask[];
+        // ★ R29（A10）：损坏 tasks.json 隔离为 .bak，拒绝写回——
+        // 旧实现 catch 后静默空任务集，下一次 saveTasksSync 把全部定时任务清空。
+        const data = readJsonArraySafe<ScheduledTask>(filePath);
+        if (data === null) {
+          this.loadCorrupted = true;
+          return; // 不跑 recoverPendingSlots：没有可信任务可恢复
+        }
         for (const t of data) {
           this.tasks.set(t.id, {
             ...t,
@@ -1533,6 +1604,10 @@ export class ScheduleManager {
 
   /** 同步落盘（P7：派发前认领窗口必须在下一次 tick 前写入磁盘） */
   private saveTasksSync(): void {
+    if (this.loadCorrupted) {
+      process.stderr.write("[ScheduleManager] Refusing to overwrite corrupt tasks.json (quarantined .bak kept; restore or rebuild explicitly)\n");
+      return;
+    }
     try {
       const filePath = path.join(this.dataDir, "tasks.json");
       const data = [...this.tasks.values()];

@@ -170,8 +170,11 @@ describe("R11 GAP-2: compactConversationHistory 取用预压缩摘要", () => {
     const after = deps.historyMap.get(sid)!;
     // 摘要行落在开头（compacted[0] = system summary）= 后台摘要被取用
     expect(String(after[0].content)).toBe("后台生成的结构化摘要");
-    // recent 6 条保留
-    expect(after.length).toBe(8); // 1 summary + 6 recent + 1 synthetic user turn
+    // ★ R29（C9）：准备后追加的 [user, assistant] 必须原样留在 tail——
+    // 旧断言 8 条（只留原尾 6）恰好证明那对消息被静默丢弃；修后 1 摘要 + 8 保留 + 1 合成 user = 10
+    expect(after.length).toBe(10);
+    expect(String(after[7].content)).toBe("next turn question");
+    expect(String(after[8].content)).toBe("next turn answer");
   });
 
   it("前缀被改写 → splice miss：候选丢弃，内联摘要照旧（fail-closed）", async () => {

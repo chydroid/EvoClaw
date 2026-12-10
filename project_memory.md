@@ -1,6 +1,8 @@
 # Project Memory
 
 ## 约定
+- **R29（2026-12-10）判据单一真相与出口收口**：同类状态判据（retention stats/run、nextRun 预览/实际 cron、同步/异步删除）必须派生自同一 helper，禁止双份实现；脱敏/隔离等安全变换放在落盘或出站唯一收口再覆盖所有出口；进程容量剪枝只淘汰已结束记录、在途投递保留，绝不 kill 运行中进程。损坏整文件 JSON 一律 atomically 隔离 `.bak` + fail-closed 拒绝写回。`nouse/docs-archive/hermes-alignment-round29.md` 有完整台账（9049 tests 绿）。
+
 - EvoClaw 是 TypeScript pnpm monorepo，14 个内部包 + 2 个应用；**实际运行端口以 `.env` 的 `EvoClaw_PORT=27789` 为准**（代码/文档默认 27788 仅在未设该变量时生效；server 只绑 IPv4，健康检查用 `127.0.0.1:27789`）。
 - 验证顺序必须为 `pnpm build -> pnpm typecheck -> pnpm test`（包间互相引用 dist 产物）。
 
