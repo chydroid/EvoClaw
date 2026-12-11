@@ -1,7 +1,7 @@
 /** agent — Run agent with a message */
 import { Command } from "commander";
 import { c, ICONS } from "../utils/colors";
-import { apiRequest, checkServer } from "../utils/api";
+import { apiRequest, checkServer, LLM_REQUEST_TIMEOUT_MS } from "../utils/api";
 
 export function register(program: Command, _shared: (c: Command) => Command, _apply: (o: Record<string, unknown>) => void): void {
   program
@@ -31,7 +31,7 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
       try {
         const body: Record<string, unknown> = { message, sessionId: opts.sessionId || opts.to || "cli-default" };
         if (opts.model) body.model = opts.model;
-        const r = await apiRequest<Record<string, unknown>>("POST", "/api/chat", body);
+        const r = await apiRequest<Record<string, unknown>>("POST", "/api/chat", body, { timeoutMs: LLM_REQUEST_TIMEOUT_MS });
 
         if (opts.json) {
           console.log(JSON.stringify(r.data, null, 2));

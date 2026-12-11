@@ -5,6 +5,7 @@
 // 策略：动态 import；若不可用则 isAvailable() 返回 false，
 // 工具注册层会回退到 native-backend。
 
+import { createRequire } from "node:module";
 import type {
   ComputerBackend,
   MouseButton,
@@ -99,9 +100,33 @@ export class NutJsComputerBackend implements ComputerBackend {
   isAvailable(): boolean {
     if (this.nut) return true;
     if (this.probeFailed) return false;
-    // 异步加载无法在同步 checkFn 中完成，首次返回 false；
-    // 调用方应在 init 时预热（await getNut()）。
-    return false;
+    // 同步探测：nut.js 是 ESM 包，require() 对 ESM 会抛 ERR_REQUIRE_ESM，
+    // 故这里只做「模块是否可解析」的探测（不加载），命中则等调用方预热。
+    try {
+      const req = createRequire(__filename);
+      // resolve 而非 load：只确认包存在，不触发原生模块初始化。
+      req.resolve("@nut-tree-fork/nut-js");
+      return true;
+    } catch {
+      try {
+        const req = createRequire(__filename);
+        req.resolve("nut.js");
+        return true;
+      } catch {
+        this.probeFailed = true;
+        return false;
+      }
+    }
+  }
+
+  /** 预热：异步加载 nut.js 模块（isAvailable 命中后调用方应 await 本方法） */
+  async warmup(): Promise<boolean> {
+    try {
+      await this.getNut();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async screenshot(): Promise<Buffer> {

@@ -1,7 +1,7 @@
 import * as readline from "readline";
 import { Command } from "commander";
 import { c, ICONS, section } from "../utils/colors";
-import { apiRequest, checkServer, serverRequired } from "../utils/api";
+import { apiRequest, checkServer, serverRequired, LLM_REQUEST_TIMEOUT_MS } from "../utils/api";
 
 interface ChatResponse {
   reply?: string;
@@ -39,7 +39,7 @@ async function startTui(opts: Record<string, unknown>): Promise<void> {
 
   if (!sessionId) {
     try {
-      const { data } = await apiRequest<ChatResponse>("POST", "/api/chat", { message: "" });
+      const { data } = await apiRequest<ChatResponse>("POST", "/api/chat", { message: "" }, { timeoutMs: LLM_REQUEST_TIMEOUT_MS });
       if (data.sessionId) {
         sessionId = data.sessionId;
         console.log(c("green", `${ICONS.ok()} New session: ${c("cyan", sessionId)}`));
@@ -141,7 +141,7 @@ async function startTui(opts: Record<string, unknown>): Promise<void> {
       if (sessionId) body.sessionId = sessionId;
 
       process.stdout.write(c("green", "agent> ") + "\n");
-      const { data, status } = await apiRequest<ChatResponse>("POST", "/api/chat", body);
+      const { data, status } = await apiRequest<ChatResponse>("POST", "/api/chat", body, { timeoutMs: LLM_REQUEST_TIMEOUT_MS });
 
       if (status >= 400) {
         console.log(c("red", `${ICONS.error()} Request failed (HTTP ${status})`));

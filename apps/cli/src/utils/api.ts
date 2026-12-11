@@ -94,11 +94,21 @@ export interface ApiResponse<T = unknown> {
   data: T;
 }
 
+/** 默认请求超时（ms）—— 适用于常规管理类 API。 */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+
+/**
+ * LLM 推理类请求的超时（ms）。
+ * Agent 一次回复常需数十秒（思考型模型首 token 延迟可达 40-80s），
+ * 用默认 10s 会让 tui/chat/message 几乎每次都超时，故单独放宽。
+ */
+export const LLM_REQUEST_TIMEOUT_MS = 600_000;
+
 export function apiRequest<T = unknown>(
   method: string,
   endpoint: string,
   body?: unknown,
-  options?: { token?: string },
+  options?: { token?: string; timeoutMs?: number },
 ): Promise<ApiResponse<T>> {
   return new Promise((resolve, reject) => {
     const url = new URL(endpoint, `http://localhost:${port}`);
@@ -115,7 +125,7 @@ export function apiRequest<T = unknown>(
       {
         method,
         headers,
-        timeout: 10000,
+        timeout: options?.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
       },
       (res) => {
         let data = "";

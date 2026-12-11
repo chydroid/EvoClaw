@@ -80,4 +80,11 @@ export interface ComputerBackend {
    * 用于工具注册时的服务门控 (checkFn)。
    */
   isAvailable(): boolean;
+
+  /**
+   * 可选的异步预热：isAvailable() 只能做同步探测（用于 checkFn 门控），
+   * 对 ESM 原生模块（如 nut.js）真正的加载必须异步完成。
+   * 服务端初始化时应 await 本方法；返回 false 表示该后端不可用。
+   */
+  warmup?(): Promise<boolean>;
 }

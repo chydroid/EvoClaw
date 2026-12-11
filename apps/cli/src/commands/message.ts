@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import { c, ICONS } from "../utils/colors";
-import { apiRequest, checkServer, serverRequired } from "../utils/api";
+import { apiRequest, checkServer, serverRequired, LLM_REQUEST_TIMEOUT_MS } from "../utils/api";
 
 interface ChatResponse {
   reply?: string;
@@ -34,7 +34,7 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
           message,
           channel,
           target,
-        });
+        }, { timeoutMs: LLM_REQUEST_TIMEOUT_MS });
 
         if (status >= 400) {
           console.log(c("red", `${ICONS.error()} Failed to send message (HTTP ${status})`));
@@ -74,7 +74,7 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
         const body: any = { message };
         if (thinking) body.thinking = thinking;
 
-        const { data, status } = await apiRequest<ChatResponse>("POST", "/api/chat", body);
+        const { data, status } = await apiRequest<ChatResponse>("POST", "/api/chat", body, { timeoutMs: LLM_REQUEST_TIMEOUT_MS });
 
         if (status >= 400) {
           console.log(c("red", `${ICONS.error()} Chat request failed (HTTP ${status})`));

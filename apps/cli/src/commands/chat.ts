@@ -2,7 +2,7 @@
 import * as readline from "readline";
 import { Command } from "commander";
 import { c, ICONS, section } from "../utils/colors";
-import { apiRequest, checkServer, serverRequired } from "../utils/api";
+import { apiRequest, checkServer, serverRequired, LLM_REQUEST_TIMEOUT_MS } from "../utils/api";
 
 interface ChatResponse {
   reply?: string;
@@ -23,7 +23,7 @@ async function sendOneShot(
   if (opts.model) body.model = opts.model;
 
   try {
-    const r = await apiRequest<ChatResponse>("POST", "/api/chat", body);
+    const r = await apiRequest<ChatResponse>("POST", "/api/chat", body, { timeoutMs: LLM_REQUEST_TIMEOUT_MS });
     const reply = r.data.reply || r.data.output || r.data.text || r.data.message || JSON.stringify(r.data);
     if (opts.json) {
       console.log(JSON.stringify(r.data, null, 2));
@@ -104,7 +104,7 @@ async function chatREPL(opts: Record<string, unknown>): Promise<void> {
 
     process.stdout.write(c("gray", "  thinking...\r") + "\n");
     try {
-      const r = await apiRequest<ChatResponse>("POST", "/api/chat", body);
+      const r = await apiRequest<ChatResponse>("POST", "/api/chat", body, { timeoutMs: LLM_REQUEST_TIMEOUT_MS });
       const reply = r.data.reply || r.data.output || r.data.text || r.data.message || JSON.stringify(r.data);
       turnCount++;
       process.stdout.write(" ".repeat(40) + "\r\n");

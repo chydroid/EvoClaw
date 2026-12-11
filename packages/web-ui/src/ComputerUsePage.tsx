@@ -169,8 +169,15 @@ export default function ComputerUsePage() {
             )}
           </div>
           {!available && (
-            <div style={{ marginTop: 12, fontSize: 12, color: "var(--text-muted)" }}>
-              {t("cu.unavailable_desc", "桌面控制后端未启用。需注册 computerBackend 服务（robotjs / nut-js / native）。")}
+            <div style={{ marginTop: 12, fontSize: 12, color: "var(--text-muted)", lineHeight: 1.7 }}>
+              {t("cu.unavailable_desc", "桌面控制需要服务端运行在有图形桌面的环境，并安装对应后端：")}
+              <ul style={{ margin: "6px 0 0", paddingLeft: 20 }}>
+                <li>{t("cu.setup_win", "Windows（原生运行）：使用 PowerShell，无需额外安装。")}</li>
+                <li>{t("cu.setup_mac", "macOS：brew install cliclick（screencapture 系统自带）。")}</li>
+                <li>{t("cu.setup_linux", "Linux / WSL：sudo apt install xdotool scrot，并确保 DISPLAY 指向可用的 X 服务器。")}</li>
+                <li>{t("cu.setup_modules", "或安装 robotjs / @nut-tree-fork/nut-js 原生模块（需 node-gyp 编译环境）。")}</li>
+              </ul>
+              {t("cu.unavailable_hint", "无图形桌面的服务器不支持此功能。安装后重启服务并刷新本页。")}
             </div>
           )}
         </Card>

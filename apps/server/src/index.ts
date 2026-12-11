@@ -87,7 +87,7 @@ import {
   registerDiscordTools,
   registerXSearchTools,
 } from "./tools";
-import { NativeComputerBackend, RobotJsComputerBackend, NutJsComputerBackend } from "./tools";
+import { NativeComputerBackend, RobotJsComputerBackend, NutJsComputerBackend, registerComputerUseTools } from "./tools";
 import type { ComputerBackend } from "./tools";
 import { loadAndRegisterToolExtensions } from "./tools";
 
@@ -133,6 +133,7 @@ export class EvoClawServer {
   private browserController: BrowserController;
   private playwrightBrowser: PlaywrightBrowser;
   private browserToolsCleanup: (() => void) | null = null;
+  private computerUseToolsCleanup: (() => void) | null = null;
   private emailClient: EmailClient;
   private scheduleManager: ScheduleManager;
   private cronSuggestionManager: CronSuggestionManager;
@@ -1156,31 +1157,49 @@ export class EvoClawServer {
       }
     }
 
-    // ComputerBackend — desktop automation. Try each candidate backend in
-    // priority order; register the first one that reports isAvailable().
-    {
-      const backends: ComputerBackend[] = [
-        new RobotJsComputerBackend(),
-        new NutJsComputerBackend(),
-        new NativeComputerBackend(),
-      ];
-      for (const backend of backends) {
-        try {
-          if (backend.isAvailable()) {
-            this.computerBackend = backend;
-            this.registry.registerService("computerBackend", backend);
-            this.logger.info("server", `ComputerBackend initialized: ${backend.name}`);
-            break;
-          }
-        } catch { /* try next backend */ }
-      }
-      if (!this.computerBackend) {
-        this.logger.info("server", "ComputerBackend: no available backend (robotjs/nut-js/native all unavailable)");
-      }
-    }
-
     // Initialize Weixin plugin adapter
     this.weixinPluginAdapter = new WeixinPluginAdapter(this.eventBus, this.agentModelExecutor, (sessionId, message) => drainChatInput(this.registry, sessionId, message));
+  }
+
+  /**
+   * ComputerBackend — 桌面自动化后端初始化。
+   *
+   * 按 robotjs > nut-js > native 优先级探测，命中第一个可用者后注册
+   * "computerBackend" 服务。isAvailable() 只能同步探测模块是否存在；
+   * 对 ESM 原生模块（nut.js）还需 await warmup() 完成真实加载，
+   * 否则探测通过但首次调用才失败。
+   */
+  private async initComputerBackend(): Promise<void> {
+    const backends: ComputerBackend[] = [
+      new RobotJsComputerBackend(),
+      new NutJsComputerBackend(),
+      new NativeComputerBackend(),
+    ];
+    for (const backend of backends) {
+      try {
+        if (!backend.isAvailable()) continue;
+        if (backend.warmup) {
+          const warmed = await backend.warmup();
+          if (!warmed) continue;
+        }
+        this.computerBackend = backend;
+        this.registry.registerService("computerBackend", backend);
+        this.logger.info("server", `ComputerBackend initialized: ${backend.name}`);
+        return;
+      } catch { /* try next backend */ }
+    }
+    this.logger.info("server", "ComputerBackend: no available backend (robotjs/nut-js/native all unavailable)");
+  }
+
+  /**
+   * 注册 computer_use 复合工具（截图/鼠标/键盘/窗口管理）。
+   * 后端不可用时 checkFn 门控 —— 工具不暴露给模型。
+   */
+  private registerComputerUseTools(): void {
+    this.computerUseToolsCleanup = registerComputerUseTools({
+      executor: this.agentModelExecutor,
+      registry: this.registry,
+    });
   }
 
   async start(): Promise<void> {
@@ -1207,6 +1226,10 @@ export class EvoClawServer {
     }
 
     this.logger.info("server", "Starting all services...");
+
+    // ── 桌面控制后端（须在工具注册前完成，否则 computer_use 永远门控关闭）──
+    await this.initComputerBackend();
+    this.registerComputerUseTools();
 
     // ── 后台进程 checkpoint 恢复（崩溃恢复接线，对标 Hermes recover_from_checkpoint）──
     // 前代服务崩溃（OOM/kill -9）时，shell_exec(background=true) 的进程还活在本机。
@@ -1819,6 +1842,7 @@ export class EvoClawServer {
     this.webhookManager?.dispose();
     // 清理浏览器健康检查 interval，避免定时器泄漏
     try { this.browserToolsCleanup?.(); this.browserToolsCleanup = null; } catch { /* ignore */ }
+    try { this.computerUseToolsCleanup?.(); this.computerUseToolsCleanup = null; } catch { /* ignore */ }
     this.configWatcher.stopAll();
     // Stop Weixin plugin adapter
     this.weixinPluginAdapter.stopAllMonitors();

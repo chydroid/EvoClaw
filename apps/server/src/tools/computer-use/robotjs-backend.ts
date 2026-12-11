@@ -5,6 +5,7 @@
 // 策略：动态 import robotjs；若不可用则 isAvailable() 返回 false，
 // 工具注册层会回退到 native-backend。
 
+import { createRequire } from "node:module";
 import type {
   ComputerBackend,
   MouseButton,
@@ -68,23 +69,24 @@ export class RobotJsComputerBackend implements ComputerBackend {
 
   isAvailable(): boolean {
     // 同步探测：isAvailable 用于 checkFn，不能 await。
-    // 这里返回上次已知状态；首次调用时尝试同步 require 失败则返回 false。
+    // Node 的 require 是模块作用域变量，globalThis.require 恒为 undefined；
+    // 必须用 createRequire 生成本模块的 require 才能解析已安装的 robotjs。
     if (this.robot) return true;
     if (this.probeFailed) return false;
     try {
-      // 同步 require 风格探测（ESM 下 require 可能不可用，用 try 包裹）
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const req = (globalThis as { require?: NodeRequire }).require;
-      if (req) {
-        const mod = req("robotjs") as RobotJSLike;
-        this.robot = mod;
-        return true;
-      }
-      return false;
+      const req = createRequire(__filename);
+      const mod = req("robotjs") as RobotJSLike;
+      this.robot = mod;
+      return true;
     } catch {
       this.probeFailed = true;
       return false;
     }
+  }
+
+  /** 预热：robotjs 是 CJS 包，同步探测已加载模块；此方法仅作接口对齐。 */
+  async warmup(): Promise<boolean> {
+    return this.isAvailable();
   }
 
   async screenshot(): Promise<Buffer> {
