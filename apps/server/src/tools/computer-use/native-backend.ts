@@ -9,6 +9,9 @@
 // 约束：所有外部命令通过 execFileSync 执行（非 execSync），带超时与 stdio:"pipe"。
 // isAvailable() 无副作用、不抛异常，用于 checkFn 服务门控。
 
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { execFileSync } from "child_process";
 import type {
   ComputerBackend,
@@ -299,13 +302,20 @@ export class NativeComputerBackend implements ComputerBackend {
       return buf;
     }
     if (isLinux()) {
-      // scrot 写到 stdout 用 -
-      const buf = execFileSync("scrot", ["-z", "-"], {
-        stdio: "pipe",
-        timeout: EXEC_TIMEOUT_MS,
-        maxBuffer: 16 * 1024 * 1024,
-      });
-      return buf;
+      // scrot 的 "-" 输出走 /dev/stdout，在 execFileSync 的 pipe fd 上
+      // 重开会失败（ENXIO: No such device or address）—— shell 管道可行，
+      // Node 直接 spawn 不可行。故改用临时文件，读完立即清理。
+      const tmpDir = mkdtempSync(join(tmpdir(), "evoclaw-shot-"));
+      const shotPath = join(tmpDir, "screen.png");
+      try {
+        execFileSync("scrot", ["-z", "-o", shotPath], {
+          stdio: "pipe",
+          timeout: EXEC_TIMEOUT_MS,
+        });
+        return readFileSync(shotPath);
+      } finally {
+        try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* 清理失败不影响结果 */ }
+      }
     }
     throw new Error(`screenshot not supported on platform: ${process.platform}`);
   }
