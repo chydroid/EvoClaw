@@ -9,8 +9,8 @@
 <h1 align="center">🧬 EvoClaw</h1>
 
 <p align="center">
-  <strong>A self-evolving AI assistant platform</strong><br>
-  <sub>Skill learning, task orchestration and multi-channel access — with a deterministic delivery gate that checks what the task actually asked for</sub>
+  <strong>A self-hosted, self-evolving agent platform that finishes the job — and checks the receipts.</strong><br>
+  <sub>One TypeScript monorepo: agent loop, tools, memory, skills, channels, Web UI, CLI and an evolution engine. Prompt-cache aware by design; completion verified by contract, not by the model's word.</sub>
 </p>
 
 <p align="center">
@@ -18,11 +18,35 @@
   <img src="https://img.shields.io/badge/pnpm-10.33.2-blue?style=flat-square" alt="pnpm" />
   <img src="https://img.shields.io/badge/typescript-5.x-3178c6?style=flat-square" alt="TypeScript" />
   <img src="https://img.shields.io/badge/version-0.93.1-orange?style=flat-square" alt="Version" />
-  <img src="https://img.shields.io/badge/tests-8036-brightgreen?style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/badge/tests-9100%2B-brightgreen?style=flat-square" alt="Tests" />
   <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License" />
 </p>
 
 ---
+
+## Why EvoClaw?
+
+EvoClaw is a **young** project. It does not have the community or plugin catalog of
+[OpenClaw](https://github.com/openclaw/openclaw) or [Hermes Agent](https://github.com/NousResearch/hermes-agent),
+and we would rather say so than pretend otherwise. What it offers is a specific set of
+engineering choices, useful if they match how you work:
+
+| Dimension | EvoClaw | Mature assistants (OpenClaw / Hermes) | Typical agent SDK |
+|---|---|---|---|
+| **Delivery contract** | Required artifacts in the task text (byte counts, assertion counts, frozen fixtures) are checked deterministically before a turn is called done | Verification gates exist in mature agents too, but are usually expressed as generic stop/verify hooks | You build the verifier yourself |
+| **Prompt-cache discipline** | Append-only history; nudges and reminders are transient; stable cache breakpoints; tools payload kept small through action-multiplexed tools | Also valued by mature agents, with their own strategies | Usually left to the integrator |
+| **Self-evolution** | Built-in evolution engine, learning journal, skill ledger with rollback — the assistant can improve its own skills | Mostly configured through profiles, skills and external tooling | Out of scope |
+| **Access surface** | Web UI (installable PWA), line-based streaming CLI TUI, MCP bridge, REST/WebSocket, 11 chat channels | Broad channel and plugin ecosystems; desktop/terminal clients vary | Usually one API |
+| **Deployment** | Single self-hosted Node.js service, local state under `data/`, no hosted control plane | Often larger stacks or cloud-connected services | Library you embed |
+| **Community** | Early-stage, small, easy to influence | Large communities, abundant docs and plugins | Varies |
+
+**Pick something else** when you need a production multi-tenant SaaS, commercial support,
+the largest plugin marketplace, or a Python-first ecosystem. EvoClaw is for people who want
+to read and change the whole agent, run it locally, and care about what "done" actually means.
+
+Two deliberate non-goals: no Electron desktop app (the Web UI is installable as a PWA), and
+no full-screen terminal UI (the CLI TUI is line-based, dependency-free and coexists with the
+existing REPL). Less infrastructure, more inspectable behavior.
 
 ## What it is
 
@@ -38,31 +62,81 @@ Two design decisions shape the rest of the codebase:
 - **Completion is verified, not asserted.** Required artifacts named in the task text
   (including `≥300 bytes`, `at least 8 assertions`, `frozen fixture — do not modify`)
   are checked deterministically at the end of the turn. A model saying "done" is not
-  evidence.
+  evidence. Long work checkpoints and continues in the background instead of hanging
+  the HTTP request.
 
-## Quick Start
+## Quick start (safe local setup)
 
 ### Prerequisites
 
 - **Node.js** >= 20 — CI runs Node 22 and 24; Node 24 is recommended
 - **pnpm** 10.33.2 (pinned via `packageManager`; pnpm >= 9 also works)
 
-### Install and run
+### 1. Install
 
 ```bash
 git clone https://github.com/chydroid/EvoClaw.git
 cd EvoClaw
 
 pnpm install                 # install workspace dependencies
-cp .env.example .env         # then edit .env: JWT_SECRET, WEB_UI_TOKEN, provider keys
+cp .env.example .env         # edit it in the next step
 pnpm build                   # tsc for every package + vite build for the Web UI
-pnpm start                   # cross-platform launcher (Windows gets chcp 65001 automatically)
 ```
 
-Open **http://localhost:27788** (or `EvoClaw_PORT` from your `.env`).
+### 2. Set a token and a JWT secret before starting
+
+```bash
+# Generate two independent random values (works on macOS / Linux / Windows):
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
+
+Put them in `.env`:
+
+```dotenv
+EvoClaw_HOST=127.0.0.1          # loopback only — safest for a first run
+EvoClaw_PORT=27788              # note the mixed case; EVOCLAW_PORT is NOT read
+WEB_UI_TOKEN=<first-random-value>
+JWT_SECRET=<second-random-value>
+```
+
+> Leave `WEB_UI_TOKEN` empty only on a trusted machine: most `/api/*` routes then
+> require no token. `JWT_SECRET` must be >= 16 chars; the shipped placeholder is
+> for development only. Keep `.env` out of git.
+
+### 3. Start and log in
+
+```bash
+pnpm start                   # cross-platform launcher; Windows gets chcp 65001 automatically
+```
+
+Open **http://127.0.0.1:27788**, paste the `WEB_UI_TOKEN` value into the login box
+and press Enter. The UI stores it in a cookie (`web_ui_token`, 24 h). For API calls,
+send the same value as `Cookie: web_ui_token=<token>`; the CLI reads `WEB_UI_TOKEN`
+from the environment or `.env` automatically.
 
 > `pnpm start` and `pnpm cli` go through `scripts/launch.mjs`, so the same command works
 > on Windows, Linux and macOS. `start:unix` / `start:win` are kept as aliases.
+
+### 4. Configure a model
+
+In the Web UI → **LLM** tab: enable a provider, paste its **API key**, pick a **model**,
+click **Save All**. Any OpenAI-compatible endpoint works — set **Base URL** and model
+name. For a local model, run [Ollama](https://ollama.com) and use
+`http://localhost:11434/v1`.
+
+### 5. Try a task with an explicit contract
+
+Send the chat:
+
+```text
+Create data/workspace/summary.md with three sections (Overview / Findings / Next steps).
+It must be at least 300 bytes. Do not modify any other file. If you cannot do it, say so.
+```
+
+The finalizer checks the named artifact and its threshold before reporting completion.
+If a step fails, the reply says what changed, what was verified and what is left — not
+just "done".
 
 ### Verify the install
 
@@ -72,24 +146,40 @@ pnpm typecheck   # tsc --noEmit across all packages
 pnpm test        # vitest via scripts/vitest-runner.mjs
 ```
 
-### Configure your first LLM
+## Authentication and safe use
 
-1. Open the Web UI → **LLM** tab
-2. Enable a provider, paste the **API key**, pick a **model**
-3. Click **Save All**
+### How authentication works
 
-Any OpenAI-compatible endpoint works: set the provider's **Base URL** and model name.
-For a local model, run [Ollama](https://ollama.com) and use `http://localhost:11434/v1`.
+Beyond `/health`, `/api/health`, `/api/status`, `/api/bootstrap`, the public skill
+catalog, login endpoints and static UI assets, gateway routes require authentication.
+Two mechanisms are accepted:
 
-### Authentication
-
-The gateway requires authentication for everything except `/health`, `/api/health`,
-the public skill catalog and static UI assets. Two options:
-
-| Mode | How |
+| Mechanism | How to use it |
 |---|---|
-| Web UI token | Set `WEB_UI_TOKEN` in `.env`. The SPA receives it as an httpOnly cookie on first page load; API clients send `Authorization: Bearer <token>` or the `web_ui_token` cookie. |
-| Admin login | `POST /api/auth/login {username,password}` returns a JWT. Credentials come from `EVOCLAW_ADMIN_USER` / `EVOCLAW_ADMIN_PASSWORD`; outside `NODE_ENV=production` they default to `admin` / `admin`. |
+| Web UI token | Set `WEB_UI_TOKEN` in `.env`, paste it into the Web UI login box, or call `http://127.0.0.1:27788/?token=<token>` once (the server sets an httpOnly cookie). API clients send `Cookie: web_ui_token=<token>` or `Authorization: Bearer <JWT>`. |
+| JWT | `POST /api/auth/login {username,password}` returns a 24 h JWT; send it as `Authorization: Bearer <token>`. |
+
+**Current limitation — read before exposing the service:** `/api/auth/login` and
+`/api/auth/register` only validate the *shape* of the credentials; they do not verify a
+password against a stored account. Treat the JWT route as a development convenience,
+**not** as a production identity boundary. For real deployments set `WEB_UI_TOKEN` and
+put the service behind an authenticating TLS reverse proxy; do not publish it directly
+to the internet.
+
+### Safe-first checklist
+
+| # | Practice | Why |
+|---|---|---|
+| 1 | Bind `EvoClaw_HOST=127.0.0.1` for local use; use a reverse proxy for remote access | The agent can run shell commands and write files; it must not be an open endpoint |
+| 2 | Generate fresh `JWT_SECRET` and `WEB_UI_TOKEN`; never reuse the `.env.example` values | Placeholder secrets and default `admin`/`admin` credentials are public knowledge |
+| 3 | Set `NODE_ENV=production` **only with HTTPS** | It makes cookies `Secure` and hides error details; over plain HTTP, Secure cookies are not sent |
+| 4 | Keep API keys in `.env` or the UI key store; never paste them into a chat | Chat text enters model context and session history |
+| 5 | Use the Web UI security settings to require approval for shell / destructive tools | `general` security blocks multi-line shell commands (`newline_injection`) by design; write a script with `file_write`, then execute it |
+| 6 | Install skills from sources you trust; marketplace scanning reduces risk but is not a guarantee | Skill install scripts are executable code |
+| 7 | Over the MCP bridge, `shell_exec`, `execute_code`, `file_write`, `file_delete` and `video` are blocked on purpose | Use the Web UI or CLI agent path when you need them |
+| 8 | Leave `EVOCLAW_AUTO_COMMIT` unset | Auto-commit is off by default; enabling it is unsafe in shared repositories |
+| 9 | In Docker, publish to loopback: `-p 127.0.0.1:27788:27788`, and mount a private `data/` volume | `-p 27788:27788` binds all interfaces |
+| 10 | Report vulnerabilities privately per [SECURITY.md](SECURITY.md) | Do not file public issues for exploitable bugs |
 
 ## Core capabilities
 
@@ -98,6 +188,7 @@ the public skill catalog and static UI assets. Two options:
 | Conversation | Multi-provider, streaming, context compaction, MoA (mixture-of-agents) committee, model failover with credential-pool rotation |
 | Task execution | Durable background tasks that survive restarts, checkpoints, budget-aware wrap-up, loop/duplicate-call detection, delegation to sub-agents |
 | Delivery verification | Required-artifact contract from the task text, byte-size and assertion-count thresholds, frozen-input snapshot → archive → restore, honest end-of-turn footer |
+| Completion reports | Every multi-step turn ends with what changed / what's verified / what's left, built from the real execution record — a bare "task completed" label is never enough |
 | Skills | 11 bundled + 26 optional skills, marketplace install/search, security scanning, SkillCurator lifecycle with content-addressed ledger and rollback |
 | Tools | 60 core tools, most action-multiplexed; optional Playwright/browser, Office docs, media (TTS/STT/image/video), computer use, tool search |
 | Channels | WeChat, Weibo, Feishu, DingTalk, QQ, Telegram, WhatsApp, Discord, Slack, Matrix, plus REST, WebSocket, MCP, A2A and ACP/IDE |
@@ -146,7 +237,7 @@ between the model's last message and the user.
 | `packages/intelligence` | Task classification and skill orchestration |
 | `packages/plugin-sdk` | Plugin/tool development SDK |
 | `packages/email` | Email client |
-| `packages/web-ui` | React 19 + Vite frontend (59 pages) |
+| `packages/web-ui` | React 19 + Vite frontend (59 pages, installable PWA) |
 | `packages/claude-code-tools` | Claude Code tool integration |
 
 Apps: `apps/server` (entrypoint, port 27788), `apps/cli` (the `evoclaw`/`openclaw` CLI),
@@ -223,6 +314,28 @@ pnpm cli secrets list                # values are always masked
 Run `pnpm cli --help` for the full list. `--json`, `--profile <name>`, `--dev` and
 `--log-level` are global flags.
 
+#### Streaming TUI (`pnpm cli tui`)
+
+`pnpm cli tui` (alias `terminal`) is a line-based streaming chat client: token deltas
+appear as they arrive, with a per-turn summary (duration / tokens / context / tools run).
+Hermes-aligned conveniences: Tab completion for slash commands, model ids and `@path`
+files; persistent input history (credentials excluded); `\` and Ctrl+O line continuation;
+Ctrl+S prompt stash/pop; Ctrl+G external `$EDITOR`; Ctrl+L clear screen; Ctrl+K send next
+queued message; Shift+Tab shows the auto-execution policy; double-Esc discard; `!cmd`
+local shell (sensitive env filtered); queued messages while a turn is in flight; completion
+bell. Each turn renders a progress area (status / tool events) and, once the answer begins,
+a separate answer block, so status lines never splice into the reply. Reasoning text is
+hidden by default; toggle it with `/reasoning on|off`, and `/usage` shows the current round
+context. Commands: `/sessions`, `/switch`, `/history [N]`, `/new`, `/cancel`, `/status`,
+`/model` (live list/current/switch), `/queue` (list/clear/rm/add), `/stash [clear]`,
+`/approvals [list|approve ID|deny ID]`, `/reasoning`, `/usage`, `/tools [query]`, `/agents`,
+`/compactions`, `/retry`, `/delete <id>`, `/copy`, `/paste`, `/edit`, `/bell`, `/yolo`
+(policy note, configured in the Web UI). Query/control slash commands dispatch immediately
+while a turn is busy; only commands that start new reasoning are queued. Ctrl+C cycles
+through clear draft → interrupt turn → force exit (second press within 2s). It reuses the
+WebUI token (`WEB_UI_TOKEN`) and stops the server-side task first, so an interrupted turn
+does not continue in the background.
+
 ## REST API
 
 ~360 `/api/*` routes. A representative slice:
@@ -230,14 +343,14 @@ Run `pnpm cli --help` for the full list. `--json`, `--profile <name>`, `--dev` a
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/health`, `/api/health` | GET | Liveness/readiness with per-subsystem detail |
-| `/api/auth/login` | POST | Exchange admin credentials for a JWT |
-| `/api/chat` | POST | Send a message (soft timeout hands long work to a durable task) |
+| `/api/auth/login` | POST | Exchange credentials for a JWT (see the limitation above) |
+| `/api/chat` | POST | Send a message (soft timeout hands long work to a durable task; auth required) |
 | `/api/chat/resume` | POST | Resume a session |
 | `/api/durable-tasks`, `/api/durable-tasks/:id` | GET | Background task status |
 | `/api/workspace` | GET/POST | Read or switch the runtime workspace |
 | `/api/system/services` | GET | Service registry status |
 | `/api/config/llm`, `/api/config/channels` | GET/PUT | Provider and channel config |
-| `/api/skills` | GET | Installed skills (public) |
+| `/api/skills` | GET | Installed skills (public list; mutations require auth) |
 | `/api/marketplace/search` | GET | Skill marketplace (public, read-only) |
 | `/api/memory/search?q=` | GET | Semantic memory search |
 | `/api/evolution/dashboard` | GET | Evolution metrics |
@@ -254,8 +367,10 @@ Key variables in `.env` (full list with comments in `.env.example`):
 | `EvoClaw_PORT` | `27788` | HTTP port (note the mixed case — all-caps `EVOCLAW_PORT` is **not** read) |
 | `EvoClaw_HOST` | `0.0.0.0` | Bind address; use `127.0.0.1` for loopback-only |
 | `JWT_SECRET` | — | JWT signing key, **change it**; ≥16 chars or a warning is printed |
-| `WEB_UI_TOKEN` | — | Web UI/API token; empty disables token auth (admin login still applies) |
-| `EVOCLAW_ADMIN_USER` / `EVOCLAW_ADMIN_PASSWORD` | `admin`/`admin` outside production | `/api/auth/login` credentials |
+| `WEB_UI_TOKEN` | — | Web UI/API token; empty disables most API token auth — local use only |
+| `EVOCLAW_ADMIN_USER` / `EVOCLAW_ADMIN_PASSWORD` | `admin`/`admin` outside production | Credential fields accepted by `/api/auth/login`; see the limitation above |
+| `NODE_ENV` | — | `production` sets Secure cookies and hides error details; pair with HTTPS |
+| `ALLOW_NO_AUTH` | — | `true` relaxes the Web UI shell check when `WEB_UI_TOKEN` is empty |
 | `CHAT_TIMEOUT_MS` | `360000` | Soft timeout: checkpoint + continue in background, return a `⏳` reply; `0` disables |
 | `EvoClaw_EVOLUTION_ENABLED` | `true` | Evolution engine |
 | `EvoClaw_MCP_ENABLED` | `true` | MCP protocol |
@@ -264,6 +379,7 @@ Key variables in `.env` (full list with comments in `.env.example`):
 | `RATE_LIMIT_MAX` | `100` | Requests per window |
 | `EVOCLAW_OTLP_ENDPOINT` | — | OTLP/HTTP trace export |
 | `EVOCLAW_MARKETPLACE_REGISTRY_URL` | mirror | Skill marketplace registry |
+| `EVOCLAW_AUTO_COMMIT` | unset | Set to `1` only to opt into auto-commit after tasks (off by default) |
 
 ## Project structure
 
@@ -284,7 +400,7 @@ EvoClaw/
 ```bash
 pnpm build        # required before typecheck/test
 pnpm typecheck
-pnpm test         # 396 files / 8036 tests
+pnpm test         # 9100+ tests
 pnpm test:watch
 pnpm lint         # eslint flat config (repo has pre-existing warnings)
 ```
@@ -300,7 +416,7 @@ Chinese comments and docs, and append-only prompt history.
 
 ```bash
 docker build -t evoclaw .
-docker run -p 27788:27788 --env-file .env evoclaw
+docker run -p 127.0.0.1:27788:27788 --env-file .env -v evoclaw-data:/app/data evoclaw
 ```
 
 Or with Compose (pulls `ghcr.io/chydroid/evoclaw:latest` by default):
@@ -309,7 +425,8 @@ Or with Compose (pulls `ghcr.io/chydroid/evoclaw:latest` by default):
 docker compose up -d
 ```
 
-The image is `node:24-alpine`, exposes `27788`, and health-checks `/health`.
+The image is `node:24-alpine`, exposes `27788`, and health-checks `/health`. If your
+`.env` changes `EvoClaw_PORT`, change the published port mapping to match.
 
 ## Troubleshooting
 
@@ -318,10 +435,11 @@ The image is `node:24-alpine`, exposes `27788`, and health-checks `/health`.
 | `pnpm: command not found` | `npm install -g pnpm@10` (or `corepack enable`) |
 | `pnpm start` fails with `chcp: not found` | You are on an old checkout — `scripts/launch.mjs` is the cross-platform launcher |
 | Port already in use | Change `EvoClaw_PORT`, or `lsof -i :27788` / `netstat -ano \| findstr :27788` then kill |
-| Web UI shows 401 / blank | Set `WEB_UI_TOKEN` (or log in via `/api/auth/login`); check the browser console |
+| Web UI shows 401 / blank | Put the `WEB_UI_TOKEN` value into the login box (or use `?token=`); check the browser console |
 | `pnpm dev` UI calls fail | Ensure the backend is running on `EvoClaw_PORT`; the proxy target comes from env/`.env` |
 | Build fails after pulling | `pnpm clean && pnpm install && pnpm build` |
 | Browser tools unavailable | `pnpm add playwright -F @evoclaw/infrastructure && pnpm exec playwright install chromium` |
+| Multi-line shell command blocked | Expected under `general` security: write a script with `file_write` then execute it, or raise the policy in Web UI |
 | Tests fail with ENOENT storms | Do not delete temp dirs recursively in test cleanup; see `docs/` notes |
 
 ## Contributing
@@ -332,6 +450,7 @@ Run `pnpm build && pnpm typecheck && pnpm test` before opening a PR.
 ## Security
 
 Report vulnerabilities per [SECURITY.md](SECURITY.md). Never commit `.env`.
+See **Authentication and safe use** above for the current JWT-route limitation.
 
 ## License
 
