@@ -47,9 +47,15 @@ nodeArgs.push(entry, ...passthrough);
 
 let child;
 if (isWindows) {
-  // cmd 的引号规则：路径里没有空格时直接拼接即可（仓库路径可能含空格，故整体加引号）。
-  const quoted = nodeArgs.map((a) => (/[\s&|<>^]/.test(a) ? `"${a}"` : a));
-  child = spawn("cmd", ["/c", `chcp 65001 > nul && node ${quoted.join(" ")}`], {
+  // R30：不再依赖 PATH 里的裸 `node`（常指向 node.exe 兼容 shim 或根本不在 PATH），
+  // 用 process.execPath 锁定启动当前 Node。cmd 引号规则：% 需 %% 转义（否则
+  // %VAR% 被展开成环境变量值）、内嵌双引号用 "" 转义；/d 禁用 AutoRun 注入。
+  const cmdArg = (a) => `"${a.replace(/%/g, "%%").replace(/"/g, '""')}"`;
+  child = spawn("cmd", [
+    "/d",
+    "/c",
+    `chcp 65001 >nul && ${cmdArg(process.execPath)} ${nodeArgs.map(cmdArg).join(" ")}`,
+  ], {
     stdio: "inherit",
     cwd: root,
   });
@@ -63,8 +69,15 @@ child.on("error", (err) => {
 });
 child.on("exit", (code, signal) => {
   if (signal) {
-    process.kill(process.pid, signal);
-    return;
+    // R30：SIGUSR1/SIGUSR2 默认动作会直接杀死 Node 进程（退出码 138/139），
+    // 导致重启协调器拿不到子进程退出语义。只转发会正常终止进程的信号。
+    const forwarding = new Set(["SIGTERM", "SIGINT", "SIGHUP"]);
+    if (forwarding.has(signal)) {
+      process.kill(process.pid, signal);
+      return;
+    }
+    process.stderr.write(`[launch] child exited by ${signal}; not forwarding\n`);
+    process.exit(1);
   }
   process.exit(code ?? 1);
 });

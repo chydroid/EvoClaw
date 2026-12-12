@@ -194,7 +194,7 @@ export class RestartCoordinator {
 
     const hasSigusr1Listener = process.listenerCount("SIGUSR1") > 0;
     const mode: "emit" | "signal" | "supervisor" =
-      hasSigusr1Listener ? "emit" : process.platform === "win32" ? "supervisor" : "signal";
+      hasSigusr1Listener ? "emit" : process.platform === "win32" || process.env.VITEST ? "supervisor" : "signal";
 
     // 1. 已有未消费信号 → 合并
     if (this.sentinel.hasUnconsumedSignal()) {
@@ -341,24 +341,19 @@ export class RestartCoordinator {
       if (process.listenerCount("SIGUSR1") > 0) {
         // 信号路径：run-loop 的 SIGUSR1 handler 驱动重启
         process.emit("SIGUSR1");
-      } else if (process.platform === "win32") {
-        // Windows 无 SIGUSR1 监听器 → 回退到 supervisor 交接
-        const result = triggerGatewayRestart(port !== undefined ? { port } : undefined);
-        if (!result.ok) {
+      } else {
+        // R30：Unix 无 SIGUSR1 监听器时不再直接 process.kill(self)——SIGUSR1
+        // 默认动作是立即终止 Node 进程（无 handler 时内核按信号默认动作处理），
+        // 走不到任何重启交接逻辑。统一回退到 supervisor handoff（Windows 同路径）。
+        // VITEST 下 triggerGatewayRestart 自带 test-mode 短路，不会真的拉起服务。
+        const handoff = triggerGatewayRestart(port !== undefined ? { port } : undefined);
+        if (!handoff.ok) {
           this.sentinel.rollbackEmission();
           clearGatewayRestartIntentSync();
           return false;
         }
         this.sentinel.consumeAuthorization();
         this.sentinel.markConsumed();
-      } else if (process.env.VITEST) {
-        // 测试环境（Unix）：不发真实信号，避免 worker 被 SIGUSR1 默认行为杀死；与 supervisor 分支的 VITEST 短路对齐
-        this.sentinel.rollbackEmission();
-        clearGatewayRestartIntentSync();
-        return false;
-      } else {
-        // Unix 无监听器 → 直接发送信号
-        process.kill(process.pid, "SIGUSR1");
       }
     } catch {
       this.sentinel.rollbackEmission();

@@ -13,8 +13,10 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "child_process";
+import { commandExists } from "@evoclaw/core";
 import type {
   ComputerBackend,
+  ComputerCapabilities,
   MouseButton,
   ScrollDirection,
   ScreenSize,
@@ -23,19 +25,16 @@ import type {
 
 const EXEC_TIMEOUT_MS = 10_000;
 
-/** 缓存可用性检测结果，避免每次 checkFn 都 execFileSync 阻塞事件循环 */
-let availabilityCache: boolean | null = null;
+/**
+ * 缓存可用性检测结果，避免每次 checkFn 都 execFileSync 阻塞事件循环。
+ * R30：加 TTL——此前缓存永久粘住，服务启动后再装上 xdotool/cliclick 也
+ * 永远探测不到，只能重启服务才生效。
+ */
+let availabilityCache: { value: boolean; expiresAt: number } | null = null;
 
-/** 检查给定命令是否可在 PATH 中执行（which/where） */
-function commandExists(cmd: string): boolean {
-  const probe = process.platform === "win32" ? "where" : "which";
-  try {
-    execFileSync(probe, [cmd], { stdio: "pipe", timeout: 3000 });
-    return true;
-  } catch {
-    return false;
-  }
-}
+/** 可用性缓存有效期（毫秒） */
+const AVAILABILITY_TTL_MS = 60_000;
+
 
 /** Windows PowerShell 执行：使用 -EncodedCommand 避免 shell 引号转义问题。
  *  返回 stdout（Buffer 或解码为字符串）。 */
@@ -226,6 +225,31 @@ function psKeyPressScript(keys: string[]): string {
 [System.Windows.Forms.SendKeys]::SendWait(${expr});`;
 }
 
+/** Windows 窗口枚举：列出有主窗口标题的进程（PID|标题） */
+const PS_WINDOW_LIST = `${PS_LOAD_FORMS}
+Get-Process | Where-Object { $_.MainWindowTitle -ne '' } | ForEach-Object {
+  "$($_.Id)|$($_.MainWindowTitle)"
+}`;
+
+/** Windows 窗口聚焦：按 PID 激活其主窗口（user32 SetForegroundWindow） */
+function psWindowFocusScript(pid: number): string {
+  return `Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class WinFocus {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+}
+"@
+$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue;
+if ($p -and $p.MainWindowHandle -ne 0) {
+  [void][WinFocus]::ShowWindow($p.MainWindowHandle, 9);
+  [void][WinFocus]::SetForegroundWindow($p.MainWindowHandle);
+} else {
+  [Console]::Error.Write("no-main-window");
+}`;
+}
+
 // ── cliclick 按键映射 (macOS) ──
 /** 按键名 → cliclick 按键代码 */
 function cliclickKeyCode(key: string): string | null {
@@ -261,30 +285,55 @@ function cliclickKeyCode(key: string): string | null {
 export class NativeComputerBackend implements ComputerBackend {
   readonly name = "native";
 
-  isAvailable(): boolean {
-    if (availabilityCache !== null) return availabilityCache;
-    try {
-      if (isWindows()) {
-        // Windows 自带 powershell.exe
-        const ok = commandExists("powershell.exe");
-        availabilityCache = ok;
-        return ok;
-      }
-      if (isMacos()) {
-        // screencapture 系统自带；cliclick 需 brew install
-        availabilityCache = commandExists("screencapture") && commandExists("cliclick");
-        return availabilityCache;
-      }
-      if (isLinux()) {
-        availabilityCache = commandExists("xdotool") && commandExists("scrot");
-        return availabilityCache;
-      }
-      availabilityCache = false;
-      return false;
-    } catch {
-      availabilityCache = false;
-      return false;
+  /**
+   * 能力矩阵（R30）：按平台逐项探测实际依赖，而不是「一个开关管全部」。
+   * - macOS：screencapture 系统自带；cliclick 需 brew install
+   *   （只缺 cliclick 时截图仍然可用，不应把整个工具门控掉）
+   * - Linux：截图 scrot、输入 xdotool、窗口 wmctrl（Wayland 缺 XWayland 时全部不可用）
+   * - Windows：PowerShell 自带，窗口枚举用 Get-Process
+   */
+  capabilities(): ComputerCapabilities {
+    if (isWindows()) {
+      const ps = commandExists("powershell.exe");
+      return { screenshot: ps, input: ps, windowList: ps, windowFocus: ps };
     }
+    if (isMacos()) {
+      const shot = commandExists("screencapture");
+      const click = commandExists("cliclick");
+      return {
+        screenshot: shot,
+        input: click,
+        windowList: shot,
+        windowFocus: click,
+      };
+    }
+    if (isLinux()) {
+      return {
+        screenshot: commandExists("scrot"),
+        input: commandExists("xdotool"),
+        windowList: commandExists("wmctrl"),
+        windowFocus: commandExists("wmctrl"),
+      };
+    }
+    return { screenshot: false, input: false, windowList: false, windowFocus: false };
+  }
+
+  isAvailable(): boolean {
+    const now = Date.now();
+    if (availabilityCache !== null && availabilityCache.expiresAt > now) {
+      return availabilityCache.value;
+    }
+    let value = false;
+    try {
+      // 任一能力可用即视为后端可用；具体动作再按能力逐项门控，
+      // 避免「缺 cliclick ⇒ 连截图都不可用」这类过度门控。
+      const caps = this.capabilities();
+      value = caps.screenshot || caps.input;
+    } catch {
+      value = false;
+    }
+    availabilityCache = { value, expiresAt: now + AVAILABILITY_TTL_MS };
+    return value;
   }
 
   async screenshot(): Promise<Buffer> {
@@ -522,7 +571,9 @@ export class NativeComputerBackend implements ComputerBackend {
 
   async windowList(): Promise<WindowInfo[]> {
     if (isMacos()) {
-      // osascript 获取可见窗口列表
+      // osascript 获取可见进程（即应用）列表。
+      // R30：id 用「应用名」而非数组下标——此前 id 是序号，而 windowFocus()
+      // 走 `open -a <id>` 需要应用名，两边语义不一致导致聚焦必然失败。
       const script =
         'tell application "System Events" to get name of every process whose visible is true';
       const out = execFileSync("osascript", ["-e", script], {
@@ -531,11 +582,33 @@ export class NativeComputerBackend implements ComputerBackend {
       })
         .toString("utf8")
         .trim();
-      return out.split(", ").map((title, idx) => ({
-        id: String(idx),
+      if (!out) return [];
+      return out.split(", ").map((title) => ({
+        id: title,
         title,
         bounds: { x: 0, y: 0, width: 0, height: 0 },
       }));
+    }
+    if (isWindows()) {
+      // R30：Windows 此前直接返回空数组（等于「功能不存在」而不是「没有窗口」）。
+      // 用 Get-Process 列出有主窗口标题的进程；id 用进程 PID，
+      // windowFocus 走 user32 SetForegroundWindow 激活其主窗口。
+      const out = runPowerShell(PS_WINDOW_LIST);
+      if (!out) return [];
+      return out
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const sep = line.indexOf("|");
+          const pid = sep >= 0 ? line.slice(0, sep).trim() : line.trim();
+          const title = sep >= 0 ? line.slice(sep + 1).trim() : "";
+          return {
+            id: pid,
+            title,
+            bounds: { x: 0, y: 0, width: 0, height: 0 },
+          };
+        });
     }
     if (isLinux()) {
       // wmctrl -l
@@ -574,6 +647,15 @@ export class NativeComputerBackend implements ComputerBackend {
         stdio: "pipe",
         timeout: EXEC_TIMEOUT_MS,
       });
+      return;
+    }
+    if (isWindows()) {
+      // R30：Windows 此前直接抛「不支持」；改为按 PID 激活主窗口。
+      const pid = Number(windowId);
+      if (!Number.isInteger(pid) || pid <= 0) {
+        throw new Error(`Windows 窗口聚焦需要 PID 形式的 windowId，收到: ${windowId}`);
+      }
+      runPowerShell(psWindowFocusScript(pid));
       return;
     }
     throw new Error(`windowFocus not supported on platform: ${process.platform}`);
@@ -616,5 +698,10 @@ export class NativeComputerBackend implements ComputerBackend {
 
 /** 重置可用性缓存（仅供测试使用） */
 export function resetNativeBackendAvailabilityCache(): void {
+  availabilityCache = null;
+}
+
+/** 强制下次调用重新探测（安装依赖后无需重启服务即可生效） */
+export function invalidateNativeBackendAvailabilityCache(): void {
   availabilityCache = null;
 }

@@ -103,15 +103,14 @@ describe("restart-coordinator", () => {
       expect(result.reason).toBeUndefined();
     });
 
-    it("mode is emit when SIGUSR1 listener exists, supervisor on win32 otherwise signal", () => {
+    it("mode is emit when SIGUSR1 listener exists, supervisor otherwise (R30: 无监听时不再自杀式 signal)", () => {
       const result = coordinator.schedule();
       const hasListener = process.listenerCount("SIGUSR1") > 0;
       if (hasListener) {
         expect(result.mode).toBe("emit");
-      } else if (process.platform === "win32") {
-        expect(result.mode).toBe("supervisor");
       } else {
-        expect(result.mode).toBe("signal");
+        // R30：Unix 无监听器时 SIGUSR1 默认动作会杀死进程，统一回退 supervisor 交接
+        expect(result.mode).toBe("supervisor");
       }
     });
 

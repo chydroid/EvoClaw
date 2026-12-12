@@ -98,12 +98,12 @@ describe("registerComputerUseTools", () => {
   let captured: Map<string, Captured>;
   let unregister: () => void;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     __test__.resetRateLimit();
     backend = new MockComputerBackend();
     const fake = createFakeExecutor();
     captured = fake.captured;
-    unregister = registerComputerUseTools({
+    unregister = await registerComputerUseTools({
       executor: fake.executor as never,
       backend,
     });
@@ -152,9 +152,9 @@ describe("registerComputerUseTools", () => {
     expect(tool?.checkFn?.()).toBe(false);
   });
 
-  it("checkFn 在后端为 null（未解析到）时返回 false", () => {
+  it("checkFn 在后端为 null（未解析到）时返回 false", async () => {
     const fake = createFakeExecutor();
-    registerComputerUseTools({ executor: fake.executor as never });
+    await registerComputerUseTools({ executor: fake.executor as never });
     // 后端解析不到（native/robotjs/nut-js 都不可能在测试 CI 桌面环境可靠可用，
     // 但 native 在 Windows CI 上可能可用）—— 重点验证显式 backend 注入路径
     const tool = fake.captured.get("computer_use");
@@ -384,6 +384,42 @@ describe("registerComputerUseTools", () => {
     expect(okB.success).toBe(true);
   });
 
+  // ── R30：动作效果判定阶梯 ──
+  it("verify=false 时不产生额外截图，也不返回 verification", async () => {
+    const handler = captured.get("computer_use")!.handler;
+    backend.calls.length = 0;
+    const result = (await handler({ action: "click", x: 100, y: 200 })) as { verification?: unknown };
+    expect(result.verification).toBeUndefined();
+    expect(backend.calls.filter((c) => c.method === "screenshot")).toHaveLength(0);
+  });
+
+  it("verify=true 且前后画面不同 → verdict=done", async () => {
+    const handler = captured.get("computer_use")!.handler;
+    backend.screenshotBuf = Buffer.from([1]);
+    const original = backend.screenshot.bind(backend);
+    let shot = 0;
+    backend.screenshot = async () => {
+      shot++;
+      return shot === 2 ? Buffer.from([2]) : original();
+    };
+    const result = (await handler({ action: "click", x: 100, y: 200, verify: true })) as {
+      verification?: { verdict: string };
+    };
+    expect(result.verification?.verdict).toBe("done");
+  });
+
+  it("verify=true 且前后画面相同 → verdict=suspected_noop（不自动重放）", async () => {
+    const handler = captured.get("computer_use")!.handler;
+    backend.screenshotBuf = Buffer.from([9]);
+    const result = (await handler({ action: "click", x: 100, y: 200, verify: true })) as {
+      verification?: { verdict: string; nextStep?: string };
+    };
+    expect(result.verification?.verdict).toBe("suspected_noop");
+    expect(result.verification?.nextStep).toContain("不要盲目重复");
+    // 动作只下发一次
+    expect(backend.calls.filter((c) => c.method === "mouseClick")).toHaveLength(1);
+  });
+
   // ── 反注册 ──
   it("反注册函数清理所有工具", () => {
     expect(captured.size).toBe(1);
@@ -446,7 +482,7 @@ describe("validateCoords（单元）", () => {
 // ── checkFn 服务门控：无后端场景 ──
 
 describe("无可用后端时 checkFn 返回 false", () => {
-  it("backend 为 undefined 且服务注册表无后端时，checkFn 返回 false", () => {
+  it("backend 为 undefined 且服务注册表无后端时，checkFn 返回 false", async () => {
     const fake = createFakeExecutor();
     // 不注入 backend，且 native/robotjs/nut-js 在测试环境应不可用
     // （CI 无桌面或无 cliclick/xdotool；Windows CI 可能 powershell 可用）
@@ -454,7 +490,7 @@ describe("无可用后端时 checkFn 返回 false", () => {
     const fakeRegistry = {
       resolveService: vi.fn().mockReturnValue(undefined),
     };
-    registerComputerUseTools({
+    await registerComputerUseTools({
       executor: fake.executor as never,
       registry: fakeRegistry as never,
     });

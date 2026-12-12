@@ -16,6 +16,17 @@
 import type { AgentModelExecutor } from "@evoclaw/agent";
 import { getCurrentToolCallContext } from "@evoclaw/agent";
 import type { ServiceRegistry } from "@evoclaw/core";
+import {
+  MAX_COMPUTER_TEXT_LEN,
+  validateCoords,
+  validateKeySequence,
+} from "@evoclaw/core";
+export {
+  ALLOWED_KEYS,
+  BLOCKED_COMBOS,
+  validateCoords,
+  validateKeySequence,
+} from "@evoclaw/core";
 import type {
   ComputerBackend,
   MouseButton,
@@ -40,74 +51,8 @@ export interface ComputerUseToolDeps {
   registry?: ServiceRegistry;
 }
 
-// ── 安全：按键白名单 / 黑名单 ──
-
-/** 允许的按键名（小写）。未在此集合中的按键将被拒绝。 */
-const ALLOWED_KEYS: ReadonlySet<string> = new Set([
-  // 修饰键
-  "ctrl", "control", "shift", "alt", "cmd", "command", "win", "meta", "super",
-  // 字母（单字符）
-  "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
-  "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
-  // 数字
-  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
-  // 功能键
-  "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
-  // 编辑/导航键
-  "enter", "return", "tab", "space", "backspace", "delete", "del",
-  "esc", "escape", "up", "down", "left", "right", "home", "end",
-  "pageup", "pagedown", "pgup", "pgdn",
-  // 符号
-  "-", "=", "[", "]", "\\", ";", "'", ",", ".", "/", "`",
-]);
-
-/** 危险组合键黑名单（排序后的小写键集合，用 "+" 连接作为键） */
-const BLOCKED_COMBOS: ReadonlySet<string> = new Set([
-  "alt+ctrl+delete",       // Windows 安全屏幕 / 锁定
-  "ctrl+alt+delete",
-  "alt+ctrl+del",
-  "ctrl+alt+del",
-  "ctrl+shift+escape",     // Windows 任务管理器
-  "ctrl+shift+esc",
-  "alt+f4",                // 关闭窗口（高风险，可能关闭正在编辑的内容）
-  "cmd+q",                 // macOS 退出应用
-  "cmd+option+esc",        // macOS 强制退出
-  "cmd+alt+esc",
-  "win+l",                 // Windows 锁屏
-  "super+l",
-  "meta+l",
-  "ctrl+alt+sysrq",
-]);
-
-/** 校验按键序列：白名单 + 危险组合黑名单 */
-function validateKeySequence(keys: string[]): { ok: boolean; error?: string } {
-  if (keys.length === 0) {
-    return { ok: false, error: "至少需要一个按键" };
-  }
-  // 白名单校验
-  for (const k of keys) {
-    const lower = k.toLowerCase().trim();
-    if (!lower) {
-      return { ok: false, error: `空按键名: "${k}"` };
-    }
-    if (!ALLOWED_KEYS.has(lower)) {
-      return { ok: false, error: `按键不在白名单中: "${k}"（仅允许字母/数字/功能键/方向键等）` };
-    }
-  }
-  // 黑名单校验：排序后规范化比较
-  const normalized = keys.map((k) => k.toLowerCase().trim());
-  // 修饰键排序，普通键放最后
-  const modifiers = new Set(["ctrl", "control", "shift", "alt", "cmd", "command", "win", "meta", "super"]);
-  const mods = normalized.filter((k) => modifiers.has(k)).sort();
-  const others = normalized.filter((k) => !modifiers.has(k)).sort();
-  const comboKey = [...mods, ...others].join("+");
-  if (BLOCKED_COMBOS.has(comboKey)) {
-    return { ok: false, error: `危险组合键被禁止: ${keys.join("+")}` };
-  }
-  return { ok: true };
-}
-
 // ── 安全：速率限制（滑动窗口） ──
+// 按键/坐标判定已抽到 @evoclaw/core（R30），与 REST 层共用单一真相。
 
 interface RateBucket {
   timestamps: number[];
@@ -172,33 +117,89 @@ async function getValidScreenSize(
   return size;
 }
 
-/** 校验坐标在屏幕范围内（允许 -1 容差，因部分平台 0-indexed 边界） */
-function validateCoords(
-  x: number,
-  y: number,
-  size: ScreenSize,
-): { ok: boolean; error?: string } {
-  if (!Number.isFinite(x) || !Number.isFinite(y)) {
-    return { ok: false, error: `坐标无效: x=${x}, y=${y}（必须为有限数字）` };
+/**
+ * R30：动作效果判定（对标 hermes `_classify_action_result`）。
+ *
+ * 痛点：命令退出码为 0 只说明「传输成功」，不代表「屏幕真的变了」——
+ * 点击落空、按键被应用吞掉、窗口未获得焦点时，旧实现一律返回 success:true，
+ * 模型无从判断是否该重试，只能盲重试或误报完成。
+ *
+ * 判据（可实现的最小信号）：动作前后两帧字节是否变化。
+ *   changed   → verdict=done（效果确认）
+ *   unchanged → verdict=suspected_noop（怀疑没生效，给 next_step 提示）
+ *   截图失败  → verdict=unverifiable（无法判定，提示重新截图）
+ *
+ * 绝不自动重放动作：hermes 的失败教训是「变更类动作失败后不可重放，
+ * 只能报告不确定并要求新状态」。这里同理。
+ */
+export type ActionVerdict = "done" | "suspected_noop" | "unverifiable";
+
+export interface VerificationResult {
+  verdict: ActionVerdict;
+  nextStep?: string;
+  detail?: string;
+}
+
+/** 是否请求效果校验（默认关闭，避免为每次动作付两次截图成本） */
+function wantsVerification(params: Record<string, unknown>): boolean {
+  const v = params.verify;
+  return v === true || v === "true";
+}
+
+/**
+ * 执行动作并（可选）校验效果。动作本身抛错时向上抛，由调用方转成错误结果。
+ */
+async function runActionWithVerification(
+  backend: ComputerBackend,
+  params: Record<string, unknown>,
+  action: () => Promise<void>,
+): Promise<VerificationResult | null> {
+  // 未请求校验时也要执行动作（这里只跳过前后截图）
+  if (!wantsVerification(params)) {
+    await action();
+    return null;
   }
-  if (x < 0 || y < 0) {
-    return { ok: false, error: `坐标越界: x=${x}, y=${y}（不能为负数）` };
+  let before: Buffer | null = null;
+  try {
+    before = await backend.screenshot();
+  } catch {
+    before = null;
   }
-  if (x >= size.width || y >= size.height) {
-    return { ok: false, error: `坐标越界: x=${x}, y=${y}（屏幕尺寸 ${size.width}x${size.height}）` };
+  await action();
+  let after: Buffer;
+  try {
+    after = await backend.screenshot();
+  } catch (err) {
+    return {
+      verdict: "unverifiable",
+      nextStep: "动作已下发但复检截图失败：请重新截图确认当前屏幕状态，不要直接重放动作",
+      detail: err instanceof Error ? err.message : String(err),
+    };
   }
-  return { ok: true };
+  if (!before) {
+    return {
+      verdict: "unverifiable",
+      nextStep: "动作已下发但缺少动作前基线：请重新截图确认当前屏幕状态",
+    };
+  }
+  if (before.equals(after)) {
+    return {
+      verdict: "suspected_noop",
+      nextStep: "动作前后画面无变化，疑似未生效：先重新截图确认当前状态，再尝试调整坐标或改用窗口/元素定位；不要盲目重复同一动作",
+    };
+  }
+  return { verdict: "done" };
 }
 
 // ── 后端选择 ──
 
 /** 从候选中选择第一个可用的后端；都不行则返回 null */
-function resolveBackend(
+async function resolveBackend(
   explicit: ComputerBackend | undefined,
   registry: ServiceRegistry | undefined,
-): ComputerBackend | null {
+): Promise<ComputerBackend | null> {
   if (explicit) return explicit;
-  // 从服务注册表解析
+  // 从服务注册表解析（服务端 init 路径已完成 warmup）
   if (registry) {
     try {
       const fromReg = registry.resolveService<ComputerBackend>("computerBackend");
@@ -206,6 +207,8 @@ function resolveBackend(
     } catch { /* 服务未注册 */ }
   }
   // 候选顺序：robotjs > nut-js > native
+  // R30：此前只调用 isAvailable() 而不 warmup()，nut.js 被选中后
+  // 首次真实调用才加载原生模块并失败（服务端 init 路径会 warmup，工具层不会）。
   const candidates: ComputerBackend[] = [
     new RobotJsComputerBackend(),
     new NutJsComputerBackend(),
@@ -213,7 +216,12 @@ function resolveBackend(
   ];
   for (const c of candidates) {
     try {
-      if (c.isAvailable()) return c;
+      if (!c.isAvailable()) continue;
+      if (c.warmup) {
+        const warmed = await c.warmup();
+        if (!warmed) continue;
+      }
+      return c;
     } catch { /* 继续尝试下一个 */ }
   }
   return null;
@@ -231,9 +239,9 @@ function resolveToolSessionId(params: Record<string, unknown>): string {
 
 // ── 工具注册主函数 ──
 
-export function registerComputerUseTools(deps: ComputerUseToolDeps): () => void {
+export async function registerComputerUseTools(deps: ComputerUseToolDeps): Promise<() => void> {
   const { executor, registry } = deps;
-  const backend = resolveBackend(deps.backend, registry);
+  const backend = await resolveBackend(deps.backend, registry);
 
   // checkFn：后端可用时才暴露工具
   const checkFn = (): boolean => {
@@ -287,8 +295,17 @@ export function registerComputerUseTools(deps: ComputerUseToolDeps): () => void 
       const size = await getValidScreenSize(backend, sessionId);
       const coordCheck = validateCoords(x, y, size);
       if (!coordCheck.ok) return { success: false, error: coordCheck.error };
-      await backend.mouseClick(x, y, button, doubleClick);
-      return { success: true, x, y, button, doubleClick };
+      const verification = await runActionWithVerification(backend, params, () =>
+        backend.mouseClick(x, y, button, doubleClick),
+      );
+      return {
+        success: true,
+        x,
+        y,
+        button,
+        doubleClick,
+        ...(verification ? { verification } : {}),
+      };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -329,8 +346,15 @@ export function registerComputerUseTools(deps: ComputerUseToolDeps): () => void 
       if (!c1.ok) return { success: false, error: `起点${c1.error}` };
       const c2 = validateCoords(toX, toY, size);
       if (!c2.ok) return { success: false, error: `终点${c2.error}` };
-      await backend.mouseDrag(fromX, fromY, toX, toY);
-      return { success: true, from: { x: fromX, y: fromY }, to: { x: toX, y: toY } };
+      const verification = await runActionWithVerification(backend, params, () =>
+        backend.mouseDrag(fromX, fromY, toX, toY),
+      );
+      return {
+        success: true,
+        from: { x: fromX, y: fromY },
+        to: { x: toX, y: toY },
+        ...(verification ? { verification } : {}),
+      };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -354,8 +378,17 @@ export function registerComputerUseTools(deps: ComputerUseToolDeps): () => void 
       const size = await getValidScreenSize(backend, sessionId);
       const coordCheck = validateCoords(x, y, size);
       if (!coordCheck.ok) return { success: false, error: coordCheck.error };
-      await backend.mouseScroll(x, y, direction, amount);
-      return { success: true, x, y, direction, amount };
+      const verification = await runActionWithVerification(backend, params, () =>
+        backend.mouseScroll(x, y, direction, amount),
+      );
+      return {
+        success: true,
+        x,
+        y,
+        direction,
+        amount,
+        ...(verification ? { verification } : {}),
+      };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -370,13 +403,18 @@ export function registerComputerUseTools(deps: ComputerUseToolDeps): () => void 
     const text = String(params.text || "");
     if (!text) return { success: false, error: "text 不能为空" };
     // 文本长度限制（防滥用）
-    const MAX_TEXT_LEN = 2000;
-    if (text.length > MAX_TEXT_LEN) {
-      return { success: false, error: `文本过长（${text.length} > ${MAX_TEXT_LEN}），请分段输入` };
+    if (text.length > MAX_COMPUTER_TEXT_LEN) {
+      return { success: false, error: `文本过长（${text.length} > ${MAX_COMPUTER_TEXT_LEN}），请分段输入` };
     }
     try {
-      await backend.keyType(text);
-      return { success: true, length: text.length };
+      const verification = await runActionWithVerification(backend, params, () =>
+        backend.keyType(text),
+      );
+      return {
+        success: true,
+        length: text.length,
+        ...(verification ? { verification } : {}),
+      };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -395,8 +433,14 @@ export function registerComputerUseTools(deps: ComputerUseToolDeps): () => void 
     const keyCheck = validateKeySequence(keys);
     if (!keyCheck.ok) return { success: false, error: keyCheck.error };
     try {
-      await backend.keyPress(keys);
-      return { success: true, keys };
+      const verification = await runActionWithVerification(backend, params, () =>
+        backend.keyPress(keys),
+      );
+      return {
+        success: true,
+        keys,
+        ...(verification ? { verification } : {}),
+      };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -479,6 +523,13 @@ export function registerComputerUseTools(deps: ComputerUseToolDeps): () => void 
         text: { type: "string", description: "要输入的文本", required: false },
         keys: { type: "string", description: '组合键，逗号分隔，如 "ctrl,c" 或 "enter"', required: false },
         windowId: { type: "string", description: "窗口 ID（来自 computer_window_list）", required: false },
+        verify: {
+          type: "string",
+          description:
+            "动作后是否自动截图校验效果（true/false，默认 false）。开启后会额外做一次动作前/后截图对比，" +
+            "返回 verification.verdict（done 生效 / suspected_noop 疑似未生效 / unverifiable 无法判定）。",
+          required: false,
+        },
       },
     },
     async (params: Record<string, unknown>) => {

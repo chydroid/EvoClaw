@@ -57,6 +57,24 @@ export interface DaemonStatus {
 export class DaemonManager {
   private config: Required<DaemonConfig>;
 
+  /**
+   * R30：systemd 命令统一走 user scope，与 getSystemdUnitPath() 的
+   * `~/.config/systemd/user/` 安装位置对齐。旧代码把 unit 装到 user 目录
+   * 却用系统级 `systemctl enable/start` → 报 "Unit not found"，WSL2
+   * 无 systemd 时还会抛出无从解读的 "System has not been booted with systemd"。
+   */
+  private systemctl(args: string[]): string {
+    const result = spawnSync("systemctl", ["--user", ...args], { encoding: "utf-8" });
+    if (result.status !== 0) {
+      const detail = (result.stderr || result.stdout || "").trim().slice(0, 200);
+      if (/System has not been booted with systemd|does not exist/i.test(detail)) {
+        throw new Error(`systemd user 会话不可用：${detail}；WSL2/容器请在 .wslconfig 启用 systemd 或改用 nohup scripts/launch.mjs server`);
+      }
+      throw new Error(detail || `systemctl --user ${args[0]} failed`);
+    }
+    return String(result.stdout ?? "");
+  }
+
   constructor(config: DaemonConfig = {}) {
     const serviceName = config.serviceName ?? "evoclaw";
     // Validate serviceName to prevent command injection in shell commands
@@ -129,7 +147,7 @@ export class DaemonManager {
 
     try {
       if (platform === "linux") {
-        const output = this.execFileStdout("systemctl", ["is-active", this.config.serviceName]);
+        const output = this.systemctl(["is-active", this.config.serviceName]);
         status.running = output.trim() === "active";
       } else if (platform === "darwin") {
         // 原 `launchctl list | grep <name>` 含 shell 管道，改用 execFileSync
@@ -154,7 +172,7 @@ export class DaemonManager {
     try {
       const platform = os.platform();
       if (platform === "linux") {
-        execFileSync("systemctl", ["start", this.config.serviceName]);
+        this.systemctl(["start", this.config.serviceName]);
         return { success: true, message: "Service started" };
       } else if (platform === "darwin") {
         const plist = this.getLaunchdPlistPath();
@@ -177,7 +195,7 @@ export class DaemonManager {
     try {
       const platform = os.platform();
       if (platform === "linux") {
-        execFileSync("systemctl", ["stop", this.config.serviceName]);
+        this.systemctl(["stop", this.config.serviceName]);
         return { success: true, message: "Service stopped" };
       } else if (platform === "darwin") {
         const plist = this.getLaunchdPlistPath();
@@ -220,10 +238,10 @@ export class DaemonManager {
       atomicWriteFileSync(unitPath, unitContent, { encoding: "utf-8" });
 
       // Reload systemd, enable and start
-      execFileSync("systemctl", ["daemon-reload"]);
+      this.systemctl(["daemon-reload"]);
 
       if (this.config.autoStart) {
-        execFileSync("systemctl", ["enable", this.config.serviceName]);
+        this.systemctl(["enable", this.config.serviceName]);
       }
 
       process.stdout.write(`[DaemonManager] systemd service installed at ${unitPath}\n`);
@@ -243,14 +261,14 @@ export class DaemonManager {
 
   private uninstallSystemd(): { success: boolean; message: string } {
     try {
-      execFileSync("systemctl", ["stop", this.config.serviceName], { stdio: "ignore" });
-      execFileSync("systemctl", ["disable", this.config.serviceName], { stdio: "ignore" });
+      this.systemctl(["stop", this.config.serviceName]);
+      this.systemctl(["disable", this.config.serviceName]);
 
       const unitPath = this.getSystemdUnitPath();
       if (fs.existsSync(unitPath)) {
         fs.unlinkSync(unitPath);
       }
-      execFileSync("systemctl", ["daemon-reload"]);
+      this.systemctl(["daemon-reload"]);
 
       return { success: true, message: "systemd service removed" };
     } catch (err) {

@@ -4,9 +4,10 @@
 import jwt from 'jsonwebtoken';
 import * as fs from 'fs';
 import * as path from 'path';
+import { fileURLToPath } from 'node:url';
 
-// Load .env
-const envPath = path.resolve(__dirname, '../.env');
+// R30：ESM 没有 __dirname（Windows/Linux 下都会 ReferenceError），用 import.meta.url 推导
+const envPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../.env');
 const envContent = fs.readFileSync(envPath, 'utf-8');
 const envVars = {};
 

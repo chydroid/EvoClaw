@@ -167,7 +167,28 @@ export default function ComputerUsePage() {
                 {t("cu.screen_size", "屏幕尺寸")}: {screen.width} × {screen.height}
               </Badge>
             )}
+            {status?.doctor && (
+              <Badge variant={status.doctor.ready ? "success" : "warning"}>
+                {t("cu.doctor", "诊断")}: {status.doctor.ready
+                  ? t("cu.doctor_ready", "通过")
+                  : t("cu.doctor_issues", "待修复")}
+              </Badge>
+            )}
           </div>
+          {status?.capabilities && (
+            <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap", fontSize: 12, color: "var(--text-muted)" }}>
+              {(["screenshot", "input", "windowList", "windowFocus"] as const).map((key) => (
+                <span key={key} title={key}>
+                  {status.capabilities![key] ? "✓" : "✗"} {key}
+                </span>
+              ))}
+            </div>
+          )}
+          {status?.doctor && status.doctor.hints.length > 0 && (
+            <div style={{ marginTop: 10, fontSize: 12, color: "var(--text-muted)", lineHeight: 1.7 }}>
+              {status.doctor.hints.map((hint, i) => <div key={i}>• {hint}</div>)}
+            </div>
+          )}
           {!available && (
             <div style={{ marginTop: 12, fontSize: 12, color: "var(--text-muted)", lineHeight: 1.7 }}>
               {t("cu.unavailable_desc", "桌面控制需要服务端运行在有图形桌面的环境，并安装对应后端：")}

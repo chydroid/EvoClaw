@@ -138,7 +138,8 @@ export function writeToolSpill(
   try {
     const base = workspacePath
       ? path.resolve(workspacePath, "tool-spill")
-      : path.join(process.env.TMPDIR || "/tmp", "evoclaw-tool-spill");
+      // R30：Windows 用 TEMP/TMP，Unix 用 TMPDIR，最后才是 /tmp
+      : path.join(process.env.TMPDIR || process.env.TEMP || process.env.TMP || "/tmp", "evoclaw-tool-spill");
     fs.mkdirSync(base, { recursive: true });
     // ★ 2026-12 R16（hermes terminal 7 天清扫对位）：写入前轻量清扫过期 spill，
     // 节流 5 分钟/目录，best-effort 不上抛。

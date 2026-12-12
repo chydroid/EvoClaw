@@ -87,6 +87,7 @@ import {
   registerDiscordTools,
   registerXSearchTools,
 } from "./tools";
+import { computerUseDoctor, type ComputerUseDoctorReport } from "@evoclaw/core";
 import { NativeComputerBackend, RobotJsComputerBackend, NutJsComputerBackend, registerComputerUseTools } from "./tools";
 import type { ComputerBackend } from "./tools";
 import { loadAndRegisterToolExtensions } from "./tools";
@@ -205,6 +206,7 @@ export class EvoClawServer {
   private moaEngine?: MoaEngine;
   private toolSearchEngine!: ToolSearchEngine;
   private computerBackend?: ComputerBackend;
+  private computerUseDoctorReport?: ComputerUseDoctorReport;
 
   constructor() {
     this.registry = new ServiceRegistry();
@@ -589,6 +591,11 @@ export class EvoClawServer {
     this.registry.registerService("ttsRegistry", createTTSRegistry(process.env));
     this.registry.registerService("sttRegistry", createSttRegistry(process.env));
 
+    // R30：把桌面控制 doctor 报告作为只读服务暴露，供 gateway REST /api/computer-use/status 使用。
+    this.registry.registerService("computerUseDoctor", {
+      report: (): ComputerUseDoctorReport =>
+        this.computerUseDoctorReport ?? computerUseDoctor(this.computerBackend?.name ?? ""),
+    });
     this.gateway = new GatewayServer(this.registry, this.eventBus);
     this.agentPool = new AgentPoolManager(this.registry, this.eventBus);
     this.registry.registerService("agentPool", this.agentPool);
@@ -1185,18 +1192,28 @@ export class EvoClawServer {
         this.computerBackend = backend;
         this.registry.registerService("computerBackend", backend);
         this.logger.info("server", `ComputerBackend initialized: ${backend.name}`);
+        this.computerUseDoctorReport = computerUseDoctor(backend.name);
+        if (!this.computerUseDoctorReport.ready) {
+          this.logger.warn("server", `ComputerBackend 能力不完整: ${this.computerUseDoctorReport.hints.join("；") || "见诊断报告"}`);
+        }
         return;
       } catch { /* try next backend */ }
     }
     this.logger.info("server", "ComputerBackend: no available backend (robotjs/nut-js/native all unavailable)");
+    this.computerUseDoctorReport = computerUseDoctor("");
+  }
+
+  /** R30：桌面控制 readiness 报告（含能力矩阵与可操作提示） */
+  getComputerUseDoctorReport(): ComputerUseDoctorReport {
+    return this.computerUseDoctorReport ?? computerUseDoctor(this.computerBackend?.name ?? "");
   }
 
   /**
    * 注册 computer_use 复合工具（截图/鼠标/键盘/窗口管理）。
    * 后端不可用时 checkFn 门控 —— 工具不暴露给模型。
    */
-  private registerComputerUseTools(): void {
-    this.computerUseToolsCleanup = registerComputerUseTools({
+  private async registerComputerUseTools(): Promise<void> {
+    this.computerUseToolsCleanup = await registerComputerUseTools({
       executor: this.agentModelExecutor,
       registry: this.registry,
     });
@@ -1229,7 +1246,7 @@ export class EvoClawServer {
 
     // ── 桌面控制后端（须在工具注册前完成，否则 computer_use 永远门控关闭）──
     await this.initComputerBackend();
-    this.registerComputerUseTools();
+    await this.registerComputerUseTools();
 
     // ── 后台进程 checkpoint 恢复（崩溃恢复接线，对标 Hermes recover_from_checkpoint）──
     // 前代服务崩溃（OOM/kill -9）时，shell_exec(background=true) 的进程还活在本机。

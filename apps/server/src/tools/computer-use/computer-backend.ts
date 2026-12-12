@@ -31,16 +31,10 @@ export interface ScreenSize {
   height: number;
 }
 
-/**
- * 计算机控制后端抽象接口 — 支持多平台桌面自动化。
- *
- * 实现顺序约定：
- *  1. robotjs-backend（若 robotjs 可用，跨平台，性能最佳）
- *  2. nut-js-backend（若 nut.js 可用，现代替代方案）
- *  3. native-backend（系统原生命令：Windows=PowerShell, macOS=cliclick/screencapture, Linux=xdotool/scrot）
- *
- * isAvailable() 必须无副作用且不抛异常：用于 checkFn 服务门控。
- */
+/** 后端能力矩阵（R30）：单一真相定义在 @evoclaw/core */
+import type { ComputerCapabilities } from "@evoclaw/core";
+export type { ComputerCapabilities } from "@evoclaw/core";
+
 export interface ComputerBackend {
   /** 后端名称（如 "robotjs" / "nut-js" / "native"） */
   readonly name: string;
@@ -87,4 +81,10 @@ export interface ComputerBackend {
    * 服务端初始化时应 await 本方法；返回 false 表示该后端不可用。
    */
   warmup?(): Promise<boolean>;
+
+  /**
+   * 可选的能力矩阵（R30）。缺省时按「全部可用」处理，
+   * 保持既有后端（robotjs/nut-js）与测试 mock 的兼容性。
+   */
+  capabilities?(): ComputerCapabilities;
 }

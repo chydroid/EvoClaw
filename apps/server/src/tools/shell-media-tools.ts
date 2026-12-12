@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as crypto from "crypto";
 import { spawn, spawnSync } from "child_process";
 import { getCurrentToolCallContext, type AgentModelExecutor } from "@evoclaw/agent";
-import { getWorkspaceDir } from "@evoclaw/core";
+import { getWorkspaceDir, resolvePosixShell } from "@evoclaw/core";
 import type { ServiceRegistry } from "@evoclaw/core";
 import { LocalSandboxBackend, generateVideoDownloadScript, generateMusicDownloadScript, killChildProcessTree, processRegistry } from "@evoclaw/infrastructure";
 import type { KernelCellResult, KernelExecuteOptions } from "@evoclaw/infrastructure";
@@ -798,7 +798,7 @@ export function registerShellMediaTools(
         };
         const shellWrap = process.platform === "win32"
           ? [process.env.ComSpec || "cmd.exe", "/c", effectiveCommand]
-          : ["/bin/bash", "-c", effectiveCommand];
+          : [resolvePosixShell().shell, "-c", effectiveCommand];
         let managerRouted = false;
         if (sandboxManager) {
           try {
@@ -877,9 +877,13 @@ export function registerShellMediaTools(
       const existingPath = process.env.PATH || process.env.Path || "";
       const extendedPath = [...pythonPaths, existingPath].join(path.delimiter);
 
+      // ★ R30 多平台： Alpine / 最小镜像只有 /bin/sh，没有 bash。
+      // resolvePosixShell() 探测一次并缓存；无 bash 时 pipestatus=false，
+      // 下方的 PIPESTATUS eval 包装自动降级为顶层 $? 路径（不产生 dash 语法错误）。
+      const posixShell = process.platform === "win32" ? null : resolvePosixShell();
       const shell = process.platform === "win32"
         ? (process.env.ComSpec || "cmd.exe")
-        : "/bin/bash";
+        : posixShell!.shell;
       // ★ Windows 下先切 UTF-8 代码页。cmd.exe 默认 GBK(936)，
       // 中文报错信息会以乱码返回（实测「系统找不到指定的路径」变成
       // 「ϵͳ�Ҳ���ָ�����·��」），模型完全无法解读错误含义，
@@ -897,11 +901,12 @@ export function registerShellMediaTools(
       // 同样必须（`;` 分隔的第二个赋值命令会重置数组）。
       // 捕获后 printf 标记行到 stdout 尾部，Node 侧解析并剥除；顶层退出码
       // 仍是命令自身的 rc（exit $__evo_rc），对上层完全透明。
-      // 仅 POSIX 生效；Windows cmd 无 PIPESTATUS，走原路径。
+      // 仅 bash（POSIX）生效；Windows cmd 与无 bash 的 /bin/sh 路径走原样命令，
+      // 退出码由顶层 $? 给出（不产生 dash/ash 不认识的 PIPESTATUS 语法）。
       let pipelineStatusCapture: number[] | null = null;
       const shellArgs = process.platform === "win32"
         ? ["/c", cmdForRun]
-        : ["-c", (() => {
+        : ["-c", (!posixShell!.pipestatus ? effectiveCommand : (() => {
             const escaped = cmdForRun.replace(/'/g, `'\\''`);
             return (
               `eval '${escaped}\n` +
@@ -909,7 +914,7 @@ export function registerShellMediaTools(
               `printf '__EVO_PS__<%s>\\n' "\${__evo_ps[*]}"\n` +
               `exit $__evo_rc`
             );
-          })()];
+          })())];
 
       // ── 后台模式（对标 Hermes terminal(background=true)）──
       // spawn 后立即返回 session_id；输出进 ProcessRegistry 滚动缓冲，

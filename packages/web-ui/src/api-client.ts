@@ -1262,6 +1262,24 @@ export interface ComputerUseStatus {
   isAvailable: boolean;
   backend?: string;
   screenSize?: { width: number; height: number };
+  /** R30：后端逐项能力（截图/输入/窗口列表/窗口聚焦） */
+  capabilities?: {
+    screenshot: boolean;
+    input: boolean;
+    windowList: boolean;
+    windowFocus: boolean;
+  };
+  /** R30：跨平台医生诊断（平台/桌面环境/缺失依赖） */
+  doctor?: {
+    platform: string;
+    kind: string;
+    display: string;
+    wsl: boolean;
+    ready: boolean;
+    backend: string;
+    checks: Array<{ id: string; ok: boolean; hint?: string }>;
+    hints: string[];
+  };
 }
 
 export interface ScreenshotResult {

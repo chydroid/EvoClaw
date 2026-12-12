@@ -1,5 +1,5 @@
 import { Express, Request, Response } from "express";
-import { ServiceRegistry, EventBus, FeatureFlagStore, atomicWriteFileSync, DEFAULT_LLM_REQUEST_TIMEOUT_MS } from "@evoclaw/core";
+import { ServiceRegistry, EventBus, FeatureFlagStore, atomicWriteFileSync, DEFAULT_LLM_REQUEST_TIMEOUT_MS, computerUseDoctor, validateCoords, validateKeySequence, MAX_COMPUTER_TEXT_LEN } from "@evoclaw/core";
 import { taskStatusTracker, taskCheckpointManager, ModelFailoverManager, getToolResultMiddleware, resolveContextWindow, getLiveProviderHealthSnapshot, resetLiveProviderCircuit, drainPendingResults } from "@evoclaw/agent";
 // ★ R27（D1）：processRegistry 是模块级单例（未注册进 ServiceRegistry），
 // gateway 直接 import 同一实例——与 server 侧共享同一份后台进程通知队列。
@@ -10869,6 +10869,9 @@ export class ProtocolAdapter {
           readonly name: string;
           isAvailable(): boolean;
           getScreenSize(): Promise<{ width: number; height: number }>;
+          capabilities?(): {
+            screenshot: boolean; input: boolean; windowList: boolean; windowFocus: boolean;
+          };
         }>("computerBackend");
         if (!backend) {
           res.json({ isAvailable: false });
@@ -10884,10 +10887,20 @@ export class ProtocolAdapter {
         } catch {
           isAvailable = false;
         }
+        // R30：附 doctor 报告（ready 为唯一结论 + 逐项能力 + 可操作提示）。
+        let doctor: ReturnType<typeof computerUseDoctor> | undefined;
+        const doctorSvc = this.registry.resolveService<{
+          report(): ReturnType<typeof computerUseDoctor>;
+        }>("computerUseDoctor");
+        if (doctorSvc) {
+          try { doctor = doctorSvc.report(); } catch { /* 诊断失败不影响主状态 */ }
+        }
         res.json({
           isAvailable,
           ...(backend.name ? { backend: backend.name } : {}),
           ...(screenSize ? { screenSize } : {}),
+          ...(backend.capabilities ? { capabilities: backend.capabilities() } : {}),
+          ...(doctor ? { doctor } : {}),
         });
       } catch (err) {
         this.handleError(err, res, "Failed to get computer-use status");
@@ -10924,6 +10937,7 @@ export class ProtocolAdapter {
       try {
         const backend = this.registry.resolveService<{
           mouseClick(x: number, y: number, button: string, doubleClick: boolean): Promise<void>;
+          getScreenSize(): Promise<{ width: number; height: number }>;
           isAvailable(): boolean;
         }>("computerBackend");
         if (!backend || !backend.isAvailable()) {
@@ -10935,6 +10949,22 @@ export class ProtocolAdapter {
         };
         if (typeof x !== "number" || typeof y !== "number" || !Number.isFinite(x) || !Number.isFinite(y)) {
           res.status(400).json({ error: "x and y must be finite numbers" });
+          return;
+        }
+        // R30：REST 与工具层共用坐标判定，杜绝绕过工具护栏的遥控器。
+        // 取屏幕尺寸做边界校验；取不到时拒绝而非默默放行（fail-closed）。
+        let screenSize: { width: number; height: number };
+        try {
+          screenSize = await (backend as typeof backend & {
+            getScreenSize(): Promise<{ width: number; height: number }>;
+          }).getScreenSize();
+        } catch {
+          res.status(503).json({ error: "无法获取屏幕尺寸，已拒绝越界风险点击" });
+          return;
+        }
+        const coordCheck = validateCoords(x, y, screenSize);
+        if (!coordCheck.ok) {
+          res.status(400).json({ error: coordCheck.error });
           return;
         }
         const btn = button === "right" ? "right" : button === "middle" ? "middle" : "left";
@@ -10964,6 +10994,11 @@ export class ProtocolAdapter {
           res.status(400).json({ error: "text must be a string" });
           return;
         }
+        // R30：与工具层同一文本长度上限，避免 REST 面成为无限制输入通道。
+        if (text.length > MAX_COMPUTER_TEXT_LEN) {
+          res.status(400).json({ error: `文本过长（${text.length} > ${MAX_COMPUTER_TEXT_LEN}），请分段输入` });
+          return;
+        }
         await backend.keyType(text);
         res.json({
           success: true,
@@ -10988,6 +11023,12 @@ export class ProtocolAdapter {
         const { keys } = req.body as { keys?: string[] };
         if (!Array.isArray(keys) || keys.length === 0) {
           res.status(400).json({ error: "keys must be a non-empty array of strings" });
+          return;
+        }
+        // R30：与工具层共用按键白名单/危险组合黑名单。
+        const keyCheck = validateKeySequence(keys.map(String));
+        if (!keyCheck.ok) {
+          res.status(400).json({ error: keyCheck.error });
           return;
         }
         await backend.keyPress(keys);

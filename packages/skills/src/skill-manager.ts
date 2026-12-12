@@ -12,6 +12,7 @@ import {
   type SkillTrigger,
   type SecurityScanResult,
   atomicWriteFileSync,
+  resolvePosixShell,
 } from "@evoclaw/core";
 import { randomUUID } from "crypto";
 import * as fs from "fs";
@@ -4079,7 +4080,8 @@ export class SkillManager {
     try {
       // Determine shell and script
       const isWindows = process.platform === "win32";
-      const shell = isWindows ? "cmd.exe" : "/bin/bash";
+      // R30：Alpine 等最小镜像无 bash，统一走探测（有 bash 保留兼容，否则 /bin/sh）
+      const shell = isWindows ? "cmd.exe" : resolvePosixShell().shell;
       const shellArg = isWindows ? "/c" : "-c";
 
       const result = execFileSync(shell, [shellArg, scriptContent], {

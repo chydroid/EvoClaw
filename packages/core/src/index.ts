@@ -194,3 +194,25 @@ export {
   clearWorkspaceOverride,
   peekWorkspaceOverride,
 } from "./workspace-path";
+
+// ── Computer Use 跨平台诊断与安全判定（R30）──
+export {
+  commandExists,
+  computerUseDoctor,
+  detectDisplayKind,
+  detectPlatformKind,
+  detectWsl,
+  resolvePosixShell,
+  resetPosixShellCache,
+  validateCoords,
+  validateKeySequence,
+  ALLOWED_KEYS,
+  BLOCKED_COMBOS,
+  MAX_COMPUTER_TEXT_LEN,
+} from "./computer-use";
+export type {
+  ComputerCapabilities,
+  ComputerUseDoctorReport,
+  DiagnosticCheck,
+  DoctorDeps,
+} from "./computer-use";
