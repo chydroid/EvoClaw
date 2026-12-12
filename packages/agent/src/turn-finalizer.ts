@@ -158,6 +158,29 @@ const COMPLETION_STATUS_PATTERNS = [
   /status.*report/i,
 ];
 
+/**
+ * 空洞完成标签（2026-12-12 用户报告「任务完成」五个字的根因）。
+ *
+ * `hasCompletionStatusReport` 只判断「有没有完成标记」，于是模型只回
+ * 「任务已完成」也被判为已有汇报，最终用户只看到这五个字——既不知道
+ * 改了什么，也不知道验证过什么。Hermes 的做法是 finished work gets a
+ * short report of what changed / verified / left：标记本身不算报告。
+ * 这里识别「整条回复剥掉 Markdown/表情/标点后，剩下只有一个完成标签」
+ * 的情况，让确定性状态块照常追加。
+ */
+const BARE_STATUS_LABELS: readonly RegExp[] = [
+  /^(?:✅|❌|⏹️)?\s*(?:任务|工作)?(?:已|都)?(?:完成|做完|结束|搞定|完毕|处理好|处理完)了?\s*[。.!！~～]?$/,
+  /^done\s*[.!]?$/i,
+  /^(?:完成|搞定|已处理|处理完)了?\s*[。.!！~～]?$/,
+];
+
+/** 回复是否只是「任务已完成」这类空洞状态标签，没有任何交付内容 */
+export function isBareCompletionReply(reply: string): boolean {
+  const text = (reply || "").trim().replace(/^#+\s*/, "").trim();
+  if (!text || text.length > 40) return false;
+  return BARE_STATUS_LABELS.some((p) => p.test(text));
+}
+
 /** 文件路径提取正则——从回复文本中提取声称的文件路径 */
 const CLAIMED_PATH_PATTERN = /`(?:\/[\w./-]+|[A-Za-z]:[\\/][\w\\/.-]+|[\w/-]+\.[a-zA-Z]{1,5})`/g;
 
@@ -378,7 +401,10 @@ export function enforceCompletionStatus(
   }
 
   // 条件 2：回复已包含完成状态标记
-  if (hasCompletionStatusReport(replyText)) {
+  // ★ 2026-12-12：空洞标签（「任务已完成」五个字）不算报告——它只命中
+  //   完成标记，却没有任何「改了什么 / 验证过什么 / 还剩什么」的交付内容。
+  //   这类回复必须继续追加确定性状态块，否则用户只能看到五个字。
+  if (hasCompletionStatusReport(replyText) && !isBareCompletionReply(replyText)) {
     return {
       appended: false,
       statusBlock: "",
@@ -431,26 +457,36 @@ function buildCompletionStatusBlock(toolStats: ToolExecutionStats, replyText: st
   const parts: string[] = [];
   parts.push("");
   parts.push("---");
-  parts.push("📋 **任务状态**（系统自动追加——回复未包含完成状态汇报）");
+  parts.push("📋 **任务状态汇报**（系统自动汇总，事实取自本轮工具执行记录）");
 
-  parts.push(`- 工具调用：${toolStats.successful} 次成功` + (toolStats.failed > 0 ? `，${toolStats.failed} 次失败` : ""));
-
+  // 对标 hermes SOUL.md：what changed / what's verified / what's left。
+  // 用工具事实填满三段，模型自述再空洞也不会让交付信息归零。
+  const changes: string[] = [];
   if (toolStats.createdFiles.length > 0) {
-    parts.push(`- 创建文件：${toolStats.createdFiles.slice(0, 5).map((p) => `\`${p}\``).join("、")}${toolStats.createdFiles.length > 5 ? " 等" : ""}`);
+    changes.push(`创建 ${toolStats.createdFiles.slice(0, 5).map((p) => `\`${p}\``).join("、")}${toolStats.createdFiles.length > 5 ? ` 等 ${toolStats.createdFiles.length} 个` : ""}`);
   }
   if (toolStats.modifiedFiles.length > 0) {
-    parts.push(`- 修改文件：${toolStats.modifiedFiles.slice(0, 5).map((p) => `\`${p}\``).join("、")}${toolStats.modifiedFiles.length > 5 ? " 等" : ""}`);
+    changes.push(`修改 ${toolStats.modifiedFiles.slice(0, 5).map((p) => `\`${p}\``).join("、")}${toolStats.modifiedFiles.length > 5 ? ` 等 ${toolStats.modifiedFiles.length} 个` : ""}`);
   }
+  parts.push(`- **已变更**（${toolStats.successful} 次成功调用）：${changes.length > 0 ? changes.join("；") : "未记录文件写入"}`);
+
+  // 验证段：只报真实执行过的命令与失败项，不替模型宣称「测试全绿」。
   if (toolStats.executedCommands.length > 0) {
-    parts.push(`- 执行命令：${toolStats.executedCommands.slice(0, 3).map((c) => `\`${c}\``).join("、")}${toolStats.executedCommands.length > 3 ? " 等" : ""}`);
+    parts.push(`- **已验证**：执行 ${toolStats.executedCommands.slice(0, 3).map((c) => `\`${c}\``).join("、")}${toolStats.executedCommands.length > 3 ? ` 等 ${toolStats.executedCommands.length} 条` : ""}`);
+  } else {
+    parts.push("- **验证**：本轮未记录可核验的验证命令，结果请以实际输出为准");
+  }
+
+  if (toolStats.failed > 0) {
+    parts.push(`- **需留意**：${toolStats.failed} 次工具调用失败，相关变更可能未生效`);
   }
 
   if (replyEndsInPendingIntent(replyText)) {
-    parts.push(`- 状态：🔄 进行中（${toolStats.successful} 次工具调用，回复止于后续计划——最终交付尚未确认）`);
-    parts.push("");
-    parts.push("如需继续，请发送「继续」；模型将接着执行其声明的后续步骤。");
+    parts.push("- **剩余工作**：回复止于后续计划，最终交付尚未确认；发送「继续」让模型接着执行");
+    parts.push("- 状态：🔄 进行中");
   } else {
-    parts.push(`- 状态：✅ 已完成（${toolStats.successful} 次工具调用）`);
+    parts.push("- **剩余工作**：未在回复中说明");
+    parts.push(`- 状态：✅ 已完成（${toolStats.successful} 次成功工具调用）`);
   }
   parts.push("");
 

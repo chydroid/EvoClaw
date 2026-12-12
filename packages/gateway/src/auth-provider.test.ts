@@ -156,6 +156,20 @@ describe("AuthProvider", () => {
     expect(mockNext).toHaveBeenCalled();
   });
 
+  // ★ 2026-12-12：authenticate() 是 express 链上更早的一层，白名单比 WebUI 层更窄。
+  // 只改 webUiAuthMiddleware 不足以放行 PWA manifest——请求会先在这里被 401。
+  it("should allow PWA manifest and service worker through authenticate", async () => {
+    const auth = new AuthProvider(jwtSecret, registry);
+    for (const p of ["/manifest.webmanifest", "/manifest.json", "/sw.js"]) {
+      vi.mocked(mockNext).mockClear();
+      const req = mockRequest({ path: p });
+      const res = mockResponse();
+      await auth.authenticate(req, res, mockNext);
+      expect(mockNext, p).toHaveBeenCalled();
+      expect(res.status, p).not.toHaveBeenCalled();
+    }
+  });
+
   // ── Cookie Auth ────────────────────────────────────
 
   it("should allow request with valid cookie token", async () => {
@@ -236,5 +250,17 @@ describe("AuthProvider", () => {
     const res = mockResponse();
     auth.webUiAuthMiddleware(req, res, mockNext);
     expect(mockNext).toHaveBeenCalled();
+  });
+
+  it("should allow PWA manifest and service worker without auth", () => {
+    const auth = new AuthProvider(jwtSecret, registry);
+    for (const p of ["/manifest.webmanifest", "/manifest.json", "/sw.js"]) {
+      vi.mocked(mockNext).mockClear();
+      const req = mockRequest({ path: p });
+      const res = mockResponse();
+      auth.webUiAuthMiddleware(req, res, mockNext);
+      expect(mockNext, p).toHaveBeenCalled();
+      expect(res.status).not.toHaveBeenCalled();
+    }
   });
 });

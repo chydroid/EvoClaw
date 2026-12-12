@@ -24,6 +24,7 @@ import {
   buildFileMutationFooter,
   buildVerificationFailureFooter,
   explainAbnormalExit,
+  isBareCompletionReply,
   type ToolExecutionStats,
   type ConversationMessageLite,
 } from "./turn-finalizer";
@@ -163,13 +164,43 @@ describe("enforceCompletionStatus", () => {
     const verdict = enforceCompletionStatus(reply, makeToolStats({ successful: 5 }));
     expect(verdict.appended).toBe(true);
     expect(verdict.statusBlock).toContain("任务状态");
-    expect(verdict.statusBlock).toContain("5 次成功");
+    expect(verdict.statusBlock).toContain("5 次成功调用");
   });
 
   it("不追加：回复已包含完成状态标记", () => {
     const reply = "✅ 任务完成，交付物如下：...";
     const verdict = enforceCompletionStatus(reply, makeToolStats());
     expect(verdict.appended).toBe(false);
+  });
+
+  it("★ 追加：空洞完成标签（用户报告「任务已完成」五个字）", () => {
+    // 根因：hasCompletionStatusReport 只认标记，不认内容；五个字直接短路了状态块。
+    const verdict = enforceCompletionStatus("任务已完成", makeToolStats({
+      createdFiles: ["/tmp/report.md"],
+      executedCommands: ["pnpm test"],
+    }));
+    expect(verdict.appended).toBe(true);
+    expect(verdict.statusBlock).toContain("已变更");
+    expect(verdict.statusBlock).toContain("/tmp/report.md");
+    expect(verdict.statusBlock).toContain("已验证");
+    expect(verdict.statusBlock).toContain("pnpm test");
+  });
+
+  it("空洞完成标签识别：剥掉 Markdown 标题/表情/标点", () => {
+    expect(isBareCompletionReply("## ✅ 任务已完成")).toBe(true);
+    expect(isBareCompletionReply("done.")).toBe(true);
+    expect(isBareCompletionReply("搞定了～")).toBe(true);
+    expect(isBareCompletionReply("✅ 任务已完成，生成 3 个文件")).toBe(false);
+    expect(isBareCompletionReply("")).toBe(false);
+  });
+
+  it("状态块包含剩余工作与失败项（hermes what's left）", () => {
+    const verdict = enforceCompletionStatus("任务已完成", makeToolStats({
+      failed: 2,
+      createdFiles: ["/tmp/a.txt"],
+    }));
+    expect(verdict.statusBlock).toContain("剩余工作");
+    expect(verdict.statusBlock).toContain("2 次工具调用失败");
   });
 
   it("不追加：无工具执行", () => {
@@ -201,7 +232,7 @@ describe("enforceCompletionStatus", () => {
       modifiedFiles: ["/tmp/config.ts", "/tmp/utils.ts"],
     }));
     expect(verdict.appended).toBe(true);
-    expect(verdict.statusBlock).toContain("修改文件");
+    expect(verdict.statusBlock).toContain("修改 `");
     expect(verdict.statusBlock).toContain("/tmp/config.ts");
   });
 
@@ -210,7 +241,7 @@ describe("enforceCompletionStatus", () => {
     const verdict = enforceCompletionStatus(reply, makeToolStats({ successful: 10 }));
     expect(verdict.appended).toBe(true);
     expect(verdict.statusBlock).toContain("✅ 已完成");
-    expect(verdict.statusBlock).toContain("10 次工具调用");
+    expect(verdict.statusBlock).toContain("10 次成功调用");
   });
 });
 
@@ -266,7 +297,7 @@ describe("enforceCompletionStatus — 任务复杂度分级（2026-11-26 用户�
       createdFiles: ["/tmp/report.md"],
     }));
     expect(verdict.appended).toBe(true);
-    expect(verdict.statusBlock).toContain("任务状态");
+    expect(verdict.statusBlock).toContain("任务状态汇报");
   });
 
   it("复杂任务已自带完成汇报 → 不重复追加", () => {

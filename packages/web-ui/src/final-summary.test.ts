@@ -41,3 +41,33 @@ describe("buildFinalSummary — 成败判定", () => {
     expect(s).toBe("## ✅ 任务已完成");
   });
 });
+
+describe("buildFinalSummary — 空洞收尾补交付要点（2026-12-12 用户诉求）", () => {
+  it("模型只回「任务已完成」时，用工具记录补一段「本轮完成的工作」", () => {
+    const s = buildFinalSummary({
+      ok: true, toolCalls: 6, failures: 0,
+      reply: "任务已完成",
+      toolNames: ["file_write", "shell_exec", "file_read", "file_write", "shell_exec"],
+    });
+    expect(s).toContain("✅ 任务已完成");
+    expect(s).toContain("本轮完成的工作");
+    expect(s).toContain("- file_write");
+    expect(s).toContain("- shell_exec");
+    // toolNames 去重（2 个 file_write 只出现 1 次）
+    expect(s.match(/- file_write/g)).toHaveLength(1);
+  });
+
+  it("模型有实质回复 → 不追加执行要点（避免噪音）", () => {
+    const s = buildFinalSummary({
+      ok: true, toolCalls: 6, failures: 0,
+      reply: "已创建 report.md 并通过测试。",
+      toolNames: ["file_write"],
+    });
+    expect(s).not.toContain("本轮完成的工作");
+  });
+
+  it("纯对话回合不提供工具名 → 保持原样", () => {
+    const s = buildFinalSummary({ ok: true, toolCalls: 0, failures: 0, reply: "任务已完成" });
+    expect(s).toBe("## ✅ 任务已完成");
+  });
+});

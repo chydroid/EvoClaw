@@ -34,6 +34,7 @@ import { useApiCall } from "./useApiCall";
 import { sessionsApi } from "./api-client";
 import { ICON_MAP, IconNewChat, IconChevronDown, IconChevronRight, IconChevronLeft, IconMenu, IconSearch, IconTranslate, IconPlus } from "./icons";
 import { useTranslation, type Lang } from "./i18n";
+import { onConnectivityChange } from "./pwa.ts";
 import { useAppState } from "./AppStateContext.tsx";
 import type { TabId, ConnectionStatus } from "./app-state.ts";
 
@@ -352,6 +353,15 @@ export default function App() {
     };
     return () => { window.fetch = originalFetch; };
   }, []);
+  // PWA 离线信号：浏览器网络断开时（服务端可能正常），立即提示离线；
+  // 恢复在线时置为 connecting，并立即重跑健康探测确认后恢复 online。
+  useEffect(() => {
+    const off = onConnectivityChange((online) => {
+      if (online) { setStatus("connecting"); void checkAuth(); }
+      else setStatus("offline");
+    });
+    return off;
+  }, [setStatus]);
   const authChecked = state.authChecked;
   const setAuthChecked = (v: boolean) => dispatch({ type: "setAuthChecked", checked: v });
   const [avatars, setAvatars] = useState<AvatarInfo>(DEFAULT_AVATARS);

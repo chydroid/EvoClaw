@@ -104,6 +104,17 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
  */
 export const LLM_REQUEST_TIMEOUT_MS = 600_000;
 
+/**
+ * CLI → Gateway 鉴权头（web_ui_token cookie）。apiRequest 与 SSE 客户端共用，
+ * 避免两处漂移；不打印、不记录令牌值。
+ */
+export function authHeaders(token?: string, extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...extra };
+  const resolved = (token?.trim() || getWebUiToken() || "").trim();
+  if (resolved) headers.Cookie = `web_ui_token=${encodeURIComponent(resolved)}`;
+  return headers;
+}
+
 export function apiRequest<T = unknown>(
   method: string,
   endpoint: string,
@@ -113,13 +124,10 @@ export function apiRequest<T = unknown>(
   return new Promise((resolve, reject) => {
     const url = new URL(endpoint, `http://localhost:${port}`);
     const payload = body ? JSON.stringify(body) : undefined;
-    // 显式 --token > 环境/.env 自动读取；无令牌时保持旧行为（公开端点仍可用）
-    const token = (options?.token?.trim() || getWebUiToken() || "").trim();
-    const headers: Record<string, string> = {
+    const headers = authHeaders(options?.token, {
       "Content-Type": "application/json",
       Accept: "application/json",
-    };
-    if (token) headers.Cookie = `web_ui_token=${encodeURIComponent(token)}`;
+    });
     const req = http.request(
       url.toString(),
       {

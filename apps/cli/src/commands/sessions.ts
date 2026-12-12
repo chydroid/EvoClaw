@@ -178,7 +178,8 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
         const { data } = await apiRequest<any>("GET", `/api/sessions/${agentId}/${sessionId}`);
         if (opts.json) { console.log(JSON.stringify(data, null, 2)); return; }
         console.log(section(`History: ${sessionId}`));
-        const messages = data.messages || data.history || [];
+        // Gateway 的 GET /api/sessions/:agentId/:sid 返回 turns（兼容旧版 messages/history）
+        const messages = data.turns || data.messages || data.history || [];
         if (messages.length === 0) {
           console.log(c("gray", "  No messages in this session."));
           return;
@@ -286,7 +287,8 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
       const poll = async (): Promise<void> => {
         try {
           const { data } = await apiRequest<any>("GET", `/api/sessions/${agentId}/${sessionId}`);
-          const messages = data.messages || data.history || [];
+          // Gateway 返回 turns（兼容旧版 messages/history）
+          const messages = data.turns || data.messages || data.history || [];
           const tail = messages.slice(-n);
           const sig = JSON.stringify(tail);
           if (sig === lastSig) return;

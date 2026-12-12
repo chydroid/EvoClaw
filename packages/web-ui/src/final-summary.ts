@@ -33,6 +33,10 @@ export interface FinalSummaryInput {
    * 「先报错后修好」误报成失败，误导用户（2026-12-03 用户报告）。
    */
   recovered?: boolean;
+  /** 模型最终回复原文（用于判断「五个字」空洞收尾与提炼交付要点） */
+  reply?: string;
+  /** 本轮工具名称（来自 thinkingTrace 的 decision/tool_result），用于「做了什么」 */
+  toolNames?: string[];
 }
 
 export function buildFinalSummary(input: FinalSummaryInput): string {
@@ -72,6 +76,19 @@ export function buildFinalSummary(input: FinalSummaryInput): string {
   if (files.length > 0) {
     lines.push("", `产出文件 ${files.length} 个：`, ...files.slice(0, 10).map((f) => `- \`${f.path}\``));
     if (files.length > 10) lines.push(`- ……另有 ${files.length - 10} 个`);
+  }
+
+  // ★ 2026-12-12：模型只回「任务已完成」五个字时，标题之外没有任何内容。
+  // 对标 hermes SOUL.md「finished work gets a short report of what changed,
+  // what's verified, and what's left」——从真实执行记录补一段紧凑交付要点。
+  const replyText = (input.reply || "").trim();
+  const bareLabel = !replyText || /^[\s#*_`>\-]*(?:[✅❌⏹]|⏹️)?\s*(?:任务|工作)?(?:已|都)?(?:完成|做完|结束|搞定|完毕|处理好|处理完)了?\s*[。.!！~～]*$/u.test(replyText);
+  const toolNames = [...new Set((input.toolNames || []).filter(Boolean))];
+  if (bareLabel && toolNames.length > 0 && !input.aborted && (ok || input.recovered)) {
+    lines.push("", "**本轮完成的工作**（依据执行记录）", ...toolNames.slice(0, 8).map((n) => `- ${n}`));
+    if (toolNames.length > 8) lines.push(`- ……另有 ${toolNames.length - 8} 类操作`);
+    if (files.length > 0) lines.push("", `产出文件 ${files.length} 个（清单见上方消息）。`);
+    lines.push("", "上方思考轨迹可展开查看逐步执行细节。");
   }
 
   return lines.join("\n");

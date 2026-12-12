@@ -1813,10 +1813,10 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
 
           setMessages((prev) => {
             const activeId = activeBubbleIdRef.current ?? botMsgId;
+            const finalReply = (finalData!.reply as string) || "";
             // 最终回复写进当前活动气泡
             const withFinal = prev.map((m) => {
               if (m.id !== activeId) return m;
-              const finalReply = (finalData!.reply as string) || "";
               const finalContent = finalReply || m.content || t("chat.empty_response", "(empty response from server)");
               return {
                 ...m,
@@ -1847,6 +1847,15 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
                   failures,
                   reasoningCount: reasons,
                   files: (finalData!.files as Array<{ path: string }>) || [],
+                  // 模型只回「任务已完成」五个字时，用真实执行记录补交付要点
+                  // （对标 hermes：what changed / verified / left）。
+                  // 只取成功执行的 tool_result——失败的写入不算「完成的工作」
+                  // （hermes turn_summary.record_tool 的反 over-claim 规则）。
+                  reply: finalReply,
+                  toolNames: trace
+                    .filter((s) => s.kind === "tool_result" && s.ok !== false)
+                    .map((s) => s.toolName || "")
+                    .filter(Boolean),
                   // 此处在成功收尾路径（任务最终完成）上生成总结：过程中出过错
                   // （failures>0）但已恢复 → 判 ✅ 并如实交代波折，不再误报
                   // 「❌ 任务未完成」（2026-12-03 用户报告「中途显示任务失败、

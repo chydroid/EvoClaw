@@ -356,6 +356,18 @@ export function buildAgentSystemPrompt(params: SystemPromptParams): string {
     "what's left) for genuinely multi-step work that produced artifacts or touched several files. " +
     "Never replay the process the user already watched."
   );
+  // ★ 2026-12-12（用户诉求「任务总结只有五个字：任务已完成」）：对标 hermes SOUL.md
+  //   「finished work gets a short report of what changed, what's verified, and what's left」。
+  //   空洞状态标签不是汇报——只写「任务已完成」会被判为已完成汇报，用户得不到任何交付信息。
+  sections.push(
+    "**A completion label is NOT a completion report.** " +
+    "Never end a multi-step task with only \"任务已完成\" / \"done\" / \"搞定了\" (or any bare status label). " +
+    "When the work produced files or took several tool calls, your final reply MUST name: " +
+    "(1) **what changed** — files created/modified or operations performed; " +
+    "(2) **what's verified** — the concrete command/test you ran and its result (never claim \"all tests pass\" without seeing it); " +
+    "(3) **what's left** — any known remaining work or caveat, or state that nothing remains. " +
+    "Keep it to a few lines — facts, not a replay of the process."
+  );
   sections.push(
     "**The knowing-doing gap is the #1 failure mode.** " +
     "Identifying a bug and describing the fix is NOT completing the task. " +
