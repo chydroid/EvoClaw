@@ -5,6 +5,7 @@
 //   因此不提供 can_grant（CLI 无法代用户点 TCC 授权）。
 
 import { execFileSync } from "node:child_process";
+import { existsSync as fsExistsSync } from "node:fs";
 
 export type PlatformKind = "windows" | "macos" | "linux" | "unsupported";
 
@@ -259,11 +260,12 @@ export function resolvePosixShell(deps: { existsSync?: (p: string) => boolean } 
 }
 
 function existsOnDisk(p: string): boolean {
-  // Node ESM 无 require：用动态加载的 fs 同步探测（本模块无顶层 fs 依赖，
-  // 便于浏览器/Vitest 侧只导入纯函数）。
+  // 直接用 node:fs 的 existsSync。
+  // 不用 process.getBuiltinModule("fs")：该 API 自 Node 20.16 才提供，
+  // 而本仓 engines 允许 Node >= 20.0.0 —— 在 20.0~20.15 上会静默返回
+  // false，导致明明有 bash 也回退到 /bin/sh（静默降级比报错更难查）。
   try {
-    return (globalThis as unknown as { process?: { getBuiltinModule?: (id: string) => { existsSync?: (p: string) => boolean } } })
-      .process?.getBuiltinModule?.("fs")?.existsSync?.(p) ?? false;
+    return fsExistsSync(p);
   } catch {
     return false;
   }
