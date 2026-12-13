@@ -217,6 +217,7 @@ export function register(program: Command, _shared: (cmd: Command) => Command, _
         const r = await apiRequest<any>("GET", "/api/skills/check-updates");
         if (opts.json) { console.log(JSON.stringify(r.data, null, 2)); return; }
         const updates = r.data?.updatesAvailable || [];
+        const unchecked: unknown[] = Array.isArray(r.data?.unchecked) ? r.data.unchecked : [];
         console.log(section("Available Updates"));
         if (Array.isArray(updates) && updates.length > 0) {
           for (const u of updates) {
@@ -224,8 +225,12 @@ export function register(program: Command, _shared: (cmd: Command) => Command, _
             console.log(`  ${ICONS.warn()} ${c("cyan", String(s.id || s.name || "unknown"))}  ${c("gray", `v${s.currentVersion || "?"} → v${s.latestVersion || "?"}`)}`);
           }
           console.log(c("gray", `\n  ${updates.length} update(s) available. Run: EvoClaw skills upgrade-all`));
-        } else {
+        } else if (unchecked.length === 0) {
           console.log(c("green", `  ${ICONS.ok()} All skills are up to date`));
+        }
+        // R32：无法检查的技能必须单列——远端不可达 ≠ 已是最新。
+        if (unchecked.length > 0) {
+          console.log(c("yellow", `  ${ICONS.warn()} ${unchecked.length} skill(s) could not be checked (registry unreachable); status unknown`));
         }
         console.log();
       } catch (err) {

@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/pnpm-10.33.2-blue?style=flat-square" alt="pnpm" />
   <img src="https://img.shields.io/badge/typescript-5.x-3178c6?style=flat-square" alt="TypeScript" />
   <img src="https://img.shields.io/badge/version-0.93.1-orange?style=flat-square" alt="Version" />
-  <img src="https://img.shields.io/badge/tests-9100%2B-brightgreen?style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/badge/tests-9171%2B-brightgreen?style=flat-square" alt="Tests" />
   <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License" />
 </p>
 
@@ -33,11 +33,12 @@ engineering choices, useful if they match how you work:
 
 | Dimension | EvoClaw | Mature assistants (OpenClaw / Hermes) | Typical agent SDK |
 |---|---|---|---|
-| **Delivery contract** | Required artifacts in the task text (byte counts, assertion counts, frozen fixtures) are checked deterministically before a turn is called done | Verification gates exist in mature agents too, but are usually expressed as generic stop/verify hooks | You build the verifier yourself |
-| **Prompt-cache discipline** | Append-only history; nudges and reminders are transient; stable cache breakpoints; tools payload kept small through action-multiplexed tools | Also valued by mature agents, with their own strategies | Usually left to the integrator |
+| **Delivery contract** | Required artifacts in the task text (byte counts, assertion counts, frozen fixtures) are checked deterministically before a turn is called done; receipts are reconciled against actual tool results | Verification gates exist in mature agents too, but are usually expressed as generic stop/verify hooks | You build the verifier yourself |
+| **Prompt-cache discipline** | Append-only history; nudges and reminders are transient; stable cache breakpoints, tail/frozen prelude and tool-chain stickiness; tools payload kept small through action-multiplexed tools | Also valued by mature agents, with their own strategies | Usually left to the integrator |
+| **Computer use** | One `computer_use` tool with a cross-platform capability matrix, doctor diagnostics, deterministic guardrails and a screenshot-verification ladder — native Windows/macOS/Linux backends, optional robotjs/nut.js | Desktop control exists but is often platform-specific and thinly diagnosed | Rarely included |
 | **Self-evolution** | Built-in evolution engine, learning journal, skill ledger with rollback — the assistant can improve its own skills | Mostly configured through profiles, skills and external tooling | Out of scope |
 | **Access surface** | Web UI (installable PWA), line-based streaming CLI TUI, MCP bridge, REST/WebSocket, 11 chat channels | Broad channel and plugin ecosystems; desktop/terminal clients vary | Usually one API |
-| **Deployment** | Single self-hosted Node.js service, local state under `data/`, no hosted control plane | Often larger stacks or cloud-connected services | Library you embed |
+| **Deployment** | Single self-hosted Node.js service, local state under `data/`, no hosted control plane; same launcher on Windows/macOS/Linux | Often larger stacks or cloud-connected services | Library you embed |
 | **Community** | Early-stage, small, easy to influence | Large communities, abundant docs and plugins | Varies |
 
 **Pick something else** when you need a production multi-tenant SaaS, commercial support,
@@ -187,8 +188,9 @@ to the internet.
 |---|---|
 | Conversation | Multi-provider, streaming, context compaction, MoA (mixture-of-agents) committee, model failover with credential-pool rotation |
 | Task execution | Durable background tasks that survive restarts, checkpoints, budget-aware wrap-up, loop/duplicate-call detection, delegation to sub-agents |
-| Delivery verification | Required-artifact contract from the task text, byte-size and assertion-count thresholds, frozen-input snapshot → archive → restore, honest end-of-turn footer |
+| Delivery verification | Required-artifact contract from the task text, byte-size and assertion-count thresholds, frozen-input snapshot → archive → restore, receipt↔claim reconciliation, honest end-of-turn footer |
 | Completion reports | Every multi-step turn ends with what changed / what's verified / what's left, built from the real execution record — a bare "task completed" label is never enough |
+| Computer use | Native backends for Windows / macOS / Linux, plus optional robotjs and nut.js; unified key whitelist/blacklist, X11 keysym mapping, SendKeys escaping, display-kind detection (X11/Wayland), screenshot-verification ladder and REST/tool parity |
 | Skills | 11 bundled + 26 optional skills, marketplace install/search, security scanning, SkillCurator lifecycle with content-addressed ledger and rollback |
 | Tools | 60 core tools, most action-multiplexed; optional Playwright/browser, Office docs, media (TTS/STT/image/video), computer use, tool search |
 | Channels | WeChat, Weibo, Feishu, DingTalk, QQ, Telegram, WhatsApp, Discord, Slack, Matrix, plus REST, WebSocket, MCP, A2A and ACP/IDE |
@@ -259,6 +261,12 @@ text_to_speech  audio_to_text  image_generate  video  vision_analyze
 
 `computer_use` only appears when a desktop backend (native / nut.js / robotjs) is
 available — it is gated by `checkFn`, so a headless server never advertises it.
+Native backends stay dependency-free: PowerShell/.NET + `user32` on Windows,
+`screencapture` + `cliclick` on macOS, `xdotool` + `scrot` + `wmctrl` on Linux.
+The shared core layer enforces one key whitelist/blocklist and caps coordinate
+and resource bounds; screenshot verification uses a diagnostic ladder that
+distinguishes "no visual change" from "screenshot unavailable". REST endpoints
+and the agent tool path share the same validation rules.
 Over the MCP bridge, `shell_exec`, `execute_code`, `file_write`, `file_delete` and
 `video` are additionally blocked; use the Web UI or CLI agent path for those.
 
@@ -400,7 +408,7 @@ EvoClaw/
 ```bash
 pnpm build        # required before typecheck/test
 pnpm typecheck
-pnpm test         # 9100+ tests
+pnpm test         # 9171+ tests
 pnpm test:watch
 pnpm lint         # eslint flat config (repo has pre-existing warnings)
 ```

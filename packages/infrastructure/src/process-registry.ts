@@ -541,6 +541,9 @@ export class ProcessRegistry {
     return killed;
   }
 
+  /** R32：wait 实测耗时（毫秒）。仅在 wait() 内设置，调用方需在调用前置 null。 */
+  lastWaitMs: number | null = null;
+
   /**
    * 阻塞等待会话结束或超时。
    *
@@ -550,14 +553,21 @@ export class ProcessRegistry {
    *     ——notify_on_complete 接管 + stop note 告知模型不再紧密轮询（Hermes _STOP_NOTE 语义）；
    *   - 进程已退出 → 计数器 forget，返回快照（调用方可选 drainNotifications）。
    */
+  /** R32（对齐 hermes 83345f8d79e「wait reports the seconds it slept」）：
+   *  wait 除会话快照外返回本次真实等待毫秒数。此前工具层上报请求秒数，
+   *  进程 1s 退出却报等了 300s —— 模型据此误判进程响应性。 */
   async wait(sessionId: string, timeoutMs: number = 1000): Promise<ProcessSession | null> {
     const existing = this.running.get(sessionId) ?? this.finished.get(sessionId);
     if (!existing) return null;
     this.waitPolicy.sawObserver(sessionId);
 
     // 事件门控节奏轮询（Hermes completion_event.wait(timeout≤1.0) 语义）
-    const deadline = Date.now() + Math.max(0, timeoutMs);
+    const started = Date.now();
+    const deadline = started + Math.max(0, timeoutMs);
     for (;;) {
+      // R32：先看退出再睡——此前无论进程是否已结束都要先睡满一个 tick，
+      // 对「进程早已退出」的会话白白阻塞 1s，也让实测等待秒数失真。
+      if (existing.exited) break;
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
       await this.sleep(Math.min(WAIT_TICK_MS, remaining));
@@ -565,6 +575,7 @@ export class ProcessRegistry {
     }
 
     const session = this.running.get(sessionId) ?? this.finished.get(sessionId);
+    this.lastWaitMs = session ? Date.now() - started : null;
     if (!session) return null;
     if (session.exited) {
       this.waitPolicy.forget(sessionId); // 退出 → 计数失效

@@ -1971,14 +1971,25 @@ export class ProtocolAdapter {
     app.get("/api/skills/check-updates", async (_req: Request, res: Response) => {
       try {
         const skillManager = this.registry.resolveService<{
-          checkUpdates(): Promise<Array<{ skillId: string; skillName: string; currentVersion: string; latestVersion: string }>>;
+          checkUpdates(): Promise<{
+            updates: Array<{ skillId: string; skillName: string; currentVersion: string; latestVersion: string }>;
+            upToDate: string[];
+            unchecked: string[];
+          }>;
         }>("skillManager");
         if (!skillManager) {
           res.status(503).json({ error: "Skill manager not available" });
           return;
         }
-        const updatesAvailable = await skillManager.checkUpdates();
-        res.json({ updatesAvailable });
+        const result = await skillManager.checkUpdates();
+        // R32：三态透传——unchecked 表示远端不可达/查无条目，绝不能折叠成
+        // 「已是最新」；updatesAvailable 保留旧字段名兼容既有 CLI 消费者。
+        res.json({
+          updatesAvailable: result.updates,
+          updates: result.updates,
+          upToDate: result.upToDate,
+          unchecked: result.unchecked,
+        });
       } catch (err) {
         res.status(500).json({ error: String(err) });
       }
@@ -10992,6 +11003,12 @@ export class ProtocolAdapter {
         const { text } = req.body as { text?: string };
         if (typeof text !== "string") {
           res.status(400).json({ error: "text must be a string" });
+          return;
+        }
+        // R31：与工具层同判——空文本无意义（xdotool type -- "" 之类空调用），
+        // 工具层有 this check 而 REST 没有，属 R30「REST 护栏未对齐工具层」残留。
+        if (!text) {
+          res.status(400).json({ error: "text 不能为空" });
           return;
         }
         // R30：与工具层同一文本长度上限，避免 REST 面成为无限制输入通道。

@@ -17,6 +17,7 @@ import type { AgentModelExecutor } from "@evoclaw/agent";
 import { getCurrentToolCallContext } from "@evoclaw/agent";
 import type { ServiceRegistry } from "@evoclaw/core";
 import {
+  MAX_COMPUTER_SCROLL_AMOUNT,
   MAX_COMPUTER_TEXT_LEN,
   validateCoords,
   validateKeySequence,
@@ -24,6 +25,7 @@ import {
 export {
   ALLOWED_KEYS,
   BLOCKED_COMBOS,
+  toX11Keysym,
   validateCoords,
   validateKeySequence,
 } from "@evoclaw/core";
@@ -96,19 +98,26 @@ function checkRateLimit(sessionId: string): { ok: boolean; error?: string } {
 // ── 安全：坐标校验 ──
 
 /** 屏幕尺寸缓存（每会话） */
-const screenSizeCache = new Map<string, ScreenSize>();
+const screenSizeCache = new Map<string, { size: ScreenSize; expiresAt: number }>();
 /** screenSizeCache 最大容量，防止无界会话导致内存耗尽 */
 const MAX_SCREEN_SIZE_CACHE = 1000;
+/**
+ * R31：屏幕尺寸缓存 TTL。R30 给可用性缓存加了 TTL，同族的屏幕尺寸缓存仍是
+ * 「一次写入永久有效」——拔掉外接显示器 / 改分辨率 / 切云桌面后，
+ * validateCoords 会拿旧尺寸判定，新屏幕更小时点到屏外、更大时拒绝合法坐标。
+ */
+const SCREEN_SIZE_TTL_MS = 60_000;
 
 async function getValidScreenSize(
   backend: ComputerBackend,
   sessionId: string,
 ): Promise<ScreenSize> {
   const sid = sessionId || "default";
+  const now = Date.now();
   const cached = screenSizeCache.get(sid);
-  if (cached) return cached;
+  if (cached && cached.expiresAt > now) return cached.size;
   const size = await backend.getScreenSize();
-  screenSizeCache.set(sid, size);
+  screenSizeCache.set(sid, { size, expiresAt: now + SCREEN_SIZE_TTL_MS });
   // LRU 式裁剪：超过容量时删除最早的条目
   if (screenSizeCache.size > MAX_SCREEN_SIZE_CACHE) {
     const oldestKey = screenSizeCache.keys().next().value;
@@ -372,8 +381,12 @@ export async function registerComputerUseTools(deps: ComputerUseToolDeps): Promi
     const direction: ScrollDirection = directionStr === "up" ? "up" : "down";
     // 安全：Number() 对非数字字符串返回 NaN，会传播到 PowerShell 导致异常行为。
     // 使用 ?? 避免 0 被折叠为默认值，再用 Number.isFinite 防御 NaN/Infinity。
+    // R31：补上界——amount 直接驱动 Linux 后端的 `for(i<amt) execFileSync` 循环，
+    // 传 1e8 会长时间阻塞事件循环并拉起上亿个子进程（速率限制只计一次操作）。
     const amountRaw = Number(params.amount ?? 3);
-    const amount = Number.isFinite(amountRaw) ? amountRaw : 3;
+    const amount = Number.isFinite(amountRaw)
+      ? Math.min(MAX_COMPUTER_SCROLL_AMOUNT, Math.max(1, Math.trunc(amountRaw)))
+      : 3;
     try {
       const size = await getValidScreenSize(backend, sessionId);
       const coordCheck = validateCoords(x, y, size);

@@ -430,7 +430,8 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
       if (!env.EVOCLAW_GATEWAY_URL) {
         env.EVOCLAW_GATEWAY_URL = `http://localhost:${process.env.EvoClaw_PORT || "27788"}`;
       }
-      const child = child_process.spawn("node", [mcpScript], {
+      // R31：用 process.execPath 而非裸 "node"（与 gateway.ts / launch.mjs 一致）。
+      const child = child_process.spawn(process.execPath, [mcpScript], {
         stdio: "inherit",
         env: env as Record<string, string>,
       });

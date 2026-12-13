@@ -19,6 +19,9 @@ const CTX_CRITICAL = 95;
 /** 工具进度显示档位（hermes /verbose：off -> new -> all -> verbose）。 */
 export type ProgressMode = "off" | "new" | "all" | "verbose";
 
+/** 思考显示档位：preview=流式有界预览（默认，轮末折叠）/ on=全文实时 / off=不显示。 */
+export type ReasoningDisplay = "preview" | "on" | "off";
+
 const PROGRESS_MODES: ProgressMode[] = ["off", "new", "all", "verbose"];
 
 export function nextProgressMode(mode: ProgressMode): ProgressMode {
@@ -87,6 +90,8 @@ export class TuiRenderer {
   private lineBuffer = "";
   private reasoningBuffer = "";
   private reasoningVisible = false;
+  private reasoningPreview = true; // 默认有界预览：任务中可见，结束后折叠
+  private reasoningPreviewCount = 0;
   /** 正文与推理走两条独立过滤状态：同一 SSE 流的两个回调不得共享半截标签缓冲。 */
   private textFilter = { inReasoning: false, pendingTag: "" };
   private reasoningFilter = { inReasoning: false, pendingTag: "" };
@@ -95,6 +100,9 @@ export class TuiRenderer {
   private progressMode: ProgressMode = "all";
   private lastToolResult = "";
   private toolCount = 0;
+  /** 本轮过程留痕：状态/工具/思考归档，轮末折叠为一条摘要，/process 可回看。 */
+  private processLog: string[] = [];
+  private processArchived = false;
 
   constructor(private readonly deps: RenderDeps) {}
 
@@ -115,7 +123,14 @@ export class TuiRenderer {
 
   write(text: string): void { this.deps.output.write(text); }
 
-  setReasoningVisible(visible: boolean): void { this.reasoningVisible = visible; }
+  /** 思考显示档位（默认 preview：流式 5 行预览，轮末折叠；on：全文实时；off：完全不显示）。 */
+  setReasoningDisplay(mode: ReasoningDisplay): void {
+    this.reasoningVisible = mode === "on";
+    this.reasoningPreview = mode === "preview";
+  }
+  get currentReasoningDisplay(): ReasoningDisplay {
+    return this.reasoningVisible ? "on" : this.reasoningPreview ? "preview" : "off";
+  }
 
   currentToolName(): string | undefined {
     return this.currentTool?.name;
@@ -147,6 +162,9 @@ export class TuiRenderer {
     this.answerStarted = false;
     this.lastToolResult = "";
     this.toolCount = 0;
+    this.processLog = [];
+    this.processArchived = false;
+    this.reasoningPreviewCount = 0;
     // 先走「进度区」：状态/工具事件写在这里，与最终正文分区，避免刷屏和串列。
     this.write(c("green", "agent> ") + c("gray", " 处理中…\n"));
   }
@@ -174,10 +192,16 @@ export class TuiRenderer {
   agentReasoning(delta: string): void {
     const { reasoning } = streamFilter(delta, this.reasoningFilter);
     if (!reasoning) return;
+    // 思考原文一律归档（无论是否实时显示），轮末折叠为摘要、按需展开。
     // 正文一旦开始就不再往正文里插思考流，避免「答案...思考中...答案」串联。
-    if (this.answerStarted) { this.reasoningBuffer += reasoning; return; }
+    this.reasoningBuffer += reasoning;
+    if (this.answerStarted) return; // 正文开始后不再往正文插思考，避免串列
     if (this.reasoningVisible) this.write(c("gray", `  💭 ${reasoning}`));
-    else this.reasoningBuffer += reasoning;
+    else if (this.reasoningPreview && this.reasoningPreviewCount < 5) {
+      // hermes 经典 CLI 同款 5 行有界预览：任务中能看到在想什么，不刷屏。
+      this.reasoningPreviewCount++;
+      this.write(c("gray", `  💭 ${reasoning.replace(/\s+/g, " ").trim().slice(0, 100)}`));
+    }
   }
 
   /** 工具开始：记时；重复工具不刷屏，状态行原地更新。 */
@@ -188,12 +212,13 @@ export class TuiRenderer {
 
   /** 工具结果：与 hermes tool_trail 同款 ✓/✗ 逐条留痕（受 /verbose 档位控制）。 */
   toolResult(toolName: string, ok: boolean, detail?: string): void {
+    const line = `  ${ok ? "✓" : "✗"} ${toolName}${detail ? ` ${detail.slice(0, 90)}` : ""}`;
+    this.processLog.push(line);
     if (this.focusMode || this.progressMode === "off" || this.answerStarted) return;
-    const line = `  ${ok ? c("green", "✓") : c("red", "✗")} ${toolName}${detail ? ` ${detail.slice(0, 90)}` : ""}`;
     if (line === this.lastToolResult) return;
     this.lastToolResult = line;
     this.clearLiveStatus();
-    this.write(line + "\n");
+    this.write(`  ${ok ? c("green", "✓") : c("red", "✗")} ${toolName}${detail ? ` ${detail.slice(0, 90)}` : ""}\n`);
   }
 
   /** 状态行：与 hermes 一样固定前缀 + 去重，避免工具结果刷满屏。 */
@@ -201,6 +226,7 @@ export class TuiRenderer {
     const clean = text.replace(/\s+/g, " ").trim();
     if (!clean || clean === this.lastStatus) return;
     this.lastStatus = clean;
+    this.processLog.push(`  · ${clean}`);
     if (this.focusMode || this.progressMode === "off" || this.answerStarted) return;
     this.clearLiveStatus();
     this.write(c("gray", `  · ${this.timestamps ? stamp() : ""}${clean}`) + "\n");
@@ -230,12 +256,50 @@ export class TuiRenderer {
     this.write(c(color, `  ${text}`) + "\n");
   }
 
+  /** 本轮过程摘要：折叠态一行预览（取推理原文，与 WebUI pickThinkingSummary 同口径）。 */
+  private processSummary(): string {
+    // 优先推理原文（与 WebUI pickThinkingSummary 同口径：折叠后能看到"怎么想"）。
+    const r = this.reasoningBuffer.replace(/\s+/g, " ").trim();
+    const base = r || this.processLog[0]?.replace(/^  [·✓✗] /, "").replace(/\s+/g, " ").trim() || "";
+    return base.length > 30 ? `${base.slice(0, 30)}…` : base;
+  }
+
+  /** 是否已归档可展开的过程记录。 */
+  hasProcess(): boolean { return this.processLog.length > 0 || this.reasoningBuffer.length > 0; }
+
+  /**
+   * 轮次收口后打印折叠入口：过程记录留档，正文始终不折叠。
+   * /process 调用同一个方法重放，所以「展开」在行式终端里就是重读归档。
+   */
+  printProcessDisclosure(): void {
+    if (!this.processArchived || !this.hasProcess()) return;
+    const steps = this.processLog.length;
+    const reasoning = this.reasoningBuffer.length > 0 ? ` · 思考 ${this.reasoningBuffer.length} 字` : "";
+    const preview = this.processSummary();
+    this.write(c("gray", `  🧠 执行过程（${steps} 步${reasoning}）${preview ? ` ${preview}` : ""} · /process 展开`) + "\n");
+  }
+
+  /** 完整回放本轮过程（思考原文 + 逐条状态/工具留痕）。 */
+  expandProcess(): void {
+    if (!this.processArchived || !this.hasProcess()) {
+      this.write(c("gray", "  本轮暂无过程记录\n"));
+      return;
+    }
+    this.write(c("bold", "  ── 执行过程 ──\n"));
+    if (this.reasoningBuffer) {
+      this.write(c("gray", "  💭 思考原文：\n"));
+      for (const line of this.reasoningBuffer.replace(/\s+/g, " ").trim().split(/(?<=[。！？!?;；])\s*/)) {
+        if (line) this.write(c("gray", `     ${line}\n`));
+      }
+    }
+    for (const line of this.processLog) this.write(c("gray", `  ${line.replace(/^  /, "     ")}`) + "\n");
+    this.write(c("bold", "  ─────────────\n"));
+  }
+
   agentEnd(summary: ChatSummary): void {
     this.flushAgentText();
-    if (this.reasoningBuffer && this.reasoningVisible) {
-      this.write(c("gray", `  💭 ${this.reasoningBuffer.slice(0, 500).trim()}`) + "\n");
-    }
-    this.reasoningBuffer = "";
+    this.processArchived = true;
+    // 思考原文不再随轮次消失：归档进过程记录，默认折叠、/process 可回放。
     if (!this.answerStarted) {
       this.clearLiveStatus();
       this.write("\n" + c("green", "agent> ") + c("gray", "（本轮无文本回复）") + "\n");
@@ -264,5 +328,7 @@ export class TuiRenderer {
     if (summary.durableTaskId) {
       this.write(c("yellow", `  ${ICONS.warn()} 任务转入后台续跑：${summary.durableTaskId}`) + "\n");
     }
+    // 最后打印过程折叠入口：过程可回看，最终回答/收口信息保持展开。
+    this.printProcessDisclosure();
   }
 }

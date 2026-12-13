@@ -501,3 +501,25 @@ describe("无可用后端时 checkFn 返回 false", () => {
     expect(() => tool?.checkFn?.()).not.toThrow();
   });
 });
+
+// ── R31：滚动量上限 / 屏幕尺寸缓存 TTL ──
+describe("R31 computer_use 资源护栏", () => {
+  it("action=scroll 的 amount 被钳制到 1..100（防无界 exec 循环）", async () => {
+    __test__.resetRateLimit();
+    const backend = new MockComputerBackend();
+    const fake = createFakeExecutor();
+    await registerComputerUseTools({ executor: fake.executor as never, backend });
+    const handler = fake.captured.get("computer_use")!.handler;
+    const huge = (await handler({ action: "scroll", x: 10, y: 10, amount: 1e8 })) as { amount: number };
+    expect(huge.amount).toBe(100);
+    const negative = (await handler({ action: "scroll", x: 10, y: 10, amount: -5 })) as { amount: number };
+    expect(negative.amount).toBe(1);
+    const nan = (await handler({ action: "scroll", x: 10, y: 10, amount: "abc" })) as { amount: number };
+    expect(nan.amount).toBe(3);
+  });
+
+  it("别名形式危险组合键在工具层也被拒绝", () => {
+    expect(__test__.validateKeySequence(["control", "alt", "delete"]).ok).toBe(false);
+    expect(__test__.validateKeySequence(["cmd", "alt", "esc"]).ok).toBe(false);
+  });
+});

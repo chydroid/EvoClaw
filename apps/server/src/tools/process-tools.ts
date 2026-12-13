@@ -216,13 +216,18 @@ export function registerProcessTools(deps: ProcessToolDeps): void {
       if (action === "wait") {
         const requested = Number(params.timeout);
         const timeoutSec = Number.isFinite(requested) && requested > 0 ? Math.min(requested, 300) : 5;
+        const waitStarted = Date.now();
         const observed = await registry.wait(sid, timeoutSec * 1000);
         if (!observed) return { success: false, error: `No background process with session_id "${sid}".` };
         if (observed.exited) registry.markConsumed(sid);
+        // R32（对齐 hermes 83345f8d79e）：上报实测等待秒数，不是请求秒数。
+        // 进程提前退出时 wait 会提前返回，此前仍报满额 timeout 属虚假观测。
+        const waitedMs = registry.lastWaitMs ?? (Date.now() - waitStarted);
         return {
           success: true,
           ...serializeSession(observed),
-          waitedSeconds: timeoutSec,
+          waitedSeconds: Math.round(waitedMs / 100) / 10,
+          requestedTimeoutSeconds: timeoutSec,
           ...(observed.exited
             ? { note: "Process exited; completion notification consumed." }
             : { note: "Still running after timeout; partial output returned. Poll again, wait with a larger timeout, or do other work." }),

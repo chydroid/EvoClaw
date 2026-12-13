@@ -14,7 +14,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as crypto from "crypto";
-import { atomicWriteFileSync } from "./atomic-write";
+import { atomicWriteFileSync, readJsonArraySafe } from "./atomic-write";
 
 export interface CanvasConfig {
   /** Directory to store canvas files (default: "data/canvas") */
@@ -457,14 +457,15 @@ export class CanvasManager {
   }
 
   private readIndex(): CanvasFile[] {
-    try {
-      if (!fs.existsSync(this.indexPath)) return [];
-      const raw = fs.readFileSync(this.indexPath, "utf-8");
-      return JSON.parse(raw) as CanvasFile[];
-    } catch (err) {
-      process.stderr.write('[CanvasManager] readIndex corrupt, starting fresh: ' + err + '\n');
-      return [];
+    // R31（对标 hermes R29 损坏文件隔离族）：此前 catch → []，随后 create/
+    // update/delete 会把空数组原子写回 index.json —— 一次读取故障或半写
+    // 就永久抹掉全部画布元数据。readJsonArraySafe 把损坏文件 rename 到
+    // .corrupt-<ISO>.bak 并隔离，返回 null 表示「隔离失败/不可判定」。
+    const data = readJsonArraySafe<CanvasFile>(this.indexPath);
+    if (data === null) {
+      throw new Error(`Canvas index is unreadable or quarantined: ${this.indexPath}（为防数据丢失已拒绝写回空索引）`);
     }
+    return data;
   }
 
   private writeIndex(canvases: CanvasFile[]): void {

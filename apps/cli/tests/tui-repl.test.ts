@@ -251,13 +251,41 @@ describe("TuiRepl", () => {
     } finally { await h.close(); }
   });
 
-  it("/reasoning 切换思考原文显示", async () => {
+  it("/process 展开上一轮过程，收口行保留折叠入口", async () => {
     const h = await harness();
     try {
-      h.send("/reasoning");
-      await h.waitFor(() => h.output.includes("思考原文显示：开"));
-      h.send("/reasoning");
-      await h.waitFor(() => h.output.includes("思考原文显示：关"));
+      h.send("run");
+      await h.waitFor(() => h.output.includes("agent> "));
+      const cb = (h.gateway.streamChat as ReturnType<typeof vi.fn>).mock.calls[0][2] as ChatStreamCallbacks;
+      cb.onStatus?.("正在核验");
+      cb.onReasoning?.("<think>模型在想步骤</think>");
+      cb.onToolStart?.("shell_exec");
+      cb.onToolResult?.("shell_exec", true, "ok");
+      cb.onDelta?.("完成");
+      const handle = (h.gateway as { lastHandle: ChatStreamHandle & { finish: (v: unknown) => void } }).lastHandle;
+      handle.finish({ summary: { reply: "完成" }, aborted: false });
+      await h.waitFor(() => h.output.includes("/process 展开"));
+      expect(h.output).toContain("agent> 完成");
+      expect(h.output).toContain("💭 模型在想步骤"); // 任务中流式可见
+      expect(h.output).toContain("模型在想步骤 · /process 展开"); // 收口后折叠为摘要
+      expect(h.output).not.toContain("── 执行过程 ──");
+
+      h.send("/process");
+      await h.waitFor(() => h.output.includes("── 执行过程 ──"));
+      expect(h.output).toContain("模型在想步骤");
+      expect(h.output).toContain("✓ shell_exec");
+    } finally { await h.close(); }
+  });
+
+  it("/reasoning 切换思考显示档位 preview→on→off→preview", async () => {
+    const h = await harness();
+    try {
+      h.send("/reasoning on");
+      await h.waitFor(() => h.output.includes("思考显示：全文实时"));
+      h.send("/reasoning off");
+      await h.waitFor(() => h.output.includes("思考显示：隐藏"));
+      h.send("/reasoning preview");
+      await h.waitFor(() => h.output.includes("思考显示：有界预览"));
     } finally { await h.close(); }
   });
 

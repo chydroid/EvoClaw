@@ -204,11 +204,13 @@ export {
   detectWsl,
   resolvePosixShell,
   resetPosixShellCache,
+  toX11Keysym,
   validateCoords,
   validateKeySequence,
   ALLOWED_KEYS,
   BLOCKED_COMBOS,
   MAX_COMPUTER_TEXT_LEN,
+  MAX_COMPUTER_SCROLL_AMOUNT,
 } from "./computer-use";
 export type {
   ComputerCapabilities,

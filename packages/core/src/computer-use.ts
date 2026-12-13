@@ -155,8 +155,25 @@ export function computerUseDoctor(backendName: string, deps: DoctorDeps = {}): C
 
 // ── 按键判定单一真相（工具层与 REST 层共用，避免两套规则漂移） ──
 
+/**
+ * 别名归一：白名单接受 control/command/meta 等写法，但黑名单只写规范形式。
+ * R31：此前别名直接进归一化 combo，导致 control+alt+delete / command+alt+esc
+ * 绕过黑名单（R30 只修了排序，没修别名与死条目）。
+ */
+const KEY_ALIASES: Readonly<Record<string, string>> = {
+  control: "ctrl",
+  command: "cmd",
+  meta: "super",
+  option: "alt",
+};
+
+/** 修饰键集合（用于组合键规范化：修饰键在前，普通键在后） */
+const MODIFIER_KEYS: ReadonlySet<string> = new Set([
+  "ctrl", "control", "shift", "alt", "option", "cmd", "command", "win", "meta", "super",
+]);
+
 export const ALLOWED_KEYS: ReadonlySet<string> = new Set([
-  "ctrl", "control", "shift", "alt", "cmd", "command", "win", "meta", "super",
+  "ctrl", "control", "shift", "alt", "option", "cmd", "command", "win", "meta", "super",
   "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
   "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
   "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
@@ -167,35 +184,48 @@ export const ALLOWED_KEYS: ReadonlySet<string> = new Set([
   "-", "=", "[", "]", "\\", ";", "'", ",", ".", "/", "`",
 ]);
 
-/** 危险组合键黑名单（修饰键在前、普通键在后的规范形式） */
-export const BLOCKED_COMBOS: ReadonlySet<string> = new Set([
-  "alt+ctrl+delete",       // Windows 安全屏幕 / 锁定
-  "ctrl+alt+delete",
-  "alt+ctrl+del",
-  "ctrl+alt+del",
-  "ctrl+shift+escape",     // Windows 任务管理器
-  "ctrl+shift+esc",
-  "alt+f4",                // 关闭窗口（高风险，可能关闭正在编辑的内容）
-  "cmd+q",                 // macOS 退出应用
-  "cmd+option+esc",        // macOS 强制退出
-  "cmd+alt+esc",
-  "win+l",                 // Windows 锁屏
-  "super+l",
-  "meta+l",
-  "ctrl+alt+sysrq",
-]);
+/**
+ * 危险组合键黑名单（规范形式：别名已归一，修饰键在前、普通键在后）。
+ * R31：黑名单统一经同一规范化函数构建，杜绝「书写顺序与归一化顺序不一致」
+ * 造成的死条目（如 cmd+alt+esc 归一成 alt+cmd+esc 后永远匹配不上）。
+ */
+function normalizeCombo(combo: string): string {
+  return combo.split("+")
+    .map((k) => KEY_ALIASES[k] ?? k)
+    .sort((a, b) => {
+      const ai = MODIFIER_KEYS.has(a) ? 0 : 1;
+      const bi = MODIFIER_KEYS.has(b) ? 0 : 1;
+      // 用码元比较而非 localeCompare：安全护栏的归一化必须跨 locale 确定
+      if (ai !== bi) return ai - bi;
+      return a < b ? -1 : a > b ? 1 : 0;
+    })
+    .join("+");
+}
 
-/** 修饰键集合（用于组合键规范化：修饰键在前，普通键在后） */
-const MODIFIER_KEYS: ReadonlySet<string> = new Set([
-  "ctrl", "control", "shift", "alt", "cmd", "command", "win", "meta", "super",
-]);
+export const BLOCKED_COMBOS: ReadonlySet<string> = new Set(
+  [
+    "alt+ctrl+delete",       // Windows 安全屏幕 / 锁定
+    "ctrl+alt+delete",
+    "alt+ctrl+del",
+    "ctrl+alt+del",
+    "ctrl+shift+escape",     // Windows 任务管理器
+    "ctrl+shift+esc",
+    "alt+f4",                // 关闭窗口（高风险，可能关闭正在编辑的内容）
+    "cmd+q",                 // macOS 退出应用
+    "cmd+option+esc",        // macOS 强制退出
+    "cmd+alt+esc",
+    "win+l",                 // Windows 锁屏
+    "super+l",
+    "meta+l",
+    "ctrl+alt+sysrq",
+  ].map(normalizeCombo),
+);
 
 /**
  * 校验按键序列：白名单 + 危险组合黑名单（工具层与 REST 层共用）。
  *
- * 组合键规范化：**修饰键在前、普通键在后**（ctrl+shift+esc，而不是
- * ctrl+esc+shift）。若按全字典序排序，黑名单里的 "ctrl+shift+esc"
- * 永远匹配不上 → 任务管理器组合键被放行（R30 回归测试实证）。
+ * 组合键规范化：**先归一别名，再修饰键在前、普通键在后**（ctrl+shift+esc，
+ * 而不是 ctrl+esc+shift）。R30 只修了排序，R31 补齐别名归一与黑名单死条目。
  */
 export function validateKeySequence(keys: string[]): { ok: boolean; error?: string } {
   if (keys.length === 0) return { ok: false, error: "按键不能为空" };
@@ -206,16 +236,39 @@ export function validateKeySequence(keys: string[]): { ok: boolean; error?: stri
     if (!ALLOWED_KEYS.has(k)) {
       return { ok: false, error: `按键不在白名单中: "${raw}"（仅允许字母/数字/功能键/方向键等）` };
     }
-    normalized.push(k);
+    normalized.push(KEY_ALIASES[k] ?? k);
   }
-  const mods = normalized.filter((k) => MODIFIER_KEYS.has(k)).sort();
-  const others = normalized.filter((k) => !MODIFIER_KEYS.has(k)).sort();
-  const combo = [...mods, ...others].join("+");
+  const combo = normalizeCombo(normalized.join("+"));
   if (BLOCKED_COMBOS.has(combo)) {
     return { ok: false, error: `危险组合键被禁止: ${normalized.join("+")}` };
   }
   return { ok: true };
 }
+
+/**
+ * xdotool 键名规范（R31 实测）：xdotool 只认 X11 keysym 名，esc/enter/del/
+ * pageup 等短别名会打印 "No such key name ... Ignoring it" 但**退出码为 0**
+ * —— 工具层照常返回 success:true，实际什么都没按。这里统一映射到有效 keysym。
+ */
+const X11_KEYSYM: Readonly<Record<string, string>> = {
+  esc: "Escape", escape: "Escape", enter: "Return", return: "Return",
+  del: "Delete", delete: "Delete", pageup: "Prior", pgup: "Prior",
+  pagedown: "Next", pgdn: "Next", ctrl: "ctrl", control: "ctrl",
+  shift: "shift", alt: "alt", cmd: "super", command: "super",
+  win: "super", meta: "super", super: "super",
+  "-": "minus", "=": "equal", "[": "bracketleft", "]": "bracketright",
+  "\\": "backslash", ";": "semicolon", "'": "apostrophe", ",": "comma",
+  ".": "period", "/": "slash", "`": "grave",
+};
+
+/** 把规范按键名映射到 xdotool 可识别的 keysym（字母/数字/功能键原样）。 */
+export function toX11Keysym(key: string): string {
+  const k = String(key).trim().toLowerCase();
+  return X11_KEYSYM[k] ?? k;
+}
+
+/** 滚动量上限（工具层与 REST 层共用，防止 amount 驱动无界 exec 循环） */
+export const MAX_COMPUTER_SCROLL_AMOUNT = 100;
 
 /** 坐标校验单一真相（工具层与 REST 层共用） */
 export function validateCoords(

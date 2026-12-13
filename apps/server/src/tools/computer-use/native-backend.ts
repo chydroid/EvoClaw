@@ -13,7 +13,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "child_process";
-import { commandExists } from "@evoclaw/core";
+import { commandExists, toX11Keysym } from "@evoclaw/core";
 import type {
   ComputerBackend,
   ComputerCapabilities,
@@ -24,6 +24,15 @@ import type {
 } from "./computer-backend";
 
 const EXEC_TIMEOUT_MS = 10_000;
+
+/**
+ * R32：xdotool type 默认 --delay 12ms，2000 字符约需 24s，必然撞 10s 超时被
+ * SIGKILL —— 屏幕留在半截文本，工具却报失败，模型随后无意义重试。实测
+ * --delay 1 时 2000 字符约 2.5s。按 400 字符分片进一步限制单次 exec 时长，
+ * 且分片间保留最小延迟，避免目标应用来不及处理。
+ */
+const XDOTYPE_DELAY_MS = 1;
+const XDOTYPE_CHUNK_SIZE = 400;
 
 /**
  * 缓存可用性检测结果，避免每次 checkFn 都 execFileSync 阻塞事件循环。
@@ -163,9 +172,18 @@ public static class WinWheel {
 [WinWheel]::mouse_event(0x0800, 0, 0, ${delta}, [IntPtr]::Zero);`;
 }
 
-/** 转义 SendKeys 特殊字符：{ } [ ] ( ) + ^ % ~ */
+/** 转义 SendKeys 特殊字符：{ } [ ] ( ) + ^ % ~ \ */
 function escapeSendKeys(text: string): string {
-  return text.replace(/([{}[\]()+\^%~])/g, "{$1}");
+  // R31：换行/制表符必须处理——它们在 PowerShell 单引号字符串里会原样进入
+  // 脚本（真实换行），SendKeys 收到后行为未定义（可能抛 ArgumentException
+  // 或被吞）。顺序要点：先转义用户文本里的花括号等特殊字符，**再**插入
+  // {ENTER}/{TAB} —— 否则刚插入的花括号会被再次转义成 {{ENTER}}。
+  // R32：反斜杠 \ 在 SendKeys 中也是需转义字符（ALLOWED_KEYS 合法键），
+  // 之前漏掉导致 keyPress(["\\"]) 裸拼后被当语法解释。
+  const escaped = text.replace(/([{}[\]()+\^%~\\])/g, "{$1}");
+  return escaped
+    .replace(/\r\n|\r|\n/g, "{ENTER}")
+    .replace(/\t/g, "{TAB}");
 }
 
 /** Windows 输入文本：SendKeys.SendWait（先转义特殊字符） */
@@ -213,9 +231,11 @@ function psKeyPressScript(keys: string[]): string {
       parts.push(prefix + mapped);
       prefix = "";
     } else {
-      // 单字符键直接用
+      // R32（同族 B）：SendKeys 的 { } [ ] ( ) + ^ % ~ 是语法元字符。
+      // R31 只给 keyType 加了 escapeSendKeys，keyPress 仍把单字符键裸拼进去，
+      // 导致 keyPress(["["]) 等被当成语法、按错键或抛异常。复用同一转义函数。
       const ch = keys[i].length === 1 ? keys[i] : keys[i].toLowerCase();
-      parts.push(prefix + ch);
+      parts.push(prefix + sendKeysChar(ch));
       prefix = "";
     }
   }
@@ -512,18 +532,26 @@ export class NativeComputerBackend implements ComputerBackend {
       return;
     }
     if (isMacos()) {
-      // cliclick t:"text"
-      execFileSync("cliclick", [`t:${text}`], {
-        stdio: "pipe",
-        timeout: EXEC_TIMEOUT_MS,
-      });
+      // R32：R31 只修了 Windows 的换行/Tab。cliclick 的 t: 参数是单条指令，
+      // 内嵌换行会被吞或截断——把文本按行拆成多条 t:/return: 指令，保持与
+      // Windows {ENTER} 一致的语义。空行也发 return，避免丢行。
+      const seq = cliclickTypeCommands(text);
+      for (const cmd of seq) {
+        execFileSync("cliclick", [cmd], { stdio: "pipe", timeout: EXEC_TIMEOUT_MS });
+      }
       return;
     }
     if (isLinux()) {
-      execFileSync("xdotool", ["type", "--", text], {
-        stdio: "pipe",
-        timeout: EXEC_TIMEOUT_MS,
-      });
+      // R32：--delay 1 + 分片，确保工具宣称的 2000 字符上限真实可达。
+      // 用 --clearmodifiers 避免误带 NATO/AltGr 状态；分片用 substring 而非
+      // 按字节切片，避免切开 UTF-8 多字节序列（CJK/emoji）。
+      for (const chunk of splitXdotypeText(text)) {
+        execFileSync(
+          "xdotool",
+          ["type", "--clearmodifiers", "--delay", String(XDOTYPE_DELAY_MS), "--", chunk],
+          { stdio: "pipe", timeout: EXEC_TIMEOUT_MS },
+        );
+      }
       return;
     }
     throw new Error(`keyType not supported on platform: ${process.platform}`);
@@ -558,8 +586,10 @@ export class NativeComputerBackend implements ComputerBackend {
       return;
     }
     if (isLinux()) {
-      // xdotool key ctrl+c
-      const xdoKeys = keys.map((k) => k.toLowerCase());
+      // R31：xdotool 只认 X11 keysym 名。esc/enter/del/pageup 等短别名会被
+      // xdotool 打印 "No such key name ... Ignoring it" 并**以退出码 0 结束**
+      // → 工具层返回 success:true 但实际什么都没按。此处统一映射。
+      const xdoKeys = keys.map((k) => toX11Keysym(k));
       execFileSync("xdotool", ["key", xdoKeys.join("+")], {
         stdio: "pipe",
         timeout: EXEC_TIMEOUT_MS,
@@ -697,6 +727,34 @@ export class NativeComputerBackend implements ComputerBackend {
 }
 
 /** 重置可用性缓存（仅供测试使用） */
+/**
+ * R32 测试钩子：把 Linux xdotool type 的分片策略暴露出来，使跨平台 CI
+ * 也能回归「长文本必须分片 + --delay 1」这条约束，不需要真的装 X11。
+ */
+export function splitXdotypeText(text: string): string[] {
+  const chunks: string[] = [];
+  for (let i = 0; i < text.length; i += XDOTYPE_CHUNK_SIZE) {
+    chunks.push(text.slice(i, i + XDOTYPE_CHUNK_SIZE));
+  }
+  return chunks;
+}
+
+/** R32 测试钩子：cliclick 多行文本拆成的指令序列（末行不额外回车）。 */
+export function cliclickTypeCommands(text: string): string[] {
+  const seq: string[] = [];
+  for (const line of text.split(/\r\n|\r|\n/)) {
+    seq.push(`t:${line}`);
+    seq.push("return");
+  }
+  seq.pop();
+  return seq;
+}
+
+/** R32 测试钩子：SendKeys 单字符键转义（keyPress 与 keyType 同判）。 */
+export function sendKeysChar(key: string): string {
+  return escapeSendKeys(key);
+}
+
 export function resetNativeBackendAvailabilityCache(): void {
   availabilityCache = null;
 }

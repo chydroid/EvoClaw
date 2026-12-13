@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ServiceRegistry, EventBus, getWorkspaceDir } from "@evoclaw/core";
 import { SSRFProtection } from "@evoclaw/security";
@@ -95,7 +96,9 @@ export class BrowserController {
     } catch {
       return null;
     }
-    if (!filePath || !filePath.startsWith("/")) return null;
+    // R31：用 path.isAbsolute 而非 startsWith("/")——Windows 上 fileURLToPath
+    // 得到 "C:\..."，POSIX 式判断会让本地导航恒失效（功能完全不可用）。
+    if (!filePath || !isAbsolute(filePath)) return null;
     const root = (() => {
       try {
         // 单点真相：与 file_read/shell_exec 同根的 workspace 解析

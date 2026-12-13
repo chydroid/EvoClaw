@@ -105,7 +105,11 @@ function startGateway(opts: Record<string, unknown>): void {
 
   const env: Record<string, string | undefined> = { ...process.env, NO_COLOR: opts.noColor ? "1" : "0", EvoClaw_PORT: String(usedPort) };
 
-  const child = child_process.spawn("node", [SERVER_SCRIPT], {
+  // R31：用 process.execPath 而非裸 "node"（对齐 R30 的 launch.mjs 修复）。
+  // Windows PATH 上可能是 Node 22（ABI127），而 better-sqlite3 按 Node 24
+  // （ABI137）编译 → 加载原生模块时 ABI 崩溃；后台模式 stdio:"ignore"，
+  // 错误不可见，只留一个死 PID。
+  const child = child_process.spawn(process.execPath, [SERVER_SCRIPT], {
     cwd: PROJECT_ROOT,
     env: env as Record<string, string>,
     stdio: opts.foreground ? "inherit" : "ignore",

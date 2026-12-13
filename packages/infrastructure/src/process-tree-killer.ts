@@ -151,11 +151,21 @@ async function getChildPidsPosix(parentPid: number): Promise<number[]> {
 
 /**
  * 通过 ps 命令获取子进程 PID。
+ *
+ * R31：`ps -o pid --ppid <pid> --noheaders` 是 GNU procps 的长选项，
+ * macOS/BSD 的 ps 不认（macOS 上 /proc 分支又被 platform 守卫跳过）→
+ * 子进程枚举恒为空 → shell_exec background 只杀顶层，孙进程成孤儿。
+ * 分平台降级：
+ *   - Linux（无 /proc 时）：GNU 长选项
+ *   - macOS/BSD：`ps -A -o pid=,ppid=` 全量列出后按 ppid 自过滤
  */
 async function getPidsViaPs(parentPid: number): Promise<number[]> {
+  const isBsd = process.platform === "darwin";
+  const args = isBsd
+    ? ["-A", "-o", "pid=,ppid="]
+    : ["-o", "pid", "--ppid", String(parentPid), "--noheaders"];
   return new Promise((resolve) => {
-    // ps -o pid --ppid <parentPid> --noheaders
-    const proc = spawn("ps", ["-o", "pid", "--ppid", String(parentPid), "--noheaders"], {
+    const proc = spawn("ps", args, {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -164,9 +174,22 @@ async function getPidsViaPs(parentPid: number): Promise<number[]> {
     proc.stdout.on("data", (d: Buffer) => { stdout += d.toString(); });
     proc.on("error", () => resolve([]));
     proc.on("close", () => {
-      const pids = stdout.trim().split("\n")
-        .map((s) => parseInt(s.trim(), 10))
-        .filter((n) => !isNaN(n) && isSafeToKill(n));
+      const pids: number[] = [];
+      if (isBsd) {
+        // 每行 "pid ppid"，按 ppid 匹配
+        for (const line of stdout.split("\n")) {
+          const parts = line.trim().split(/\s+/);
+          if (parts.length < 2) continue;
+          const pid = parseInt(parts[0], 10);
+          const ppid = parseInt(parts[1], 10);
+          if (!Number.isNaN(pid) && ppid === parentPid && isSafeToKill(pid)) pids.push(pid);
+        }
+      } else {
+        for (const s of stdout.trim().split("\n")) {
+          const n = parseInt(s.trim(), 10);
+          if (!Number.isNaN(n) && isSafeToKill(n)) pids.push(n);
+        }
+      }
       resolve(pids);
     });
   });

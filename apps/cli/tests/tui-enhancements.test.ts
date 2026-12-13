@@ -38,6 +38,51 @@ describe("TuiRenderer 第二轮", () => {
     }
   });
 
+  it("过程折叠：收口后留一行入口，/process 回放思考与工具留痕", () => {
+    const out = new PassThrough();
+    let text = "";
+    out.on("data", (c) => { text += c.toString(); });
+    const r = new TuiRenderer({ output: out, color: false });
+    r.agentStart();
+    r.status("正在分析");
+    r.agentReasoning("<think>先确认输入格式，再调用工具核验。</think>"); // 默认 preview：流式可见
+    r.toolStart("shell_exec");
+    r.toolResult("shell_exec", true, "ok");
+    r.agentDelta("最终答案");
+    r.agentEnd({ reply: "最终答案" });
+    expect(text).toContain("💭 先确认输入格式，再调用工具核验。"); // 任务中流式可见
+    expect(text).toContain("🧠 执行过程（2 步");
+    expect(text).toContain("先确认输入格式，再调用工具核验。"); // 折叠态一行推理摘要（≤30 字不截断）
+    expect(text).toContain("/process 展开");
+
+    text = "";
+    r.expandProcess();
+    expect(text).toContain("── 执行过程 ──");
+    expect(text).toContain("先确认输入格式，再调用工具核验。");
+    expect(text).toContain("✓ shell_exec");
+    expect(text).toContain("正在分析");
+
+    text = "";
+    r.agentStart();
+    r.expandProcess();
+    expect(text).toContain("本轮暂无过程记录"); // 新一轮重置归档
+  });
+
+  it("/reasoning on 时思考仍归档，不因实时显示丢失", () => {
+    const out = new PassThrough();
+    let text = "";
+    out.on("data", (c) => { text += c.toString(); });
+    const r = new TuiRenderer({ output: out, color: false });
+    r.setReasoningDisplay("on");
+    r.agentStart();
+    r.agentReasoning("<think>实时思考内容</think>");
+    expect(text).toContain("💭 实时思考内容");
+    r.agentEnd({ reply: "" });
+    text = "";
+    r.expandProcess();
+    expect(text).toContain("实时思考内容");
+  });
+
   it("时间戳与专注模式、工具结果逐条留痕", () => {
     const out = new PassThrough();
     let text = "";

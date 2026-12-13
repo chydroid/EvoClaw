@@ -70,7 +70,8 @@ const SLASH_COMMANDS: SlashCommand[] = [
   { name: "bell", usage: "/bell", summary: "切换轮次完成提示音" },
   { name: "edit", aliases: ["compose", "prompt"], usage: "/edit", summary: "用 $EDITOR 编辑多行消息" },
   // ── hermes 对齐新增 ──
-  { name: "reasoning", usage: "/reasoning [on|off]", summary: "切换思考原文显示（默认隐藏）" },
+  { name: "reasoning", usage: "/reasoning [preview|on|off]", summary: "思考显示：preview 有界预览（默认）/ on 全文 / off 隐藏；轮末均折叠" },
+  { name: "process", aliases: ["trace", "expand"], usage: "/process", summary: "展开上一轮的执行过程（思考原文 + 工具/状态留痕）" },
   { name: "usage", usage: "/usage", summary: "上下文用量与最近工具统计" },
   { name: "tools", usage: "/tools [查询]", summary: "列出/搜索已注册工具" },
   { name: "agents", aliases: ["tasks"], usage: "/agents", summary: "列出后台持久任务" },
@@ -119,8 +120,6 @@ export class TuiRepl {
   private contextTokens: number | undefined;
   private contextLimit: number | undefined;
   private liveTimer: NodeJS.Timeout | undefined;
-  /** 推理原文默认隐藏（hermes uiStore showReasoning:false） */
-  private reasoningVisible = false;
   /** 会话标题（/title 设置，服务器持久化的 customName） */
   private sessionTitle: string | undefined;
   private focusMode = false;
@@ -132,7 +131,7 @@ export class TuiRepl {
   /** 忙时斜杠命令直发（hermes should_bypass_active_session），普通消息仍排队 */
   private static readonly BYPASS_BUSY = new Set([
     "help", "h", "?", "quit", "exit", "q", "clear", "cls", "status", "ctx", "context",
-    "model", "stash", "approvals", "queue", "q", "bell", "reasoning", "usage", "tools",
+    "model", "stash", "approvals", "queue", "q", "bell", "reasoning", "process", "trace", "expand", "usage", "tools",
     "agents", "tasks", "compactions", "yolo", "copy", "paste", "history",
     "verbose", "v", "timestamps", "ts", "title", "focus", "palette", "p",
     // /retry 忙时必须立即执行：它自己会把上一条消息排队，而不是把 "/retry" 当消息排队。
@@ -224,7 +223,7 @@ export class TuiRepl {
     this.renderer.sessionHeader({ sessionId: this.sessionId ?? "(none)", agentId: this.agentId, model: this.model, title: this.sessionTitle });
     this.renderer.write(c("gray", "  输入消息发送；!cmd 本地执行；Tab 补全；Ctrl+S 暂存/取回；Ctrl+G 编辑；Ctrl+L 清屏；Ctrl+D 空行退出；Ctrl+K 发送下一条排队消息。\n"));
     this.renderer.write(c("gray", "  Shift+Enter/Ctrl+J 或 \\ 续行；双击 ESC 丢弃草稿；Ctrl+C：清草稿/中断/双击强退；忙时斜杠命令立即执行，普通消息排队。\n"));
-    this.renderer.write(c("gray", "  Ctrl+P 命令面板；/title 命名会话；/verbose 工具进度档位；/timestamps 时间戳。/help 查看全部命令。\n\n"));
+    this.renderer.write(c("gray", "  Ctrl+P 命令面板；/title 命名会话；/verbose 工具进度档位；/process 展开上一轮过程。/help 查看全部命令。\n\n"));
 
     this.rl.on("line", (line) => { void this.onLine(line); });
     this.rl.on("SIGINT", () => { void this.handleInterrupt(); });
@@ -860,10 +859,18 @@ export class TuiRepl {
 
       // ── hermes 对齐新增命令 ──
       case "reasoning": {
-        const mode = args[0]?.toLowerCase();
-        this.reasoningVisible = mode === "on" ? true : mode === "off" ? false : !this.reasoningVisible;
-        this.renderer.setReasoningVisible(this.reasoningVisible);
-        this.renderer.notice(`思考原文显示：${this.reasoningVisible ? "开" : "关"}`, "info");
+        const mode = (args[0]?.toLowerCase() ?? "") as "preview" | "on" | "off" | "";
+        const next = mode === "on" || mode === "off" || mode === "preview"
+          ? mode
+          : ({ on: "off", off: "preview", preview: "on" } as const)[this.renderer.currentReasoningDisplay];
+        this.renderer.setReasoningDisplay(next);
+        this.renderer.notice(`思考显示：${next === "on" ? "全文实时" : next === "preview" ? "有界预览（默认）" : "隐藏（轮末仍可 /process 展开）"}`, "info");
+        break;
+      }
+      case "process":
+      case "trace":
+      case "expand": {
+        this.renderer.expandProcess();
         break;
       }
       case "usage": {

@@ -577,7 +577,12 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
       return await new Promise<Record<string, unknown>>((resolve) => {
         let proc: ReturnType<typeof spawn>;
         try {
-          proc = spawn(bin, [], { env, stdio: ["pipe", "pipe", "pipe"], detached: true });
+          proc = spawn(bin, [], {
+            env,
+            stdio: ["pipe", "pipe", "pipe"],
+            // R31：detached 仅在 POSIX 有意义（Windows 上会新建独立控制台）。
+            detached: process.platform !== "win32",
+          });
         } catch (err) {
           resolve({ success: false, error: `Failed to launch Browser Use CLI: ${err instanceof Error ? err.message : String(err)}` });
           return;
@@ -586,7 +591,19 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
         let stderr = "";
         const timer = setTimeout(() => {
           // 杀整个进程组（对齐 Hermes _run_cli_killing_process_group：grandchild 会持有管道）
-          try { process.kill(-(proc.pid ?? 0), "SIGKILL"); } catch { /* 进程可能已退出 */ }
+          // R31：Windows 上 process.kill(-pid) 抛 ERR_OUT_OF_RANGE 且被静默吞掉
+          // → 只杀顶层 CLI，Python/浏览器子进程成孤儿持续占资源。
+          // Windows 改用 taskkill /T /F 终止整棵树。
+          if (process.platform === "win32") {
+            try {
+              spawn("taskkill", ["/T", "/F", "/PID", String(proc.pid ?? 0)], {
+                stdio: "ignore",
+                windowsHide: true,
+              });
+            } catch { /* 进程可能已退出 */ }
+          } else {
+            try { process.kill(-(proc.pid ?? 0), "SIGKILL"); } catch { /* 进程可能已退出 */ }
+          }
           resolve({ success: false, error: `browser_exec timed out after ${timeout}s. Retry with a larger timeout_s (max 900), or split the work into several calls.` });
         }, timeout * 1000);
         timer.unref?.();

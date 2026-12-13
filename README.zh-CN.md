@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/pnpm-10.33.2-blue?style=flat-square" alt="pnpm" />
   <img src="https://img.shields.io/badge/typescript-5.x-3178c6?style=flat-square" alt="TypeScript" />
   <img src="https://img.shields.io/badge/version-0.93.1-orange?style=flat-square" alt="Version" />
-  <img src="https://img.shields.io/badge/tests-9100%2B-brightgreen?style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/badge/tests-9171%2B-brightgreen?style=flat-square" alt="Tests" />
   <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License" />
 </p>
 
@@ -32,11 +32,12 @@ EvoClaw 是一个**年轻**项目。它没有 [OpenClaw](https://github.com/open
 
 | 维度 | EvoClaw | 成熟助手（OpenClaw / Hermes） | 典型 Agent SDK |
 |---|---|---|---|
-| **交付契约** | 任务原文里的必交产物（字节数、断言数、冻结夹具）在回合结束前被确定性核验 | 成熟 Agent 也有验证门，但通常表达为通用 stop/verify 钩子 | 验证器得自己写 |
-| **提示词缓存纪律** | 历史只追加；提醒/纠偏走瞬态消息；稳定断点；action 复用工具压小 tools 载荷 | 成熟 Agent 同样重视，各有各的策略 | 通常交给集成方 |
+| **交付契约** | 任务原文里的必交产物（字节数、断言数、冻结夹具）在回合结束前被确定性核验；回执与实际工具结果对账 | 成熟 Agent 也有验证门，但通常表达为通用 stop/verify 钩子 | 验证器得自己写 |
+| **提示词缓存纪律** | 历史只追加；提醒/纠偏走瞬态消息；稳定断点、尾部/frozen 前置段、工具链粘性；action 复用工具压小 tools 载荷 | 成熟 Agent 同样重视，各有各的策略 | 通常交给集成方 |
+| **电脑操作** | 单一 `computer_use` 工具配能力矩阵、doctor 诊断、确定性护栏与截图验证阶梯 —— Windows/macOS/Linux 原生后端，可选 robotjs/nut.js | 桌面控制常见但平台碎片化、诊断薄弱 | 很少内置 |
 | **自我进化** | 内置进化引擎、学习日志、技能账本与回滚 —— Agent 能改进自己的技能 | 多靠 profile / skills / 外部工具配置 | 不在范围内 |
 | **接入面** | Web UI（可安装 PWA）、行式流式 CLI TUI、MCP 桥、REST/WebSocket、11 种聊天渠道 | 渠道与插件生态更广；桌面/终端客户端形态各异 | 通常只有一种 API |
-| **部署** | 单个自托管 Node.js 服务，本地状态在 `data/`，无托管控制面 | 常见更大技术栈或云连接服务 | 需要嵌入的库 |
+| **部署** | 单个自托管 Node.js 服务，本地状态在 `data/`，无托管控制面；Windows/macOS/Linux 同一启动器 | 常见更大技术栈或云连接服务 | 需要嵌入的库 |
 | **社区** | 早期、规模小、贡献容易影响方向 | 大社区、文档与插件丰富 | 因项目而异 |
 
 **什么时候该选别的**：需要生产级多租户 SaaS、商业支持、最大的插件市场，或 Python 优先的生态。
@@ -173,8 +174,9 @@ pnpm test        # 经 scripts/vitest-runner.mjs 跑 vitest
 |---|---|
 | 对话 | 多提供商、流式、上下文压缩、MoA 多模型委员会、模型故障转移 + 凭证池轮转 |
 | 任务执行 | 可跨重启的后台持久任务、检查点、预算感知收尾、循环/重复调用检测、子 Agent 委派 |
-| 交付核验 | 从任务原文抽取必交产物契约、字节数/断言数门槛、冻结输入快照→归档→还原、如实收尾 footer |
+| 交付核验 | 从任务原文抽取必交产物契约、字节数/断言数门槛、冻结输入快照→归档→还原、回执↔声称对账、如实收尾 footer |
 | 完成汇报 | 多步任务的收尾必答「改了什么 / 验证过什么 / 还剩什么」，事实取自真实执行记录；只回「任务已完成」这类空洞标签不算汇报 |
+| 电脑操作 | Windows / macOS / Linux 原生后端，外加可选 robotjs / nut.js；统一按键白/黑名单、X11 keysym 映射、SendKeys 转义、显示类型识别（X11/Wayland）、截图验证阶梯、REST 与工具层同判 |
 | 技能 | 11 个内置 + 26 个可选技能、市场安装/搜索、安全扫描、SkillCurator 生命周期（内容寻址账本 + 回滚） |
 | 工具 | 60 个核心工具，多数以 action 复用；可选 Playwright 浏览器、Office 文档、媒体（TTS/STT/图像/视频）、桌面控制、工具搜索 |
 | 渠道 | 微信、微博、飞书、钉钉、QQ、Telegram、WhatsApp、Discord、Slack、Matrix，外加 REST、WebSocket、MCP、A2A、ACP/IDE |
@@ -241,7 +243,11 @@ text_to_speech  audio_to_text  image_generate  video  vision_analyze
 ```
 
 `computer_use` 只在有桌面后端（native / nut.js / robotjs）时出现 —— 它由 `checkFn`
-门控，无头服务器永远不会暴露它。
+门控，无头服务器永远不会暴露它。原生后端保持零新增依赖：Windows 用
+PowerShell/.NET + `user32`，macOS 用 `screencapture` + `cliclick`，Linux 用
+`xdotool` + `scrot` + `wmctrl`。core 共享层统一按键白/黑名单与坐标、资源上限；
+截图验证用诊断阶梯区分「画面无变化」和「截图不可用」；REST 端点与 Agent 工具路径
+共用同一套校验规则。
 走 MCP 桥时，`shell_exec`、`execute_code`、`file_write`、`file_delete`、`video`
 会被额外屏蔽；这些请走 Web UI 或 CLI 的 Agent 通道。
 
@@ -379,7 +385,7 @@ EvoClaw/
 ```bash
 pnpm build        # typecheck/test 之前必须先跑
 pnpm typecheck
-pnpm test         # 9100+ 个测试
+pnpm test         # 9171+ 个测试
 pnpm test:watch
 pnpm lint         # eslint flat config（仓库存在既有的历史告警）
 ```

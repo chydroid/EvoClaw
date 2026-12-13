@@ -136,6 +136,10 @@ const PROVIDER_DEFAULTS: Record<string, { smtpHost: string; smtpPort: number; im
 // 延迟计算加密密钥：避免模块加载时 dotenv 未就绪导致密钥为空
 function getEncryptionKey(): Buffer {
   const raw = process.env.EvoClaw_EMAIL_KEY || "";
+  // 若密钥为 hex 字符串（如 64 位 hex），先解码为字节再截取，避免直接取 UTF-8 字节导致密钥错误
+  if (/^[0-9a-fA-F]+$/.test(raw) && raw.length % 2 === 0) {
+    return Buffer.from(raw, "hex").subarray(0, 32);
+  }
   return Buffer.from(raw, "utf-8").subarray(0, 32);
 }
 

@@ -1,6 +1,7 @@
 import * as path from "path";
 import * as fs from "fs";
 import * as crypto from "crypto";
+import { StringDecoder } from "string_decoder";
 import { spawn, spawnSync } from "child_process";
 import { getCurrentToolCallContext, type AgentModelExecutor } from "@evoclaw/agent";
 import { getWorkspaceDir, resolvePosixShell } from "@evoclaw/core";
@@ -1005,6 +1006,12 @@ export function registerShellMediaTools(
           detached: process.platform !== "win32",
         });
 
+        // R32（同族 B）：R31 只在 execute_code 路径用了 StringDecoder，主路径
+        // 仍逐 chunk data.toString() —— 多字节 CJK/emoji 跨 chunk 边界会被拆成
+        // 非法 UTF-8 → 替换字符，腐蚀模型看到的输出。每流一个 decoder，
+        // close 时 end() flush 残尾。
+        const stdoutDecoder = new StringDecoder("utf-8");
+        const stderrDecoder = new StringDecoder("utf-8");
         let stdout = "";
         let stderr = "";
         let lastProgressTime = Date.now();
@@ -1012,7 +1019,7 @@ export function registerShellMediaTools(
         const PROGRESS_INTERVAL = 30000; // 30s
 
         child.stdout?.on("data", (data: Buffer) => {
-          const chunk = data.toString();
+          const chunk = stdoutDecoder.write(data);
           stdout += chunk;
           if (stdout.length > 5 * 1024 * 1024) { // 5MB limit
             try { child.stdout?.destroy(); } catch {}
@@ -1030,7 +1037,7 @@ export function registerShellMediaTools(
         });
 
         child.stderr?.on("data", (data: Buffer) => {
-          stderr += data.toString();
+          stderr += stderrDecoder.write(data);
           if (stderr.length > 5 * 1024 * 1024) {
             try { child.stderr?.destroy(); } catch {}
           }
@@ -1071,6 +1078,11 @@ export function registerShellMediaTools(
           if (!resolved) {
             resolved = true;
             clearTimeout(timer);
+            // R32：flush 跨 chunk 残留的不完整 UTF-8 序列。
+            const outTail = stdoutDecoder.end();
+            if (outTail) stdout += outTail;
+            const errTail = stderrDecoder.end();
+            if (errTail) stderr += errTail;
             // ── 解析 PIPESTATUS 标记行（POSIX 包装路径才有）并从输出中剥除 ──
             // 模型不该看到 __EVO_PS__ 行——它是账本侧的元数据，不是命令输出。
             let displayStdout = stdout;
@@ -1896,8 +1908,13 @@ export function registerShellMediaTools(
             if (capturedStdout.length < MAX_CAPTURE) capturedStdout += msg.__evoclaw_log.join(" ") + "\n";
           }
         };
+        // R31（hermes UTF-8 跨 chunk 解码族）：按 chunk 各自 toString("utf-8")
+        // 会把被 TCP/管道切成两半的 CJK 字符变成两个替换字符，line 判定与
+        // 工具结果都被腐蚀。每流一个 StringDecoder，在 close 时 flush 残尾。
+        const stdoutDecoder = new StringDecoder("utf-8");
+        const stderrDecoder = new StringDecoder("utf-8");
         const handleStdout = (chunk: Buffer): void => {
-          stdoutBuf += chunk.toString("utf-8");
+          stdoutBuf += stdoutDecoder.write(chunk);
           let nl: number;
           while ((nl = stdoutBuf.indexOf("\n")) >= 0) {
             const line = stdoutBuf.slice(0, nl);
@@ -1906,7 +1923,7 @@ export function registerShellMediaTools(
           }
         };
         const handleStderr = (chunk: Buffer): void => {
-          for (const rawLine of chunk.toString("utf-8").split("\n")) {
+          for (const rawLine of stderrDecoder.write(chunk).split("\n")) {
             if (rawLine.startsWith("__EVOCRAW_RESULT:")) continue; // 宿主侧消费，不进捕获
             if (stderr.length < MAX_CAPTURE) stderr += rawLine + "\n";
           }
@@ -1915,7 +1932,21 @@ export function registerShellMediaTools(
         child.stderr?.on("data", handleStderr);
 
         const closeInfo = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
-          child.on("close", (code, signal) => resolve({ code, signal }));
+          child.on("close", (code, signal) => {
+            // R31：flush 解码器残尾（末 chunk 可能是半个多字节字符）
+            const tailOut = stdoutDecoder.end();
+            if (tailOut) {
+              stdoutBuf += tailOut;
+              while (stdoutBuf.includes("\n")) {
+                const line = stdoutBuf.slice(0, stdoutBuf.indexOf("\n"));
+                stdoutBuf = stdoutBuf.slice(stdoutBuf.indexOf("\n") + 1);
+                processStdoutLine(line);
+              }
+            }
+            const tailErr = stderrDecoder.end();
+            if (tailErr && stderr.length < MAX_CAPTURE) stderr += tailErr;
+            resolve({ code, signal });
+          });
           child.on("error", (err) => {
             stderr += `spawn error: ${err.message}\n`;
             resolve({ code: -1, signal: null });

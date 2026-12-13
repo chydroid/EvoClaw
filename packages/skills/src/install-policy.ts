@@ -1,6 +1,7 @@
 import { randomUUID } from "crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
-import { dirname, join } from "path";
+import { existsSync, readFileSync } from "fs";
+
+import { atomicWriteFileSync } from "@evoclaw/core";
 
 export interface InstallRule {
   id: string;
@@ -198,9 +199,9 @@ export class InstallPolicyManager {
   persistPolicies(): void {
     if (!this.policyPath) return;
     try {
-      const dir = dirname(this.policyPath);
-      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-      writeFileSync(this.policyPath, JSON.stringify(Array.from(this.policies.values()), null, 2));
+      // R31：原子写入（temp + fsync + rename）——策略含安装安全白/黑名单，
+      // 裸 writeFileSync 崩溃时截断 = 护栏全丢；atomicWriteFileSync 自带 mkdir。
+      atomicWriteFileSync(this.policyPath, JSON.stringify(Array.from(this.policies.values()), null, 2));
     } catch (err) {
       console.debug(`[InstallPolicyManager] persist failed: ${err instanceof Error ? err.message : String(err)}`);
     }

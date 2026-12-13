@@ -120,6 +120,10 @@ describe("process_manage", () => {
     const out = (await tool.handler({ action: "wait", session_id: session.id, timeout: 1 })) as Record<string, any>;
     expect(out.status).toBe("exited");
     expect(out.exitCode).toBe(7);
+    // R32：实测等待秒数必须远小于请求秒数（进程早已退出），不能再报满额 1s。
+    expect(out.waitedSeconds).toBeGreaterThanOrEqual(0);
+    expect(out.waitedSeconds).toBeLessThan(1);
+    expect(out.requestedTimeoutSeconds).toBe(1);
     // wait 退出路径必须消费完成通知（未消费时这里会是 1）
     expect(registry.drainNotifications()).toHaveLength(0);
   });

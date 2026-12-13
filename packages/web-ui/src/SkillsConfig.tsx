@@ -1238,7 +1238,19 @@ export default function SkillsConfig() {
       if (data.updates && typeof data.updates === "object") {
         setUpdateInfo(data.updates);
         const updateCount = Object.values(data.updates).filter((u: unknown) => (u as { updateAvailable: boolean }).updateAvailable).length;
-        setMessage({ type: updateCount > 0 ? "warning" : "success", text: updateCount > 0 ? t("skills.updates_found", "发现 {0} 个技能有可用更新").replace("{0}", String(updateCount)) : t("skills.all_up_to_date", "所有技能均为最新版本") });
+        // R32（对标 hermes 586b5efc1bb）：unchecked 是「不知道」，不是「已是最新」。
+        // 只有 unchecked 为空时才允许宣称全量最新，否则一律 warning。
+        const uncheckedCount = Array.isArray(data.unchecked) ? data.unchecked.length : 0;
+        let text: string;
+        if (uncheckedCount > 0) {
+          text = t("skills.updates_unchecked", "已检查的技能中 {0} 个有更新，另有 {1} 个未能检查（远端不可达），状态未知")
+            .replace("{0}", String(updateCount)).replace("{1}", String(uncheckedCount));
+        } else {
+          text = updateCount > 0
+            ? t("skills.updates_found", "发现 {0} 个技能有可用更新").replace("{0}", String(updateCount))
+            : t("skills.all_up_to_date", "所有技能均为最新版本");
+        }
+        setMessage({ type: updateCount > 0 || uncheckedCount > 0 ? "warning" : "success", text });
       }
       await loadSkills();
     } catch {

@@ -3,6 +3,7 @@ import { describe, it, expect, afterEach } from "vitest";
 import {
   computerUseDoctor, detectDisplayKind, detectPlatformKind, detectWsl,
   resetPosixShellCache, resolvePosixShell, validateKeySequence,
+  BLOCKED_COMBOS, toX11Keysym,
 } from "./computer-use";
 
 describe("computerUseDoctor 平台诊断矩阵", () => {
@@ -128,5 +129,40 @@ describe("validateKeySequence 共享判定", () => {
   it("拒绝危险组合（归一化排序后匹配）", () => {
     expect(validateKeySequence(["alt", "f4"]).ok).toBe(false);
     expect(validateKeySequence(["CTRL", "ALT", "DELETE"]).ok).toBe(false);
+  });
+});
+
+// ── R31：按键别名绕过 / 黑名单死条目 / X11 keysym 映射 ──
+describe("R31 按键护栏与跨平台键名", () => {
+  it("别名形式仍然命中危险组合黑名单（control/command/meta/option）", () => {
+    expect(validateKeySequence(["control", "alt", "delete"]).ok).toBe(false);
+    expect(validateKeySequence(["command", "option", "esc"]).ok).toBe(false);
+    expect(validateKeySequence(["cmd", "alt", "esc"]).ok).toBe(false); // R30 死条目
+    expect(validateKeySequence(["alt", "ctrl", "del"]).ok).toBe(false);
+    expect(validateKeySequence(["meta", "l"]).ok).toBe(false);
+  });
+
+  it("黑名单每条都能被自身书写顺序命中（无死条目）", () => {
+    // BLOCKED_COMBOS 经 normalizeCombo 构建，逐条反喂自身必须被拒。
+    for (const combo of BLOCKED_COMBOS) {
+      expect(validateKeySequence(combo.split("+")).ok, `combo ${combo} 应被拒绝`).toBe(false);
+    }
+  });
+
+  it("非危险组合仍放行", () => {
+    expect(validateKeySequence(["ctrl", "c"]).ok).toBe(true);
+    expect(validateKeySequence(["alt", "tab"]).ok).toBe(true);
+  });
+
+  it("xdotool 短别名映射到有效 X11 keysym", () => {
+    expect(toX11Keysym("esc")).toBe("Escape");
+    expect(toX11Keysym("ENTER")).toBe("Return");
+    expect(toX11Keysym("del")).toBe("Delete");
+    expect(toX11Keysym("pageup")).toBe("Prior");
+    expect(toX11Keysym("pagedown")).toBe("Next");
+    expect(toX11Keysym(",")).toBe("comma");
+    expect(toX11Keysym("'")).toBe("apostrophe");
+    expect(toX11Keysym("a")).toBe("a");
+    expect(toX11Keysym("f5")).toBe("f5");
   });
 });

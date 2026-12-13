@@ -2956,33 +2956,52 @@ export class SkillManager {
     return { valid: errors.length === 0, errors, warnings };
   }
 
-  async checkUpdates(): Promise<Array<{ skillId: string; skillName: string; currentVersion: string; latestVersion: string }>> {
+  /**
+   * 检查技能更新。R32（对标 hermes 586b5efc1bb「未经检查绝不称 up-to-date」）：
+   * 旧实现把 searchRemote 的失败静默吞掉，远端不可达时返回空 updates，上层据此
+   * 宣称「所有技能均为最新版本」——把 unknown 误折叠成 up-to-date。现在把配额
+   * 三态化：updates（确认落后）/ upToDate（确认已最新）/ unchecked（未能检查），
+   * 上层只能按实际检查过的集合发言。
+   */
+  async checkUpdates(): Promise<{
+    updates: Array<{ skillId: string; skillName: string; currentVersion: string; latestVersion: string }>;
+    upToDate: string[];
+    unchecked: string[];
+  }> {
     const updates: Array<{ skillId: string; skillName: string; currentVersion: string; latestVersion: string }> = [];
+    const upToDate: string[] = [];
+    const unchecked: string[] = [];
     const skills = Array.from(this.skills.values());
 
     for (const skill of skills) {
       try {
         const remoteResult = await this.registry.searchRemote({ keyword: skill.name, limit: 1 });
         const remoteEntry = remoteResult.entries.find(e => e.name === skill.name);
-        if (remoteEntry && remoteEntry.version !== skill.version) {
-          const comparison = this.compareVersions(remoteEntry.version, skill.version);
-          if (comparison > 0) {
-            updates.push({
-              skillId: skill.id,
-              skillName: skill.name,
-              currentVersion: skill.version,
-              latestVersion: remoteEntry.version,
-            });
-            skill.latestVersion = remoteEntry.version;
-            skill.updateAvailable = true;
-          }
+        if (!remoteEntry) {
+          // 远端有响应但没有此技能条目：无法判断版本，不能算检查通过。
+          unchecked.push(skill.id);
+          continue;
+        }
+        const comparison = this.compareVersions(remoteEntry.version, skill.version);
+        if (comparison > 0) {
+          updates.push({
+            skillId: skill.id,
+            skillName: skill.name,
+            currentVersion: skill.version,
+            latestVersion: remoteEntry.version,
+          });
+          skill.latestVersion = remoteEntry.version;
+          skill.updateAvailable = true;
+        } else {
+          upToDate.push(skill.id);
         }
       } catch {
-        // Remote registry unavailable for this skill
+        // 远端注册表不可用——明确记录为「未能检查」，不再静默折叠成最新。
+        unchecked.push(skill.id);
       }
     }
 
-    return updates;
+    return { updates, upToDate, unchecked };
   }
 
   async upgradeSkill(skillId: string): Promise<{ success: boolean; message: string; newVersion?: string }> {
