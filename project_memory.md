@@ -19,6 +19,14 @@
 - 启动服务器：`chcp 65001 > $null; node --max-old-space-size=4096 --env-file=.env apps/server/dist/index.js`（Windows）。
 - 本机 npm 全局代理已于 2026-07-08 永久清除（原指向未运行的 127.0.0.1:31180/31181），registry 切换为 https://registry.npmmirror.com。
 
+
+- **Hermes 对齐 R33（2026-12-13，跨平台路径/进程/诊断）**：
+  - **跨平台路径守卫**（`packages/infrastructure/src/file-path-guard.ts`，对标 hermes bfcb1820ac4）：`checkRelativePathSafety` 拒绝 Windows 保留设备名/非法字符/尾点尾空格/NFC 不一致/超长路径段；`checkRelativePathTree` 查大小写冲突与文件-目录冲突但允许共享目录。接入 `apps/server/src/tools/file-tools.ts::resolveToolPath()` 全部 7 个调用点，返回明确 `Path not portable across platforms` 错误而非静默解析。新增 7 例 + 1 例文件工具回归。
+  - **EPIPE 管道错误治本**（`process-registry.ts`，对标 hermes pm/client.py 759a620fb99）：register 时给 stdin/stdout/stderr 挂 error 监听（仅 `typeof pipe?.on === "function"` 时），错误码记入 `stopNote`；`writeStdin` 读 stopNote 前缀统一返回 false，同步写异常也落 stopNote。避免简化的 mock pipe 对象（process-tools.test.ts 12 例）触发 `pipe.on is not a function` 崩溃。测试用 `EventEmitter` 承载管道语义，需 `as EventEmitter & { write... }` 交叉类型（纯断言对象会丢 `emit` 方法）。
+  - **Vitest 卡死诊断**（`scripts/vitest-runner.mjs`）：`EVOCLAW_TEST_WATCHDOG_MS`（默认 0 禁用）定时 `process.report.writeReport()` 写含 JS 栈的诊断报告，对标 hermes pytest faulthandler_timeout；`unref` 不阻止自然退出。
+  - **Bootstrap/控制脚本**：`setup.sh` + `setup.ps1`（Node>=20 检查 / pnpm→corepack→npm fallback 引导 / frozen lockfile fallback / `.env` 密钥生成 / build / hooks），`evoclaw.sh` + `evoclaw.ps1`（start/stop/restart/status/logs/tui/cli/update/remove，bash 版用 lsof/fuser/ss 端口检测防 launcher 孤儿）。README 双语改为脚本化 quick start。PowerShell 脚本本地无 pwsh 未做语法校验。
+  - 验证：build→typecheck→test 全绿（9183 passed / 14 skipped / 476 files）。**未提交**。注意：全量 runner 曾出现 `TEST_EXIT=0` 但输出含 `1 failed`（process-tools），必须 grep `Failed Tests`/`FAIL` 文本，不能只看退出码。
+
 ## 经验教训
 - **缺陷归族方法论（2026-11-29，v33–v36 四轮压测复盘沉淀，最高优先级）**：新缺陷出现时**先归族、再取启发式**，不要从零推理。四轮压测的全部根因收敛为**七族**，每族有已验证的治本公式，命中族别即套用：
   - **F1 表漂移**：同一分类/措辞/规则表存在多份拷贝，必然内容漂移、双路径判不一致。治本＝**唯一真相表 + 其余站点派生 + 跨模块同判门禁测试**（逐条断言两条路径同判，防再次漂移）+ 能用类型系统强制时强制（`Record<Reason,string>` 漏文案即 typecheck 失败）。语义确实不同的表**不合并**，但必须注释 + 正反用例钉死边界。
@@ -294,6 +302,14 @@
   - **附带数据修复**：`data/LEARNINGS.md` 历史 43 条标题的 emoji 前缀堆叠（最多 129 个 🟡）已按修复后解析器口径就地归一（备份 `/tmp/LEARNINGS.md.bak`），后续「加载→落盘」不再堆积。进化管线修好后，`resolveEntry` 会在后续周期经相似错误关联等路径逐步把 43 条学习条目解决，「已解决/解决率」随之脱离 0%。
   - **可观测面接线（同批）**：`/api/evolution/dashboard` 的 mappedCycles 补 `rejectionReason` 字段；WebUI `EvolutionDashboard.tsx` cycles 表格 + 概览时间线在 rejected 行展示原因（截断+title 全文）。线上服务重启（pid 143711→145297）后 API 实测：触发一个 manual 周期，de86c5c7 被 semantic 门禁拒绝，`rejectionReason` 完整带出「constraint gate rejected all 2 candidate(s): semantic: Semantic similarity 0.00」——候选描述是 requirement-miner 的占位句（"Low success rate detected…"），拒绝是**门禁正确行为**而非误杀；此前 40/42 周期的空 reason 问题已治。
   - 全量 `pnpm test` 8900 绿（439 文件，含 evolution 包 100/100 + docx/pptx/xlsx 套件回归）。`data/LEARNINGS.md` 已就地归一 43 条标题（备份 `/tmp/LEARNINGS.md.bak`）；**未提交**，等用户确认。
+
+
+- **Hermes 对齐 R33（2026-12-13，跨平台路径/进程/诊断）**：
+  - **跨平台路径守卫**（`packages/infrastructure/src/file-path-guard.ts`，对标 hermes bfcb1820ac4）：`checkRelativePathSafety` 拒绝 Windows 保留设备名/非法字符/尾点尾空格/NFC 不一致/超长路径段；`checkRelativePathTree` 查大小写冲突与文件-目录冲突但允许共享目录。接入 `apps/server/src/tools/file-tools.ts::resolveToolPath()` 全部 7 个调用点，返回明确 `Path not portable across platforms` 错误而非静默解析。新增 7 例 + 1 例文件工具回归。
+  - **EPIPE 管道错误治本**（`process-registry.ts`，对标 hermes pm/client.py 759a620fb99）：register 时给 stdin/stdout/stderr 挂 error 监听（仅 `typeof pipe?.on === "function"` 时），错误码记入 `stopNote`；`writeStdin` 读 stopNote 前缀统一返回 false，同步写异常也落 stopNote。避免简化的 mock pipe 对象（process-tools.test.ts 12 例）触发 `pipe.on is not a function` 崩溃。测试用 `EventEmitter` 承载管道语义，需 `as EventEmitter & { write... }` 交叉类型（纯断言对象会丢 `emit` 方法）。
+  - **Vitest 卡死诊断**（`scripts/vitest-runner.mjs`）：`EVOCLAW_TEST_WATCHDOG_MS`（默认 0 禁用）定时 `process.report.writeReport()` 写含 JS 栈的诊断报告，对标 hermes pytest faulthandler_timeout；`unref` 不阻止自然退出。
+  - **Bootstrap/控制脚本**：`setup.sh` + `setup.ps1`（Node>=20 检查 / pnpm→corepack→npm fallback 引导 / frozen lockfile fallback / `.env` 密钥生成 / build / hooks），`evoclaw.sh` + `evoclaw.ps1`（start/stop/restart/status/logs/tui/cli/update/remove，bash 版用 lsof/fuser/ss 端口检测防 launcher 孤儿）。README 双语改为脚本化 quick start。PowerShell 脚本本地无 pwsh 未做语法校验。
+  - 验证：build→typecheck→test 全绿（9183 passed / 14 skipped / 476 files）。**未提交**。注意：全量 runner 曾出现 `TEST_EXIT=0` 但输出含 `1 failed`（process-tools），必须 grep `Failed Tests`/`FAIL` 文本，不能只看退出码。
 
 ## 经验教训
 - 可观测性/分析页修复（2026-12-09）：① /api/health 无 metrics 字段致 Analytics HTTP 卡片永久空态 → gateway 挂 observability.getHealthReport().metrics（totalRequests/errorRate/p50/p90/p99/activeSessions）；② i18n key 冲突 analytics.unavailable 被系统与 HTTP 两卡共用 → 新增 analytics.http_unavailable(_desc)；③ 代币→词元（zh i18n 7 键 + AnalyticsPage fallback/注释）；④ Spans tab React #31 崩溃：后端 RecordedSpan status={code} 对象 / kind=数字 与前端 TracingSpan 字符串契约不符 → gateway normalizeWebSpans 归一（code 0/1/2→unset/ok/error，OTel SpanKind 1-5→名称，durationMs→duration），三个 tracing 端点统一过归一化；⑤ 追踪页会话 ID 不可辨：startTrace 附 sessionTitle（SessionManager.loadSessionMeta）+ messageExcerpt（≤50字），TraceRow 显示；⑥ 缺 observability.tab.spans i18n 键已补；⑦ 进化引擎 completed 周期闭环钩子 resolveLearningEntriesForCompletedCycle（failureLogs 前缀/targetSkill/triggerEvent 匹配，≤5 条）。8901 tests 绿，服务已重启（127.0.0.1:27789）。未提交，等用户确认。

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import {
   ProcessRegistry,
   processRegistry,
@@ -613,5 +614,27 @@ describe("process-registry", () => {
       await new Promise((r) => setTimeout(r, 80));
       expect(store.load() ?? "").toContain(s.id);
     });
+  });
+});
+
+describe("R33: 管道 EPIPE 不崩溃（对齐 Hermes pm/client.py 759a620fb99）", () => {
+  it("stdin 异步 error 被吞掉并记入 stopNote，writeStdin 统一返回 false", () => {
+    const reg = new ProcessRegistry();
+    // 用 EventEmitter 承载管道语义（write/destroyed/end 由 writeStdin 读取）
+    const stdin = new EventEmitter() as EventEmitter & {
+      write(data: string): boolean;
+      destroyed: boolean;
+      end(): void;
+    };
+    stdin.write = () => true;
+    stdin.destroyed = false;
+    stdin.end = () => {};
+    const proc = { pid: 12345, stdin, stdout: null, stderr: null } as unknown as ChildProcess;
+    const s = reg.register({ command: "worker", process: proc, pid: 12345 });
+    // 模拟工作进程在请求写完前死亡：stdout/stdin 触发 EPIPE
+    stdin.emit("error", Object.assign(new Error("broken pipe"), { code: "EPIPE" }));
+    expect(reg.writeStdin(s.id, "x")).toBe(false);
+    expect(reg.getStopNote(s.id)).toContain("EPIPE");
+    reg.dispose();
   });
 });

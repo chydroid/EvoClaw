@@ -1,6 +1,8 @@
 export { MessageQueue } from "./message-queue";
 export { ProcessManager } from "./process-manager";
 export { FileSystemManager, atomicWriteFile, atomicReplace, CrossProcessLock } from "./filesystem-manager";
+export { checkRelativePathSafety, checkRelativePathTree } from "./file-path-guard";
+export type { PathCheckResult } from "./file-path-guard";
 export { Logger } from "./logger";
 export type { LogLevel, FileLoggingOptions } from "./logger";
 export { OpenAITTSProvider, createDefaultTTSProvider, splitTextIntoFragments, TTSPlaybackRegistry } from "./tts-stream";

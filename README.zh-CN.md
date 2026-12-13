@@ -65,51 +65,75 @@ REST/WebSocket 网关、MCP 桥和 React Web UI。
 ### 环境要求
 
 - **Node.js** >= 20 —— CI 覆盖 Node 22 与 24，推荐 24
-- **pnpm** 10.33.2（由 `packageManager` 字段固定；pnpm >= 9 亦可）
+- **pnpm 或 npm 二选一** —— `setup.sh` / `setup.ps1` 会自动探测 pnpm
+  （直接调用 → `corepack pnpm` → `npm install -g pnpm@10`），缺失时自动装好。
+  仓库使用 pnpm 的 `workspace:*` 协议，npm 单独无法安装工作区，脚本已替你处理。
 
-### 1. 安装
+### 1. 安装（一条命令）
+
+macOS / Linux / WSL / Git Bash：
 
 ```bash
 git clone https://github.com/chydroid/EvoClaw.git
 cd EvoClaw
-
-pnpm install                 # 安装工作区依赖
-cp .env.example .env         # 下一步再编辑
-pnpm build                   # 每个包 tsc + Web UI 的 vite build
+./setup.sh                # 装依赖 + 生成 .env（随机令牌/密钥）+ 构建
 ```
 
-### 2. 启动前先设置令牌和 JWT 密钥
+Windows PowerShell：
 
-```bash
-# 生成两个独立的随机值（macOS / Linux / Windows 通用）：
-node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
-node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```powershell
+git clone https://github.com/chydroid/EvoClaw.git
+cd EvoClaw
+.\setup.ps1               # 同样的步骤，PowerShell 版
 ```
 
-写进 `.env`：
+两个脚本都是幂等的，**不会覆盖已有的 `.env`**。脚本会生成两个独立的随机值并写入
+安全的第一跑配置：
 
 ```dotenv
 EvoClaw_HOST=127.0.0.1          # 仅本机可访问 —— 第一次运行最安全
 EvoClaw_PORT=27788              # 注意大小写混写；EVOCLAW_PORT 不会被读取
-WEB_UI_TOKEN=<第一个随机值>
-JWT_SECRET=<第二个随机值>
+WEB_UI_TOKEN=<随机值>           # 由 setup 生成
+JWT_SECRET=<随机值>             # 由 setup 生成
 ```
 
-> 仅在可信机器上才把 `WEB_UI_TOKEN` 留空：此时大部分 `/api/*` 路由不需要令牌。
-> `JWT_SECRET` 至少 16 字符；模板里的占位值仅供开发。`.env` 不要提交到 git。
+> 仅在可信机器上才把 `WEB_UI_TOKEN` 留空。`JWT_SECRET` 至少 16 字符；`.env` 不要提交到 git。
+> 想手动配置？参见 `.env.example`，或运行 `./setup.sh --check` 只体检环境、不改任何东西。
 
-### 3. 启动并登录
+### 2. 启动并登录
 
 ```bash
-pnpm start                   # 跨平台启动器（Windows 会自动 chcp 65001）
+./evoclaw.sh start        # macOS / Linux / WSL / Git Bash —— 后台启动 + 健康检查
 ```
 
-打开 **http://127.0.0.1:27788**，把 `WEB_UI_TOKEN` 的值粘贴进登录框并回车。
-UI 会把它写进 cookie（`web_ui_token`，24 小时）。API 调用请带
-`Cookie: web_ui_token=<令牌>`；CLI 会从环境变量或 `.env` 自动读取 `WEB_UI_TOKEN`。
+```powershell
+.\evoclaw.ps1 start       # Windows —— 行为一致
+```
 
-> `pnpm start` 与 `pnpm cli` 都走 `scripts/launch.mjs`，因此 Windows / Linux / macOS
-> 用同一条命令即可。`start:unix` / `start:win` 作为别名保留。
+打开 **http://127.0.0.1:27788**（或你的 `.env` 里 `EvoClaw_PORT` 指定的端口），
+把 `.env` 中 `WEB_UI_TOKEN` 的值粘贴进登录框并回车。UI 会把它写进 cookie
+（`web_ui_token`，24 小时）。API 调用请带 `Cookie: web_ui_token=<令牌>`；
+CLI 会从环境变量或 `.env` 自动读取 `WEB_UI_TOKEN`。
+
+日常操作（两个平台动词一致）：
+
+| 操作 | Bash | PowerShell |
+|---|---|---|
+| 启动 | `./evoclaw.sh start` | `.\evoclaw.ps1 start` |
+| 停止 | `./evoclaw.sh stop` | `.\evoclaw.ps1 stop` |
+| 重启 | `./evoclaw.sh restart` | `.\evoclaw.ps1 restart` |
+| 状态 / 健康检查 | `./evoclaw.sh status` | `.\evoclaw.ps1 status` |
+| 终端 TUI | `./evoclaw.sh tui` | `.\evoclaw.ps1 tui` |
+| CLI 命令 | `./evoclaw.sh cli --help` | `.\evoclaw.ps1 cli --help` |
+| 跟踪日志 | `./evoclaw.sh logs` | `.\evoclaw.ps1 logs` |
+| 更新（拉取 + 重建） | `./evoclaw.sh update` | `.\evoclaw.ps1 update` |
+| 删除（停止 + 清理数据/依赖） | `./evoclaw.sh remove` | `.\evoclaw.ps1 remove` |
+
+`remove` 会停服务并删除 `node_modules`、`dist/` 与 `data/`，但保留源码与 `.env` ——
+彻底卸载请手动删除整个目录。
+
+> 底层 `start`/`cli` 仍走 `scripts/launch.mjs`，所以 `pnpm start` /
+> `pnpm cli tui` 也照常可用。脚本只是补上了自动发现、后台进程管理与基于端口的健康检查。
 
 ### 4. 配置第一个模型
 

@@ -18,6 +18,7 @@ import type { PermissionManager, PermissionRelay } from "@evoclaw/security";
 import { getActiveSecurityPolicy, decideFileAccess, checkPseudoFilesystemWriteTarget } from "@evoclaw/security";
 import type { ErrorRecoveryManager } from "@evoclaw/security";
 import type { FileSystemManager } from "@evoclaw/infrastructure";
+import { checkRelativePathSafety } from "@evoclaw/infrastructure";
 
 /** Validate that a resolved path stays within the allowed base directory.
  *  Prevents path traversal attacks (e.g. `../../etc/passwd`).
@@ -143,7 +144,15 @@ export function resolveToolPath(
   workspaceBase: string | undefined,
   filePath: string,
   opts: { write?: boolean } = {},
-): { resolved: string; forFs: string; display: string } {
+): { resolved: string; forFs: string; display: string; safetyError?: string } {
+  // R33（Hermes bfcb1820ac4 同族）：相对路径先过跨平台可移植性判据。
+  // Windows 保留设备名（CON/NUL/COM1…）与非法字符在 Linux 上看似合法，
+  // 到 Windows 上会指向设备或静默失败；错误在此signed，由 preflight 统一拒绝。
+  let safetyError: string | undefined;
+  if (filePath && !path.isAbsolute(filePath)) {
+    const chk = checkRelativePathSafety(filePath);
+    if (!chk.ok) safetyError = `Path not portable across platforms: ${chk.reason}`;
+  }
   // 相对路径基准判定（值与 resolveWorkspaceBase 一致）。
   const isInsideWorkspace = (p: string): boolean => {
     if (!workspaceBase) return false;
@@ -190,7 +199,15 @@ export function resolveToolPath(
   // 换算成 fsBase 相对路径（统一用正斜杠），供 FileSystemManager 解析
   const rel = path.relative(fsBase, resolved);
   const forFs = rel && !rel.startsWith("..") ? rel.split(path.sep).join("/") : resolved;
-  return { resolved, forFs, display: effective };
+  return { resolved, forFs, display: effective, safetyError };
+}
+
+/**
+ * R33：把 resolveToolPath 的跨平台安全错误转成工具结果。
+ * 统一在 preflight 之前判，任何文件/目录工具都不必各自记得检查。
+ */
+function portablePathError(safetyError: string | undefined): { success: false; error: string } | undefined {
+  return safetyError ? { success: false, error: safetyError } : undefined;
 }
 
 /**
@@ -416,7 +433,9 @@ export function registerFileTools(
     const filePath = String(params.path || "");
     const content = String(params.content ?? "");
     const overwrite = params.overwrite === true;
-    const { resolved: resolvedPath, forFs: fsPath, display } = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true });
+    const { resolved: resolvedPath, forFs: fsPath, display, safetyError } = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true });
+    const portableErr = portablePathError(safetyError);
+    if (portableErr) return portableErr;
     const pf = preflight(resolvedPath, fsBase, true);
     if (!pf.ok) return { success: false, error: pf.error };
     const sessionId = currentSessionId();
@@ -532,7 +551,9 @@ export function registerFileTools(
     if (guard) return guard;
     const filePath = String(params.path || "");
     const content = String(params.content ?? "");
-    const { resolved: resolvedPath, forFs: fsPath, display } = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true });
+    const { resolved: resolvedPath, forFs: fsPath, display, safetyError } = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true });
+    const portableErr = portablePathError(safetyError);
+    if (portableErr) return portableErr;
     const pf = preflight(resolvedPath, fsBase, true);
     if (!pf.ok) return { success: false, error: pf.error };
     if (pf.needsConfirm) {
@@ -602,7 +623,9 @@ export function registerFileTools(
     if (newString === undefined) {
       return { success: false, error: "action=edit 需要 new_string（替换文本；删除内容请传空字符串）" };
     }
-    const { resolved: resolvedPath, forFs: fsPath, display } = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true });
+    const { resolved: resolvedPath, forFs: fsPath, display, safetyError } = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true });
+    const portableErr = portablePathError(safetyError);
+    if (portableErr) return portableErr;
     const pf = preflight(resolvedPath, fsBase, true);
     if (!pf.ok) return { success: false, error: pf.error };
     const sessionId = currentSessionId();
@@ -786,7 +809,8 @@ export function registerFileTools(
       let action: string;
       if (rawAction === "" || rawAction.toLowerCase() === "auto") {
         const filePath = String(params.path || "");
-        const { resolved } = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath);
+        const { resolved, safetyError } = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath);
+        if (safetyError) return { success: false, error: safetyError };
         action = fs.existsSync(resolved) ? "modify" : "create";
       } else {
         action = (/^[a-z_]+/i.exec(rawAction)?.[0] ?? "").toLowerCase();
@@ -809,7 +833,9 @@ export function registerFileTools(
     },
     async (params: Record<string, unknown>) => {
       const filePath = String(params.path || "");
-      const { resolved: resolvedPath, forFs: fsPath, display } = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true });
+      const { resolved: resolvedPath, forFs: fsPath, display, safetyError } = resolveToolPath(fsBase, resolveWorkspaceBase(), filePath, { write: true });
+      const portableErr = portablePathError(safetyError);
+      if (portableErr) return portableErr;
       const pf = preflight(resolvedPath, fsBase, true);
       if (!pf.ok) return { success: false, error: pf.error };
       if (pf.needsConfirm) {
@@ -858,7 +884,9 @@ export function registerFileTools(
     },
     async (params: Record<string, unknown>) => {
       const filePath = String(params.path || "");
-      const { resolved: resolvedPath, forFs: fsPath, display } = resolveToolPath(fsBase, resolveWorkspaceBase(),filePath);
+      const { resolved: resolvedPath, forFs: fsPath, display, safetyError } = resolveToolPath(fsBase, resolveWorkspaceBase(),filePath);
+      const portableErr = portablePathError(safetyError);
+      if (portableErr) return portableErr;
       const pf = preflight(resolvedPath, fsBase, false);
       if (!pf.ok) return { success: false, error: pf.error };
       const sessionId = currentSessionId();
@@ -1009,7 +1037,9 @@ export function registerFileTools(
     },
     async (params: Record<string, unknown>) => {
       const dirPath = String(params.path || ".");
-      const { resolved: resolvedPath, forFs: fsDir } = resolveToolPath(fsBase, resolveWorkspaceBase(),dirPath);
+      const { resolved: resolvedPath, forFs: fsDir, safetyError } = resolveToolPath(fsBase, resolveWorkspaceBase(),dirPath);
+      const portableErr = portablePathError(safetyError);
+      if (portableErr) return portableErr;
       const pf = preflight(resolvedPath, fsBase, false);
       if (!pf.ok) return { success: false, error: pf.error };
       // ★ 2026-11-26（v33 complex-report-probe 实证）：模型常在「创建目录之前」

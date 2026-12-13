@@ -104,7 +104,28 @@ process.env.TEMP = runTmpDir;
 const cliArgv = ["vitest", "run", ...process.argv.slice(2)];
 const { filter, options } = parseCLI(cliArgv);
 
+// ── 卡死取证（R33，对标 Hermes 543c5c16876 faulthandler_timeout）──
+// 背景：CI 上一批测试被外层 SIGKILL 后全部标记 CRASHED，没有任何线程栈，
+// 30 分钟复现尝试全绿。Hermes 用 pytest faulthandler_timeout=240 在硬超时前
+// 打印栈。Node 没有等价开关，这里用 process.report.writeReport() 取而代之：
+// 每 240 秒若本轮仍在跑，写出含全部 JS 栈的诊断报告到 runTmpDir，并打印路径。
+// 默认 0（关闭）可通过 EVOCLAW_TEST_WATCHDOG_MS 覆盖；CI 建议在流水线环境变量设 240000。
+const watchdogMs = Number(process.env.EVOCLAW_TEST_WATCHDOG_MS || "0");
+let watchdog;
+if (Number.isFinite(watchdogMs) && watchdogMs > 0) {
+  watchdog = setInterval(() => {
+    try {
+      const report = process.report.writeReport(join(runTmpDir, `hang-${Date.now()}.json`));
+      process.stderr.write(`\n[watchdog] 本轮已运行超过 ${watchdogMs / 1000}s，诊断报告（含 JS 栈）：${report}\n`);
+    } catch (err) {
+      process.stderr.write(`[watchdog] 诊断报告写入失败：${String(err)}\n`);
+    }
+  }, watchdogMs);
+  watchdog.unref();
+}
+
 const vitest = await startVitest("test", filter, options);
+if (watchdog) clearInterval(watchdog);
 
 // 运行结束时不删除本次 run 目录：删除动作本体是存活 worker fetch 竞态之源
 // （历史教训见上方清理说明）。此目录会在下一次测试启动时被「开始前清理」回收，

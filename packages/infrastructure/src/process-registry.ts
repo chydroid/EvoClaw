@@ -249,6 +249,23 @@ export class ProcessRegistry {
     this.pruneIfNeeded();
 
     this.running.set(id, session);
+    // R33（对齐 Hermes pm/client.py 759a620fb99）：工作进程在请求写完前就死掉时，
+    // stdin.write() 会异步 emit EPIPE error —— 没有监听器会变成未捕获异常，
+    // 一次后台任务失败就能拖垮整个网关。这里统一给三个管道挂 no-op error 监听，
+    // 并把错误记入 stopNote；写侧 writeStdin 已有同步 try/catch，两侧收口后
+    // 「进程早死」只表现为一次普通的失败返回，而不是进程崩溃。
+    if (session.process) {
+      for (const pipe of [session.process.stdin, session.process.stdout, session.process.stderr]) {
+        // 测试里 ChildProcess 常用简化 stub（只有 write/end，没有 EventEmitter），
+        // 运行时的真实管道一定有 on；用 typeof 守卫兼顾两者。
+        if (typeof pipe?.on === "function") {
+          pipe.on("error", (err: NodeJS.ErrnoException) => {
+            const detail = err?.code ?? err?.message ?? String(err);
+            session.stopNote = `pipe error: ${detail}`;
+          });
+        }
+      }
+    }
     if (session.watchPatterns.length > 0) {
       this.watchState.set(id, {
         lastEmitAt: 0,
@@ -388,10 +405,14 @@ export class ProcessRegistry {
   writeStdin(sessionId: string, data: string): boolean {
     const session = this.running.get(sessionId) ?? this.finished.get(sessionId);
     if (!session || session.exited || !session.process?.stdin || session.process.stdin.destroyed) return false;
+    // R33：异步 EPIPE 已由 register() 的 error 监听记入 stopNote；这里同步返回
+    // 失败，调用方拿到统一的 false（而不是有时 false、有时进程崩溃）。
+    if (session.stopNote.startsWith("pipe error:")) return false;
     try {
       session.process.stdin.write(data);
       return true;
     } catch {
+      session.stopNote = "pipe error: sync write failed";
       return false;
     }
   }

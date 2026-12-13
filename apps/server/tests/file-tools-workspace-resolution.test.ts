@@ -467,3 +467,20 @@ describe("resolveToolPath × 写入不重定向（v37 回归）", () => {
     expect(resolveToolPath(fsBase, workspace, declared, { write: true }).resolved).toBe(declared);
   });
 });
+
+describe("resolveToolPath × 跨平台可移植路径（R33，对齐 Hermes bfcb1820ac4）", () => {
+  it("Windows 保留设备名/非法字符返回 safetyError（不静默解析）", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "evoclaw-r33-path-"));
+    const fsBase = tmp;
+    const workspace = path.join(tmp, "data", "workspace");
+    try {
+      for (const p of ["CON.md", "nul", "com1.txt", "a/b?c", "a\\b"]) {
+        const r = resolveToolPath(fsBase, workspace, p);
+        expect(r.safetyError, p).toMatch(/not portable/i);
+      }
+      expect(resolveToolPath(fsBase, workspace, "docs/note.md").safetyError).toBeUndefined();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
