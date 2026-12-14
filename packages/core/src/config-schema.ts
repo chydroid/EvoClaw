@@ -147,8 +147,26 @@ function validateField(value: unknown, field: SchemaField, path: string): string
  * 使 agent 侧 resolveLlmRequestTimeoutMs 的 reasoning floor 被绕过——thinking
  * 模型 TTFB 40~80s 触发超时→熔断风暴。所有配置生产端统一用该常量，
  * floor 只抬默认值、不覆盖用户显式配置（reasoning-timeouts.ts 契约）。
+ *
+ * ★ R34（hermes 对齐）：旧默认 300s（5 分钟）对齐 hermes 1800s（30 分钟）基线；
+ *   thinking 模型复杂任务单次请求 >5 分钟并非罕见，撞默认超时 → failover/熔断
+ *   空转。显式配置仍优先；reasoning floor 机制不变。
  */
-export const DEFAULT_LLM_REQUEST_TIMEOUT_MS = 300_000;
+export const DEFAULT_LLM_REQUEST_TIMEOUT_MS = 1_800_000;
+
+/**
+ * 单轮工具循环轮次默认值（R34 hermes 对齐）。
+ * hermes 的 agent.max_turns 默认无上限（因硬轮次上限导致静默截断），
+ * EvoClaw 保留有限上限作为循环失控兜底，但显著提高默认值/上限，
+ * 并支持 env 覆盖（EVOCLAW_MAX_TOOL_ROUNDS / _CAP）。
+ */
+export function resolveEnvInt(name: string, fallback: number, min: number, max: number): number {
+  if (typeof process === "undefined" || !process.env) return fallback;
+  const raw = Number.parseInt(String(process.env[name] ?? ""), 10);
+  return Number.isFinite(raw) && raw >= min && raw <= max ? raw : fallback;
+}
+export const DEFAULT_BASE_MAX_TOOL_ROUNDS = resolveEnvInt("EVOCLAW_MAX_TOOL_ROUNDS", 25, 1, 1000);
+export const DEFAULT_MAX_TOOL_ROUNDS_CAP = resolveEnvInt("EVOCLAW_MAX_TOOL_ROUNDS_CAP", 120, 1, 2000);
 
 const LLM_PROVIDER_SCHEMA: SchemaDefinition = {
   id: { type: "string", required: true, description: "Provider unique identifier" },
@@ -162,7 +180,7 @@ const LLM_PROVIDER_SCHEMA: SchemaDefinition = {
   maxTokens: { type: "number", default: 40960, min: 8192, max: 512000 },
   temperature: { type: "number", default: 0.7, min: 0, max: 2 },
   // 上限须容纳 reasoning floor（deepseek-r1 等 600s），否则 UI 无法显式配置推理模型
-  timeout: { type: "number", default: DEFAULT_LLM_REQUEST_TIMEOUT_MS, min: 1000, max: 1_260_000 },
+  timeout: { type: "number", default: DEFAULT_LLM_REQUEST_TIMEOUT_MS, min: 1000, max: 3_600_000 },
 };
 
 const AGENT_SCHEMA: SchemaDefinition = {
@@ -183,6 +201,10 @@ const AGENT_SCHEMA: SchemaDefinition = {
     description: "Context window override in tokens (0 = auto-detect from active model)",
   },
   maxHistoryTurns: { type: "number", default: 20, min: 1, max: 100 },
+  // 单轮工具循环轮次：base 为短任务默认值，cap 为动态升级后的硬上限。
+  // 默认 25/120（R34 放大；hermes 默认无上限，这里保留有限值兜底循环失控）。
+  maxToolRounds: { type: "number", default: DEFAULT_BASE_MAX_TOOL_ROUNDS, min: 1, max: 2000 },
+  maxToolRoundsCap: { type: "number", default: DEFAULT_MAX_TOOL_ROUNDS_CAP, min: 1, max: 2000 },
   autoCompaction: { type: "boolean", default: true },
   // 空闲触发压缩阈值（秒）。0 = 关闭（默认）。对齐 hermes compression.idle_compact_after_seconds。
   idleCompactAfterSeconds: { type: "number", default: 0, min: 0 },

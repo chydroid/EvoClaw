@@ -7,7 +7,7 @@
  */
 
 import type { ServiceRegistry, PersonaConfig } from "@evoclaw/core";
-import { Semaphore, buildChatCompletionsUrl, buildAnthropicMessagesUrl, resolveRegisteredToolName, applyImpliedToolAction, atomicWriteFileSync } from "@evoclaw/core";
+import { Semaphore, buildChatCompletionsUrl, buildAnthropicMessagesUrl, resolveRegisteredToolName, applyImpliedToolAction, atomicWriteFileSync, DEFAULT_LLM_REQUEST_TIMEOUT_MS, DEFAULT_BASE_MAX_TOOL_ROUNDS, DEFAULT_MAX_TOOL_ROUNDS_CAP } from "@evoclaw/core";
 import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
@@ -4609,8 +4609,8 @@ export function traceSnapshot(
 /**
  * LLM 请求超时解析（v32 压测缺陷修复）：
  * - 显式配置（含 0=无超时）原样尊重；
- * - 未配置时默认 300s（thinking 模型首响应实测可达 40~80s，旧的 60s 默认
- *   把 magpie/dots3 等 provider 打成 65s 超时 + 熔断冷却的分钟级空转循环）；
+ * - 未配置时默认 1800s（R34 对齐 hermes HERMES_API_TIMEOUT=1800s；随着任务
+ *   复杂度提升，长推理单次请求超过 5 分钟已不罕见）；
  * - 已知推理模型（o1/qwen3/deepseek-r1/claude-opus-4 等）再叠加
  *   reasoning-timeouts 的下限（对标 hermes reasoning_timeouts.py：floor 只抬
  *   默认值、不覆盖显式配置；非推理模型无影响）。
@@ -4620,7 +4620,7 @@ export function resolveLlmRequestTimeoutMs(provider: ProviderConfig): number {
   if (provider.timeout != null) return provider.timeout;
   const floorSec = getReasoningStaleTimeoutFloor(provider.model);
   const reasoningFloorMs = floorSec !== null ? floorSec * 1000 : 0;
-  return Math.max(300_000, reasoningFloorMs);
+  return Math.max(DEFAULT_LLM_REQUEST_TIMEOUT_MS, reasoningFloorMs);
 }
 
 export async function callLLMOnce(
@@ -5211,8 +5211,12 @@ export async function tryCallLLM(
   //   已修）停在 16 轮；修复后 limit=25 + 退款扩到 30 轮仍在第 30 轮被迫总结，
   //   3 个必交产物未写。40 轮 × 实测 ≤90K/轮 ≈ 3.6M，与 TOKEN_BUDGET 同口径。
   //   循环安全仍靠 MAX_AUTO_CONTINUE=3 + overlapRatio>0.7 守卫兜底，勿删。
-  const BASE_MAX_TOOL_ROUNDS = 10;
-  const MAX_TOOL_ROUNDS_CAP = 40;
+  // ★ R34（hermes 对齐）：hermes agent.max_turns 默认无上限（硬轮次上限导致
+  //   静默中途截断），这里保留有限上限作为循环失控兜底，但把默认值/硬上限
+  //   提高到 25/120，并支持 env 覆盖（EVOCLAW_MAX_TOOL_ROUNDS / _CAP）。
+  //   动态升级（+20/+40）与退款延期仍生效；token 预算与循环检测器仍在。
+  const BASE_MAX_TOOL_ROUNDS = DEFAULT_BASE_MAX_TOOL_ROUNDS;
+  const MAX_TOOL_ROUNDS_CAP = Math.max(DEFAULT_MAX_TOOL_ROUNDS_CAP, DEFAULT_BASE_MAX_TOOL_ROUNDS);
   const MAX_CONSECUTIVE_ERRORS = 3;
   // 自动续跑上限：检测到「该继续却停下来问人」时，最多自动回灌多少轮。
   // 上限存在的意义是兜底：万一模型每轮都重复同样的停顿话术，不能无限循环。
@@ -7137,7 +7141,9 @@ if (deps.contextPruningManager && !prunerNoop) {
         //   （T8: 1.36M/29 轮，T10: 932K/约 10 轮，T3: 1.86M 触发强制总结）。
         //   轮次 cap=40 时必须同口径：40 × 90K = 3.6M，否则 token 预算会先于
         //   轮次上限触发强制总结。安全网仍是轮次上限 + 循环检测器。
-        const TOKEN_BUDGET = 3600000;
+        // ★ R34：轮次 cap 由 40 提至 120，token 预算按同口径 120×90K≈10.8M 放大；
+        //   循环检测器/轮次上限仍是主安全网，预算是兜底硬顶。
+        const TOKEN_BUDGET = Math.max(10_800_000, MAX_TOOL_ROUNDS_CAP * 90_000);
         if (totalTokensUsed > TOKEN_BUDGET * 0.5 && totalTokensUsed <= TOKEN_BUDGET * 0.5 + result.tokensUsed) {
           process.stderr.write(`[AgentModelExecutor] Token budget 50% reached: ${totalTokensUsed}/${TOKEN_BUDGET} for session "${sessionId}"\n`);
           pendingTransient.push({ role: "user", content: PromptRegistry.getInstance().format("token_budget.warning_50", {}) });
@@ -10457,7 +10463,7 @@ if (deps.contextPruningManager && !prunerNoop) {
         checkpointStore.failExecution(sessionId, err instanceof Error ? err.message : String(err));
       }
       if (err instanceof DOMException && err.name === "AbortError") {
-        process.stderr.write(`[AgentModelExecutor] LLM provider "${provider.name}" (model: ${provider.model}) timed out after ${provider.timeout || 300000}ms\n`);
+        process.stderr.write(`[AgentModelExecutor] LLM provider "${provider.name}" (model: ${provider.model}) timed out after ${provider.timeout || DEFAULT_LLM_REQUEST_TIMEOUT_MS}ms\n`);
       } else if (err instanceof Error) {
         process.stderr.write(`[AgentModelExecutor] LLM provider "${provider.name}" (model: ${provider.model}) error: ${err.message}\n`);
         process.stderr.write(`[AgentModelExecutor] Error stack: ${err.stack?.slice(0, 500)}\n`);

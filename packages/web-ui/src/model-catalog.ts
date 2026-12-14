@@ -6,9 +6,9 @@
  * LLM 请求默认超时（毫秒）。与 core 的 DEFAULT_LLM_REQUEST_TIMEOUT_MS 同值——
  * web-ui 不依赖 @evoclaw/core（纯前端包），故在此复制常量并用注释锁定同步关系。
  * 旧值 60000 会以「显式配置」写入后端，绕过 reasoning floor，导致 thinking
- * 模型超时/熔断风暴（v32 T1 教训）。
+ * 模型超时/熔断风暴（v32 T1 教训）。R34 随 core 提至 1800000（hermes 基线 1800s）。
  */
-export const DEFAULT_LLM_REQUEST_TIMEOUT_MS = 300_000;
+export const DEFAULT_LLM_REQUEST_TIMEOUT_MS = 1_800_000;
 
 export interface ModelInfo {
   id: string;

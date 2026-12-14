@@ -3768,16 +3768,16 @@ describe("llm-caller > resolveLlmRequestTimeoutMs（v32 T1 压测：thinking 模
   // thinking 模型首响应实测 40~80s → 65s 硬超时反复触发 → 熔断冷却 30s →
   // 整轮任务分钟级空转（v32 T1 实测 450s，其中大部分是 3 次超时 + 2 次冷却）。
   const base = { name: "p", provider: "openai", model: "gpt-x", enabled: true, order: 0 };
-  it("未配置 timeout 的非推理模型 → 默认 300s", () => {
-    expect(resolveLlmRequestTimeoutMs({ ...base } as never)).toBe(300_000);
+  it("未配置 timeout 的非推理模型 → 默认 1800s（R34 对齐 hermes）", () => {
+    expect(resolveLlmRequestTimeoutMs({ ...base } as never)).toBe(1_800_000);
   });
   it("显式配置（含 0=无超时）原样尊重", () => {
     expect(resolveLlmRequestTimeoutMs({ ...base, timeout: 60_000 } as never)).toBe(60_000);
     expect(resolveLlmRequestTimeoutMs({ ...base, timeout: 0 } as never)).toBe(0);
   });
   it("已知推理模型未配置 timeout 时应用 floor（只抬默认、不压显式配置）", () => {
-    // deepseek-r1 floor 600s > 默认 300s
-    expect(resolveLlmRequestTimeoutMs({ ...base, model: "openai/deepseek-r1" } as never)).toBe(600_000);
+    // 默认 1800s 已高于 600s floor；显式低值仍原样尊重
+    expect(resolveLlmRequestTimeoutMs({ ...base, model: "openai/deepseek-r1" } as never)).toBe(1_800_000);
     // 显式配置低于 floor 时尊重显式（floor 语义：只抬默认值）
     expect(resolveLlmRequestTimeoutMs({ ...base, model: "openai/deepseek-r1", timeout: 90_000 } as never)).toBe(90_000);
   });
