@@ -2,10 +2,13 @@
 // 通过导出的纯策略钩子验证：Linux 长文本分片（默认 delay 12ms 会在 10s
 // 内只输入半截）、macOS 换行/Tab 指令拆分、Windows SendKeys 单字符键转义。
 import { describe, it, expect } from "vitest";
+import { ALLOWED_KEYS } from "@evoclaw/core";
 import {
   cliclickTypeCommands,
+  macosKeyCode,
   sendKeysChar,
   splitXdotypeText,
+  windowsSendKeys,
 } from "../src/tools/computer-use/native-backend";
 
 describe("R32 文本输入跨平台可靠性", () => {
@@ -40,5 +43,33 @@ describe("R32 文本输入跨平台可靠性", () => {
     expect(sendKeysChar("a")).toBe("a");
     expect(sendKeysChar("\n")).toBe("{ENTER}");
     expect(sendKeysChar("\t")).toBe("{TAB}");
+  });
+});
+
+describe("R35 macOS 按键覆盖（白名单三平台同判，2026-12-14 回归）", () => {
+  it("core ALLOWED_KEYS 的每个键都有 cliclick 映射，不再抛 Unsupported key", () => {
+    const unmapped = [...ALLOWED_KEYS].filter((key) => macosKeyCode(key) === null);
+    expect(unmapped).toEqual([]);
+  });
+
+  it("别名与功能键归一到 cliclick 命名", () => {
+    expect(macosKeyCode("control")).toBe("ctrl");
+    expect(macosKeyCode("option")).toBe("alt");
+    expect(macosKeyCode("command")).toBe("cmd");
+    expect(macosKeyCode("pgup")).toBe("page_up");
+    expect(macosKeyCode("F12")).toBe("f12");
+  });
+
+  it("白名单外的键仍被拒绝（不借别名绕过护栏）", () => {
+    expect(macosKeyCode("sysrq")).toBeNull();
+    expect(macosKeyCode("ctrl+alt+delete")).toBeNull();
+  });
+
+  it("Windows 功能键与 win 别名不能退化成裸文本", () => {
+    expect(windowsSendKeys("f1")).toBe("{F1}");
+    expect(windowsSendKeys("F12")).toBe("{F12}");
+    expect(windowsSendKeys("meta")).toBe("{LWIN}");
+    expect(windowsSendKeys("super")).toBe("{LWIN}");
+    expect(windowsSendKeys("a")).toBe("a");
   });
 });

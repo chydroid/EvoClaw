@@ -13,7 +13,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "child_process";
-import { commandExists, toX11Keysym } from "@evoclaw/core";
+import { ALLOWED_KEYS, commandExists, toX11Keysym } from "@evoclaw/core";
 import type {
   ComputerBackend,
   ComputerCapabilities,
@@ -216,6 +216,13 @@ const KEY_SENDKEYS_MAP: Record<string, string> = {
   space: " ",
   win: "{LWIN}",
   cmd: "{LWIN}",
+  meta: "{LWIN}",
+  super: "{LWIN}",
+  // R35：f1…f12 在白名单里，但 SendKeys 不认裸 "f1"（会当文本输入）。
+  // 与 macOS/Linux 同口径，显式映射到 SendKeys 功能键语法。
+  f1: "{F1}", f2: "{F2}", f3: "{F3}", f4: "{F4}",
+  f5: "{F5}", f6: "{F6}", f7: "{F7}", f8: "{F8}",
+  f9: "{F9}", f10: "{F10}", f11: "{F11}", f12: "{F12}",
 };
 
 /** Windows 按组合键：ctrl/shift/alt 作为前缀修饰键，最后一个键为普通键 */
@@ -271,14 +278,28 @@ if ($p -and $p.MainWindowHandle -ne 0) {
 }
 
 // ── cliclick 按键映射 (macOS) ──
-/** 按键名 → cliclick 按键代码 */
+/**
+ * 按键名 → cliclick 按键代码。
+ *
+ * R35（2026-12-14）：此前只覆盖部分命名键，而 core 的 ALLOWED_KEYS 接受
+ * control/option/command/pgup/f1…/标点等写法——它们在 Windows/Linux 能按键，
+ * macOS 却在 keyPress 里抛 `Unsupported key`。同一个白名单在三平台行为必须一致：
+ * 别名归一到 cliclick 命名，功能键/标点用 cliclick 的字面键名。
+ */
 function cliclickKeyCode(key: string): string | null {
   const k = key.toLowerCase();
   const map: Record<string, string> = {
+    // 修饰键别名（与 core KEY_ALIASES 同口径）
     ctrl: "ctrl",
+    control: "ctrl",
     shift: "shift",
     alt: "alt",
+    option: "alt",
     cmd: "cmd",
+    command: "cmd",
+    win: "cmd",
+    meta: "cmd",
+    super: "cmd",
     enter: "return",
     return: "return",
     esc: "esc",
@@ -295,9 +316,15 @@ function cliclickKeyCode(key: string): string | null {
     end: "end",
     pageup: "page_up",
     pagedown: "page_down",
+    pgup: "page_up",
+    pgdn: "page_down",
     space: "space",
   };
-  return map[k] ?? (key.length === 1 ? k : null);
+  if (map[k]) return map[k];
+  // 功能键：cliclick 用 f1…f12；字母/数字/标点走字面键名（与单字符键同判）。
+  if (/^f([1-9]|1[0-2])$/.test(k)) return k;
+  if (key.length === 1 && ALLOWED_KEYS.has(k)) return k;
+  return null;
 }
 
 // ── 后端实现 ──
@@ -753,6 +780,19 @@ export function cliclickTypeCommands(text: string): string[] {
 /** R32 测试钩子：SendKeys 单字符键转义（keyPress 与 keyType 同判）。 */
 export function sendKeysChar(key: string): string {
   return escapeSendKeys(key);
+}
+
+/** R35 测试钩子：core 白名单里的每个键在 macOS 都必须有 cliclick 映射。 */
+export function macosKeyCode(key: string): string | null {
+  return cliclickKeyCode(key);
+}
+
+/** R35 测试钩子：Windows SendKeys 映射（含功能键/别名，不能退化成裸文本）。 */
+export function windowsSendKeys(key: string): string {
+  const k = key.toLowerCase();
+  if (KEY_SENDKEYS_MAP[k]) return KEY_SENDKEYS_MAP[k];
+  // 与 psKeyPressScript 同判：单字符保持原样转义，多字符（如 F13）按小写处理。
+  return sendKeysChar(key.length === 1 ? key : k);
 }
 
 export function resetNativeBackendAvailabilityCache(): void {

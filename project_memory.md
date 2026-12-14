@@ -28,6 +28,10 @@
   - 验证：`pnpm build→pnpm typecheck→pnpm test` 全绿（9194 passed / 14 skipped / 478 files）；改动文件 lint 仅 2 条**既有** unused-var 警告。**未提交**。
   - **教训：安全/可移植性判据必须区分动作语义（只读查询 vs 写入/发送）**：同一条「看起来危险」的字符规则放在错误语义层会把合法默认入参判罪（`.` 结尾点、多行换行、缺省账户）；修复时保留语义层破坏性判据，避免一刀切放行。
 
+- **R35 按键白名单三平台同判（2026-12-14）**：core `ALLOWED_KEYS` 接受的按键，三平台后端必须同判——此前 macOS `cliclickKeyCode` 只覆盖部分命名键（`control/option/command/pgup/f1…/标点` 全抛 `Unsupported key`），Windows `psKeyPressScript` 把 `f1…f12`/`meta`/`super` 当裸文本发送（SendKeys 实为 `{F1}`/`{LWIN}`）。修复：macOS 补齐别名归一 + 功能键 + 标点字面键名；Windows `KEY_SENDKEYS_MAP` 补 F1–F12 与 win 别名；导出 `macosKeyCode()`/`windowsSendKeys()` 纯钩子，新增「白名单每个键都有映射 + 别名归一 + 白名单外仍拒绝」跨平台 CI 回归（本机无 Mac 也能验证）。全量 9198 passed / 14 skipped。**未提交**。
+  - 取证：hermes 不自带键映射（外部 cua-driver 封装），故按 cliclick/SendKeys 自身命名约定与 core 白名单推导，不照抄。
+  - gap 调研台账要点：`nouse/docs-archive/hermes-alignment-round30.md:59-61`（Wayland 原生 grim/wtype/ydotool、剪贴板/应用枚举、64+ LOW 路径项缓做）、`round31.md:58-64`（输入目标 sticky guard、大文件分片回读、截图 dedup、远端设备 OS、PID 复用锁缓做）、`round32.md:57-63`（多屏/HiDPI 坐标统一、Windows CJK 输入回退、suspect 会话、owned-spawn、PID 锁、keys 逗号分隔 API 变更、护栏 fail-open 缓做），本地 hermes 源 `/home/chy/projects/hermes-latest`（浅克隆）。
+
 - **Hermes 对齐 R33（2026-12-13，跨平台路径/进程/诊断）**：
   - **跨平台路径守卫**（`packages/infrastructure/src/file-path-guard.ts`，对标 hermes bfcb1820ac4）：`checkRelativePathSafety` 拒绝 Windows 保留设备名/非法字符/尾点尾空格/NFC 不一致/超长路径段；`checkRelativePathTree` 查大小写冲突与文件-目录冲突但允许共享目录。接入 `apps/server/src/tools/file-tools.ts::resolveToolPath()` 全部 7 个调用点，返回明确 `Path not portable across platforms` 错误而非静默解析。新增 7 例 + 1 例文件工具回归。
   - **EPIPE 管道错误治本**（`process-registry.ts`，对标 hermes pm/client.py 759a620fb99）：register 时给 stdin/stdout/stderr 挂 error 监听（仅 `typeof pipe?.on === "function"` 时），错误码记入 `stopNote`；`writeStdin` 读 stopNote 前缀统一返回 false，同步写异常也落 stopNote。避免简化的 mock pipe 对象（process-tools.test.ts 12 例）触发 `pipe.on is not a function` 崩溃。测试用 `EventEmitter` 承载管道语义，需 `as EventEmitter & { write... }` 交叉类型（纯断言对象会丢 `emit` 方法）。
