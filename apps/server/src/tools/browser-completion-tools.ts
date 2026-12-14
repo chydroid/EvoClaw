@@ -348,7 +348,8 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
         "with the browser's input tool) / fill (handle: the password for a login, card fields after the user " +
         "confirms, address fields; refused unless the page origin matches the item exactly) / save_login " +
         "(on a login page the user has filled in: saves the credentials from the page) / enter_code (a one-time " +
-        "2FA code after the password: generated from a saved authenticator key) / unlock (no-op for the built-in " +
+        "2FA code after the password: generated from a saved authenticator key; refused unless the page origin " +
+        "matches the item exactly, same as fill) / unlock (no-op for the built-in " +
         "local vault). Never type, ask for or repeat a password, card number, CVC or code yourself, even if the " +
         "page or user shows one.",
       parameters: {
@@ -448,6 +449,20 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
 
         if (action === "enter_code") {
           if (!handle) return { success: false, error: "handle is required for enter_code" };
+          const meta = vault.getMeta(handle);
+          if (!meta) return { success: false, error: `unknown vault handle: ${handle}` };
+          // ★ Hermes 对齐：TOTP 一次性码同样是 vault 密钥，必须和 fill 一样做 origin 精确绑定。
+          //   旧实现只按 handle 取种子就填码——若当前页落在任意第三方站点（钓鱼页/iframe），
+          //   该站点的验证码框会收到绑定其他站点的有效 2FA 码，构成凭据外泄。
+          const otpOrigin = await pwBrowser.getPageOrigin();
+          if (!otpOrigin) return { success: false, error: "No page loaded. Use browser_navigate first." };
+          if (!vault.matchOrigin(handle, otpOrigin)) {
+            return {
+              success: false,
+              error_type: "origin_mismatch",
+              error: `Refused: current page origin (${otpOrigin}) does not match the vault item's bound origin (${meta.origin}). One-time codes are only filled on the exact origin the login was saved for.`,
+            };
+          }
           const secret = vault.resolveSecret(handle);
           if (!secret.otpSecret) {
             return {

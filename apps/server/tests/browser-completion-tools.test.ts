@@ -352,6 +352,51 @@ describe("browser_vault", () => {
     expect(JSON.stringify(out)).not.toContain(String(code));
   });
 
+  // ★ Hermes 对齐：TOTP 码是 vault 密钥，必须和 fill 一样受 origin 精确绑定约束。
+  //   旧实现按 handle 取种子就直接填码——钓鱼页上也能拿到绑定其他网站的 2FA 码。
+  it("enter_code：origin 不匹配必须拒绝，绝不生成/填入 TOTP 码", async () => {
+    const h = createHarness({ vaultDir });
+    const vault = new BrowserVault(vaultDir);
+    const withOtp = vault.addItem({
+      kind: "login",
+      label: "OTP",
+      origin: "https://shop.example.com",
+      password: "p",
+      otpSecret: RFC6238_SEED,
+    });
+    (h.pwBrowser.getPageOrigin as Mock).mockResolvedValueOnce("https://evil.example.com");
+    const out = (await h.byName("browser_vault").handler({ action: "enter_code", handle: withOtp.handle })) as Record<string, unknown>;
+    expect(out.success).toBe(false);
+    expect(out.error_type).toBe("origin_mismatch");
+    expect(String(out.error)).toContain("evil.example.com");
+    expect(String(out.error)).toContain("shop.example.com");
+    expect(h.pwBrowser.fillOtp).not.toHaveBeenCalled();
+  });
+
+  it("enter_code：无页面时拒绝，不生成 TOTP 码", async () => {
+    const h = createHarness({ vaultDir });
+    const vault = new BrowserVault(vaultDir);
+    const withOtp = vault.addItem({
+      kind: "login",
+      label: "OTP",
+      origin: "https://shop.example.com",
+      password: "p",
+      otpSecret: RFC6238_SEED,
+    });
+    (h.pwBrowser.getPageOrigin as Mock).mockResolvedValueOnce(null);
+    const out = (await h.byName("browser_vault").handler({ action: "enter_code", handle: withOtp.handle })) as Record<string, unknown>;
+    expect(out.success).toBe(false);
+    expect(String(out.error)).toContain("No page loaded");
+    expect(h.pwBrowser.fillOtp).not.toHaveBeenCalled();
+  });
+
+  it("enter_code：未知 handle 拒绝", async () => {
+    const h = createHarness({ vaultDir });
+    const out = (await h.byName("browser_vault").handler({ action: "enter_code", handle: "vault_deadbeefdead" })) as Record<string, unknown>;
+    expect(out.success).toBe(false);
+    expect(String(out.error)).toContain("unknown vault handle");
+  });
+
   it("unlock：local 恒已解锁；外部后端不支持", async () => {
     const h = createHarness({ vaultDir });
     const local = (await h.byName("browser_vault").handler({ action: "unlock" })) as Record<string, unknown>;

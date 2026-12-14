@@ -87,7 +87,7 @@ import {
   registerDiscordTools,
   registerXSearchTools,
 } from "./tools";
-import { computerUseDoctor, type ComputerUseDoctorReport } from "@evoclaw/core";
+import { computerUseDoctor, ensureClosedCodeFences, type ComputerUseDoctorReport } from "@evoclaw/core";
 import { NativeComputerBackend, RobotJsComputerBackend, NutJsComputerBackend, registerComputerUseTools } from "./tools";
 import type { ComputerBackend } from "./tools";
 import { loadAndRegisterToolExtensions } from "./tools";
@@ -1366,7 +1366,9 @@ export class EvoClawServer {
               replyText += "\n\n" + fileInfo;
             }
           }
-          await this.channelManager.sendMessage(msg.channel, msg.from, replyText);
+          // ★ Hermes 对齐：截断在代码块中间的回复必须补闭合围栏，
+          //   否则 IM 客户端会把后续内容全渲染成代码（finish_reason=length 实证）。
+          await this.channelManager.sendMessage(msg.channel, msg.from, ensureClosedCodeFences(replyText));
         } else if (msg.isDirect && !result?.reply) {
           // 空回复时通知用户，避免用户等待无响应
           await this.channelManager.sendMessage(
@@ -2001,7 +2003,7 @@ export class EvoClawServer {
           content: reply,
           timestamp: Date.now(),
         });
-        await this.channelManager.sendMessage(msg.channel, groupId, reply);
+        await this.channelManager.sendMessage(msg.channel, groupId, ensureClosedCodeFences(reply));
       }
     } catch (err) {
       if (timeoutHandle) clearTimeout(timeoutHandle);

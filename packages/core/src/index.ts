@@ -136,6 +136,9 @@ export type { ConfigValue, ConfigChange, ConfigValidator as ConfigRPCValidator, 
 export { atomicWriteFileSync, atomicReplaceSync, readJsonArraySafe } from "./atomic-write";
 export type { AtomicWriteOptions } from "./atomic-write";
 
+// 代码围栏闭合（Hermes 对齐：截断回复不能把后续正文吞进代码块）
+export { ensureClosedCodeFences, openCodeFenceSpan, escapeCodeFencesForDisplay } from "./code-fences";
+
 export { OnboardingWizard } from "./onboarding";
 export type { IdentityConfig, AuthConfig, GatewayConfig, LLMConfig, DataConfig, OnboardingConfig, OnboardingProgress, OnboardingWizardConfig, OnboardingStep, InputHandler, SelectHandler } from "./onboarding";
 

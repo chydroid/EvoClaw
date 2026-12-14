@@ -30,3 +30,17 @@ describe("stripProviderToolMarkupForDisplay", () => {
     expect(stripProviderToolMarkupForDisplay("<details>内容</details>")).toBe("<details>内容</details>");
   });
 });
+
+describe("renderMarkdown — 代码围栏闭合", () => {
+  it("截断在代码块中间时补齐闭合，后续正文不再被吞进代码", () => {
+    const html = renderMarkdown("前文\n```js\nconst a = 1;\n收尾说明");
+    const fences = html.match(/```/g) || [];
+    expect(fences.length % 2).toBe(0);
+    expect(html).toContain("收尾说明");
+  });
+
+  it("已闭合的代码块不被改动", () => {
+    const html = renderMarkdown("```js\nconst a = 1;\n```");
+    expect((html.match(/```/g) || []).length % 2).toBe(0);
+  });
+});

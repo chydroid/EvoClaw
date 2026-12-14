@@ -83,8 +83,24 @@ export function stripProviderToolMarkupForDisplay(text: string): string {
     .trim();
 }
 
+/**
+ * 显示层补齐孤儿代码围栏（Hermes `ensure_closed_code_fences` 对齐）。
+ * 截断在代码块中间的回复若直接渲染，后续正文会被吞进代码块。
+ * 只处理成对标记，正常的 fences 不动。
+ */
+function ensureClosedFencesForDisplay(text: string): string {
+  if (!text) return text;
+  let out = text;
+  if ((out.match(/```/g)?.length ?? 0) % 2 === 1) {
+    out = out.replace(/\n+$/, "") + "\n```";
+  }
+  let withoutFences = out.replace(/```[\s\S]*?```/g, "").replace(/```[^`]*$/, "");
+  if ((withoutFences.match(/`/g)?.length ?? 0) % 2 === 1) out += "`";
+  return out;
+}
+
 export function renderMarkdown(text: string): string {
-  const decoded = stripProviderToolMarkupForDisplay(text)
+  const decoded = ensureClosedFencesForDisplay(stripProviderToolMarkupForDisplay(text))
     .replace(/&#(\d+);/g, (_, n) => {
       const code = parseInt(n, 10);
       return Number.isFinite(code) && code >= 0 && code <= 0x10FFFF
