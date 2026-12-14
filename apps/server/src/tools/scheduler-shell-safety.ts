@@ -24,10 +24,20 @@ export const SCHED_DANGEROUS_PATTERNS: RegExp[] = [
   /\b(curl|wget)\b[^|&;]*\|\s*(sh|bash|python)/i,
   /\b(curl|wget)\b[^|&;]*&&\s*(sh|bash|python)/i,
   /\b(curl|wget)\b[^|&;]*>\s*\/[^\s|&;]+\s*&&\s*(sh|bash|python)/i,
-  /`[^`]*`/, /\r|\n/,
+  // ★ 2026-12-14：移除裸 `/\r|\n/` 与反引号裸语法拦截（真实事故：合法多行
+  // `python3 -c` 被拦）。破坏性命令由上面的语义模式按内容判定，不按换行判罪。
 ];
 
-/** 命令是否命中危险黑名单（shell handler / create / update / monitorScript 共用口径）。 */
+/**
+ * 命令是否命中危险黑名单（shell handler / create / update / monitorScript 共用口径）。
+ *
+ * 2026-12-14 修复：多行命令不再因「裸换行」被硬拦。
+ * 事故：定时任务用 `python3 -c "...\n..."` 交付多行监控脚本，create 预检直接报
+ * `matched dangerous pattern`；实际执行内容并无任何破坏性命令。
+ * 同族缺陷已在 0d6da78 的 shell_exec 修复中定性（「裸语法」误杀合法多行脚本），
+ * 但本表（历史遗留副本）未同步。shell_exec 侧现由 assessShellCommand() 按**实际执行
+ * 语义**裁决，本表只保留真正的破坏性命令模式；换行由 /bin/sh 正常解释，不单独判罪。
+ */
 export function isSchedulerCommandBlocked(command: string | undefined | null): boolean {
   if (!command) return false;
   return SCHED_DANGEROUS_PATTERNS.some((p) => p.test(command));

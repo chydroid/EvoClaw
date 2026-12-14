@@ -147,10 +147,13 @@ export function resolveToolPath(
 ): { resolved: string; forFs: string; display: string; safetyError?: string } {
   // R33（Hermes bfcb1820ac4 同族）：相对路径先过跨平台可移植性判据。
   // Windows 保留设备名（CON/NUL/COM1…）与非法字符在 Linux 上看似合法，
-  // 到 Windows 上会指向设备或静默失败；错误在此signed，由 preflight 统一拒绝。
+  // 到 Windows 上会指向设备或静默失败；错误在此标记，由 preflight 统一拒绝。
+  // ★ 2026-12-14：只读列举/存在性探测传 lookup 模式——`.` 是 file_list 的
+  //   隐式默认值（未传 path 时自身就传 "."），此前把默认入参判为非法字符，
+  //   连正常列目录都失败（周末压测 3 次实证）。写入仍走严格判据。
   let safetyError: string | undefined;
   if (filePath && !path.isAbsolute(filePath)) {
-    const chk = checkRelativePathSafety(filePath);
+    const chk = checkRelativePathSafety(filePath, opts.write ? "write" : "lookup");
     if (!chk.ok) safetyError = `Path not portable across platforms: ${chk.reason}`;
   }
   // 相对路径基准判定（值与 resolveWorkspaceBase 一致）。

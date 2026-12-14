@@ -36,13 +36,28 @@ export function registerEmailTools(
   }
 
   async function handleEmailSend(params: Record<string, unknown>): Promise<unknown> {
-    const accountId = String(params.accountId || "");
+    // accountId 缺省兜底（2026-12-14 回归）：定时任务发日报时模型漏传 accountId
+    // → 旧实现直接 "accountId is required" 报废整轮，而工具描述写着「缺省时用
+    // 第一个可用账户」。但发信是有外部副作用的动作：只有一个账户时才安全默认；
+    // 多账户时按 hermes 连接器的「No default」语义返回**可选账户清单**让模型指名，
+    // 避免悄悄从错误身份发出。
+    const configured = emailClient.listAccounts();
+    let accountId = String(params.accountId || "");
+    if (!accountId) {
+      if (configured.length === 1) accountId = configured[0].id;
+      else if (configured.length > 1) {
+        return {
+          success: false,
+          error: `accountId is required when multiple accounts are configured. Valid accounts: ${configured.map((a) => `${a.id} (${a.email})`).join("; ")}`,
+        };
+      }
+    }
     const to = String(params.to || "");
     const subject = String(params.subject || "");
     const body = String(params.body || "");
     const html = String(params.html || "");
     // 必填字段校验
-    if (!accountId) return { success: false, error: "accountId is required" };
+    if (!accountId) return { success: false, error: "No email accounts configured" };
     if (!to) return { success: false, error: "Recipient (to) is required" };
     if (!subject) return { success: false, error: "Subject is required" };
     if (!body && !html) return { success: false, error: "Body or html is required" };
@@ -240,7 +255,7 @@ export function registerEmailTools(
         password: { type: "string", description: "邮箱授权码（app-specific password），非登录密码（add_account 用）", required: false },
         provider: { type: "string", description: "Email provider: gmail, qq, 163, outlook, or custom（add_account 用）", required: false },
         displayName: { type: "string", description: "Display name for outgoing emails（add_account 用）", required: false },
-        accountId: { type: "string", description: "Email account ID（send / list_inbox / get_email / inbox_summary 用，缺省时用第一个可用账户）", required: false },
+        accountId: { type: "string", description: "Email account ID（send / list_inbox / get_email / inbox_summary 用；仅配置一个账户时 send 可省略并自动选用；多账户时必须指名）", required: false },
         to: { type: "string", description: "Recipient email(s), comma-separated（send 用）", required: false },
         subject: { type: "string", description: "Email subject（send 用）", required: false },
         body: { type: "string", description: "Plain text email body（send 用）", required: false },

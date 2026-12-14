@@ -149,6 +149,14 @@ describe("R20A：agent_prompt monitor hash 抑制门", () => {
     expect(isSchedulerCommandBlocked("cat x; rm -rf /")).toBe(true);
     expect(isSchedulerCommandBlocked(`cat ${valFile}`)).toBe(false);
   });
+
+  it("合法多行脚本（python3 -c 内嵌换行）不再被裸换行规则误拦（2026-12-14 回归）", async () => {
+    const { isSchedulerCommandBlocked } = await import("../src/tools/scheduler-shell-safety");
+    const script = 'python3 -c "\nimport shutil\nprint(shutil.disk_usage(\'/\').free)\n"';
+    expect(isSchedulerCommandBlocked(script)).toBe(false);
+    // 多行里夹带真正的破坏命令仍须拦下
+    expect(isSchedulerCommandBlocked(script + "\nrm -rf /")).toBe(true);
+  });
 });
 
 describe("R20B：全工具拒绝判失败（hermes refused_turn_error 同判）", () => {

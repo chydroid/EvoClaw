@@ -31,6 +31,21 @@ describe("checkRelativePathSafety", () => {
   });
 });
 
+describe("checkRelativePathSafety × lookup 模式（2026-12-14 file_list 回归）", () => {
+  it("'.' 与目录结尾斜杠在 lookup 下放行，在 write 下仍拒绝", () => {
+    expect(checkRelativePathSafety(".", "lookup")).toEqual({ ok: true });
+    expect(checkRelativePathSafety("docs/", "lookup")).toEqual({ ok: true });
+    expect(checkRelativePathSafety(".").ok).toBe(false);
+    expect(checkRelativePathSafety("docs/").ok).toBe(false);
+  });
+
+  it("lookup 仍拒绝 glob 通配符与 Windows 保留设备名（无 file_list glob 支持）", () => {
+    expect(checkRelativePathSafety("kexing_formula*", "lookup").ok).toBe(false);
+    expect(checkRelativePathSafety("a?b", "lookup").ok).toBe(false);
+    expect(checkRelativePathSafety("CON.md", "lookup").ok).toBe(false);
+  });
+});
+
 describe("checkRelativePathTree", () => {
   it("拒绝大小写不同的目录嵌套（Windows 大小写不敏感）", () => {
     const r = checkRelativePathTree(["Docs/a.md", "docs/b.md"]);

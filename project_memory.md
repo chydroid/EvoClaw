@@ -20,6 +20,13 @@
 - 启动服务器：`chcp 65001 > $null; node --max-old-space-size=4096 --env-file=.env apps/server/dist/index.js`（Windows）。
 - 本机 npm 全局代理已于 2026-07-08 永久清除（原指向未运行的 127.0.0.1:31180/31181），registry 切换为 https://registry.npmmirror.com。
 
+- **近一周任务执行/工具失败再审（2026-12-14）**：从 `data/sessions/**/*.jsonl`、`programmatic-calls.jsonl`、审计与调度库逐条取证，三处真实产品缺陷已修（均带回归测试）：
+  1. **scheduler 安全黑名单裸换行误杀**（`apps/server/src/tools/scheduler-shell-safety.ts`）：合法多行 `python3 -c "...\n..."` 定时任务 create 预检报 `matched dangerous pattern`；根因是历史副本里 `/\r|\n/` 裸语法规则（同族缺陷 shell_exec 侧早已按语义裁决）。移除裸换行+反引号规则，保留语义破坏命令模式；多行夹带真破坏命令仍拦。
+  2. **email send 缺省账户语义不一致**（`apps/server/src/tools/email-tools.ts`）：工具描述写「缺省用第一个账户」，handler 却硬报 `accountId is required`，定时任务日报整轮报废。修为仅一个账户时自动选用；多账户返回可选账户清单（对齐 Hermes 连接器 No default，有副作用发信不猜身份）；无账户给明确错误。
+  3. **R33 路径守卫误伤只读目录列举**（`packages/infrastructure/src/file-path-guard.ts` 新增 `mode:"lookup"`）：`file_list` 未传 path 时自身传 `"."`，被写语义的「尾点」规则判非法；glob 字符 `*` 也被当 Windows 非法字符——两者都是只读查询，放行 `.`/`..`/结尾 `/`，但 glob 仍拒绝（file_list 不支持通配，放行只会静默 exists:false）。写模式严格不变；`resolveToolPath` 按 `opts.write` 选模式。
+  - 非产品失败分类：邮件 535 认证失败与 `bad decrypt`（`.env` 密钥与旧账户密文不同代，密钥格式 hex 解码代码已在 8078f68 支持，属凭据状态错配，未做解密以免泄露机密）、远端技能源不可用、web_fetch 403、缺 pip/rsvg-convert/wmctrl、用户 config.json 含未知键触发 DEGRADED（设计行为）；其余为模型侧 API 签名/补丁格式错误。
+  - 验证：`pnpm build→pnpm typecheck→pnpm test` 全绿（9194 passed / 14 skipped / 478 files）；改动文件 lint 仅 2 条**既有** unused-var 警告。**未提交**。
+  - **教训：安全/可移植性判据必须区分动作语义（只读查询 vs 写入/发送）**：同一条「看起来危险」的字符规则放在错误语义层会把合法默认入参判罪（`.` 结尾点、多行换行、缺省账户）；修复时保留语义层破坏性判据，避免一刀切放行。
 
 - **Hermes 对齐 R33（2026-12-13，跨平台路径/进程/诊断）**：
   - **跨平台路径守卫**（`packages/infrastructure/src/file-path-guard.ts`，对标 hermes bfcb1820ac4）：`checkRelativePathSafety` 拒绝 Windows 保留设备名/非法字符/尾点尾空格/NFC 不一致/超长路径段；`checkRelativePathTree` 查大小写冲突与文件-目录冲突但允许共享目录。接入 `apps/server/src/tools/file-tools.ts::resolveToolPath()` 全部 7 个调用点，返回明确 `Path not portable across platforms` 错误而非静默解析。新增 7 例 + 1 例文件工具回归。

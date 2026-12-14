@@ -434,6 +434,25 @@ describe("file_list × 目录不存在（v33 实证：探测不是失败）", ()
     const r = (await entry.handler({ path: "exists-dir" })) as Record<string, unknown>;
     expect(r.exists).not.toBe(false);
   });
+
+  it("path='.'（隐式默认值）不再被跨平台判据误拦（2026-12-14 回归）", async () => {
+    const { registry } = mountTools(fsBase, throwingRecovery());
+    const entry = registry.get("file_list");
+    if (!entry) throw new Error("file_list not registered");
+    const r = (await entry.handler({ path: "." })) as Record<string, unknown>;
+    expect(r.success).not.toBe(false);
+    expect(r.error).toBeUndefined();
+    expect(r.exists).not.toBe(false);
+  });
+
+  it("glob 字符仍被拒绝但给出明确提示（file_list 不支持通配符）", async () => {
+    const { registry } = mountTools(fsBase, throwingRecovery());
+    const entry = registry.get("file_list");
+    if (!entry) throw new Error("file_list not registered");
+    const r = (await entry.handler({ path: "kexing_formula*" })) as Record<string, unknown>;
+    expect(r.success).toBe(false);
+    expect(String(r.error)).toContain("not portable");
+  });
 });
 
 // ═══════════════════════════════════════════════════════════
