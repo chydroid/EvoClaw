@@ -7,7 +7,7 @@
  * 重复 id 会让跨轮的 tool 结果配错调用。
  */
 import { describe, it, expect } from "vitest";
-import { parseXmlToolCalls } from "./xml-tool-calls";
+import { parseXmlToolCalls, stripProviderToolMarkup } from "./xml-tool-calls";
 
 const seqIds = () => {
   const seen = new Map<string, number>();
@@ -78,6 +78,55 @@ describe("parseXmlToolCalls", () => {
   it("无 XML 调用时返回空数组", () => {
     expect(parseXmlToolCalls("普通文本，没有工具调用", seqIds())).toEqual([]);
     expect(parseXmlToolCalls("", seqIds())).toEqual([]);
+  });
+
+  it("DOTS 包装内的 <invoke> 仍能被解析执行", () => {
+    const calls = parseXmlToolCalls(
+      `<dots_function_call>\n<invoke name="shell_exec">` +
+        `<parameter name="command">echo hi</parameter></invoke>\n</dots_function_call>`,
+      seqIds(),
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0].function.name).toBe("shell_exec");
+    expect(JSON.parse(calls[0].function.arguments)).toEqual({ command: "echo hi" });
+  });
+
+  it("DOTS 空包装不产生工具调用", () => {
+    expect(parseXmlToolCalls("<dots_function_call>\n\n</dots_function_call>", seqIds())).toEqual([]);
+  });
+});
+
+describe("stripProviderToolMarkup — 用户可见文本清洗", () => {
+  it("★ 2026-12-13 20:51 实证：末轮空 DOTS 包装不漏给用户", () => {
+    const raw =
+      "<dots_function_call>\n\n</dots_function_call>\n---\n" +
+      "📋 **任务状态汇报**\n- **已变更**（15 次成功调用）：创建 `a.html`";
+    const cleaned = stripProviderToolMarkup(raw);
+    expect(cleaned).not.toContain("dots_function_call");
+    expect(cleaned).toContain("📋 **任务状态汇报**");
+    expect(cleaned).toContain("创建 `a.html`");
+    expect(cleaned.startsWith("---")).toBe(true);
+  });
+
+  it("DOTS 包裹的调用整块剥离，不残留参数", () => {
+    const raw =
+      "开始工作\n<dots_function_call><invoke name=\"shell_exec\">" +
+      "<parameter name=\"command\">rm -rf /tmp/x</parameter></invoke></dots_function_call>\n完成";
+    const cleaned = stripProviderToolMarkup(raw);
+    expect(cleaned).not.toMatch(/dots_function_call|invoke|parameter|rm -rf/);
+    expect(cleaned).toBe("开始工作\n完成");
+  });
+
+  it("MiniMax / Qwen / 零宽空格包装同样剥离", () => {
+    expect(stripProviderToolMarkup("a<minimax:tool_call><parameters>{}</parameters></minimax:tool_call>b")).toBe("ab");
+    expect(stripProviderToolMarkup("a<tool_call>{\"name\":\"x\"}</tool_call>b")).toBe("ab");
+    expect(stripProviderToolMarkup("a<\u200bDOTS_FUNCTION_CALL>\n</\u200bDOTS_FUNCTION_CALL>b")).toBe("ab");
+  });
+
+  it("普通文本（含合法 HTML 标签）不被误伤", () => {
+    expect(stripProviderToolMarkup("请查看 <details> 里的内容")).toBe("请查看 <details> 里的内容");
+    expect(stripProviderToolMarkup("")).toBe("");
+    expect(stripProviderToolMarkup("普通中文回复")).toBe("普通中文回复");
   });
 
   it("id 由注入的生成器发放，跨轮不重复", () => {

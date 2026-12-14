@@ -61,8 +61,30 @@ function inlineFormatSimple(s: string): string {
   return formatted;
 }
 
+/**
+ * 剥掉 provider 工具调用 XML 标记（最后一道显示层防线）。
+ *
+ * 后端 llm-caller 已在生成回复时剥离，但历史会话记录里仍有旧数据
+ * （2026-12-13 20:51 dots3-note-prev 的 `<dots_function_call>\n\n</dots_function_call>`），
+ * 这些落盘文本 reload 后会被原样渲染。这里按同样的白名单形态再剥一次，
+ * 同时覆盖 DOTS / MiniMax / Mimo / Qwen 各家包装。只匹配闭合完整的标记对，
+ * 避免误伤正文里讨论 XML 格式时的片段。
+ */
+export function stripProviderToolMarkupForDisplay(text: string): string {
+  if (!text || !/<[\u200b]?[a-zA-Z]/.test(text)) return text;
+  return text
+    .replace(/<\/?\u200b?dots_function_call\b[^>]*>/gi, "")
+    .replace(/<\/?\u200b?minimax:tool_call\b[^>]*>/gi, "")
+    .replace(/<\u200b?invoke\b[^>]*>[\s\S]*?<\/\u200b?invoke\s*>/gi, "")
+    .replace(/<\u200b?parameter\b[^>]*>[\s\S]*?<\/\u200b?parameter\s*>/gi, "")
+    .replace(/<\u200b?tool_call\b[^>]*>[\s\S]*?<\/\u200b?tool_call\s*>/gi, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/\n[ \t]*\n/g, "\n")
+    .trim();
+}
+
 export function renderMarkdown(text: string): string {
-  const decoded = text
+  const decoded = stripProviderToolMarkupForDisplay(text)
     .replace(/&#(\d+);/g, (_, n) => {
       const code = parseInt(n, 10);
       return Number.isFinite(code) && code >= 0 && code <= 0x10FFFF

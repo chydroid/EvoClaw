@@ -226,7 +226,7 @@ import { getProviderSkipList } from "./provider-skip-list";
 import { ToolCallLoopDetector, LOOP_GUARD_REFUSAL_KEY, LOOP_GUARD_STEER_KEY } from "./guardrails";
 import { validateToolResult } from "./tool-types";
 import { PromptRegistry } from "./prompt-registry";
-import { parseXmlToolCalls } from "./xml-tool-calls";
+import { parseXmlToolCalls, stripProviderToolMarkup } from "./xml-tool-calls";
 import * as https from "https";
 import * as http from "http";
 import * as crypto from "crypto";
@@ -7242,7 +7242,10 @@ if (deps.contextPruningManager && !prunerNoop) {
         // ── 进度反馈：提取 LLM 思考摘要 ──
         // 当 LLM 返回文本内容时，提取前几行作为思考过程摘要反馈给用户
         if (assistantMsg.content && onProgress) {
-          const content = assistantMsg.content;
+          // ★ 先剥 provider 工具 XML（DOTS `<dots_function_call>` 等）：
+          //   否则 progress 摘要的第一行就是裸 XML 标签（2026-12-13 实证），
+          //   用户还没拿到回复就先看到一截不该出现的标记。
+          const content = stripProviderToolMarkup(assistantMsg.content);
           // 提取第一段非空文本作为摘要（最多 120 字符）
           const firstLine = content.split("\n").find(l => l.trim().length > 0)?.trim() || "";
           const summary = firstLine.length > 120 ? firstLine.slice(0, 120) + "..." : firstLine;
@@ -7279,9 +7282,10 @@ if (deps.contextPruningManager && !prunerNoop) {
         if (assistantMsg.content) {
           finalReply = assistantMsg.content;
           finalReplyRound = round;
-          finalReply = finalReply.replace(/<minimax:tool_call>[\s\S]*?<\/minimax:tool_call>/g, "").trim();
-          finalReply = finalReply.replace(/<invoke\s+name="[^"]*">[\s\S]*?<\/invoke>/g, "").trim();
-          finalReply = finalReply.replace(/<parameter\s+name="[^"]*">[\s\S]*?<\/parameter>/g, "").trim();
+          // ★ 用统一的 provider XML 剥离函数（含 DOTS `<dots_function_call>`
+          //   外层包装）——旧的逐条正则只剥 `<invoke>`/`<minimax:tool_call>`
+          //   内层，外层包装会漏进 finalReply 并落盘（2026-12-13 20:51 实证）。
+          finalReply = stripProviderToolMarkup(finalReply);
         }
 
         // ── Provider safety-filter rejection fallback ──
@@ -9923,11 +9927,9 @@ if (deps.contextPruningManager && !prunerNoop) {
         // 成因是模型模仿了 prompt 里的 XML 工具调用格式，而本轮又没有真正执行它。
         if (finalReply) {
           const beforeStrip = finalReply;
-          finalReply = finalReply
-            .replace(/<\u200b?tool_call>[\s\S]*?<\/\u200b?tool_call>/gi, "")
-            .replace(/<\u200b?function=[^>]*>[\s\S]*?<\/\u200b?function>/gi, "")
-            .replace(/<\u200b?parameter\s+name=[^>]*>[\s\S]*?<\/\u200b?parameter>/gi, "")
-            .replace(/<\u200b?invoke\s+name=[^>]*>[\s\S]*?<\/\u200b?invoke>/gi, "");
+          // 与每轮清洗共用同一函数（DOTS/MiniMax/Mimo/Qwen 包装全覆盖），
+          // 避免两条清洗路径各自漏掉一种 provider 的包装形态。
+          finalReply = stripProviderToolMarkup(finalReply);
           if (finalReply.trim().length === 0 && beforeStrip.trim().length > 0) {
             // 整条回复只有裸 XML（模型没写出任何自然语言）。
             // 2026-10-14 评测修复：此前直接丢生硬兜底文案（10 任务中 2 次命中，
