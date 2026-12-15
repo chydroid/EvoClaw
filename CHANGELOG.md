@@ -9,6 +9,38 @@
 > 0.1.0 ~ 0.72.5 的早期记录沿用原 `History.md` 格式（`## vX.Y.Z`），0.79.0 起改用  
 > Keep a Changelog 格式（`## [X.Y.Z] - YYYY-MM-DD`）。
 
+## [0.93.2] - 2026-12-15
+
+**Hermes 可靠性对齐：工具进度中继 / cron 存储健康 / 批量澄清 / 启动看门狗**
+
+### 改动
+
+- **工具进度中继（对标 `agent/tool_progress_relay.py`）**：新增节流上报器
+  （500ms，首条与终态必发，UI sink 异常绝不打断工具）；经工具调用 ALS
+  上下文窄腰传递，MCP transport 把 `onprogress` 挂到 SDK 请求上，
+  WebChatPage 就地更新进度步，不再刷屏。
+- **会话召回单条消息封顶（对标 `_READ_MAX_CONTENT`）**：scroll/enrich/bookend
+  统一裁剪到 2000 字符并标记 `content_truncated`；snippet 补「已截断」标识，
+  避免调用方误以为读到全文。
+- **cron 存储健康（对标 `cron/store_health.py`）**：不可写 errno 分类
+  （EROFS/EACCES/EPERM/ENOSPC/EDQUOT），首次降级 WARN 一次、60s 节流复探；
+  降级期间跳过无耐久认领的派发并记漏跑，健康态经 `scheduler_list` 暴露。
+- **批量澄清问题（对标 `tools/clarify_tool.py`）**：`questions[]` 一次问 1–5 题，
+  qid 稳定索引、逐题 answered/skipped/unanswered；首选项自动打
+  `(Recommended)` 并回映射原始选项；多选自由文本含逗号不再被切碎。
+- **启动看门狗（对标 `hermes_startup_watchdog.py`）**：事件循环存活前装
+  unref 定时器，按阶段（tracing/gateway_start/system_ready）续期并上报；
+  超时未就绪则打印诊断并以服务重启码 75 退出，交由 supervisor 拉起。
+- **审查后打磨**：看门狗阶段上报接线、多选自由文本整体保留、snippet
+  截断标记、探针文件豁免 atomicWriteFile 的说明。
+
+### 验证
+
+- `pnpm build → pnpm typecheck → pnpm test` 全绿：481 文件通过 / 1 跳过，
+  9241 测试通过 / 14 跳过；定向回归 80 通过。
+- 实测：服务重启后 `/health` 126/126 服务健康；看门狗定时器语义独立探针
+  （disarm 不误杀、超时确实 exit 75）验证通过。
+
 ## [0.93.1] - 2026-10-19
 
 **第四轮 hermes 对标：Top5 全部落地 + 办公 WebUI/REST 入口补齐**
