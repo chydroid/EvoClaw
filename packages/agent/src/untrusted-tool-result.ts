@@ -16,6 +16,20 @@ export function isUntrustedTool(name: string): boolean {
   return UNTRUSTED_TOOL_NAMES.has(name) || UNTRUSTED_TOOL_PREFIXES.some((prefix) => name.startsWith(prefix));
 }
 
+/** 工具结果消息（OpenAI wire 格式）；外部来源结果在此统一加信任边界。 */
+export function makeToolResultMessage(
+  name: string,
+  content: string,
+  toolCallId: string,
+): { role: "tool"; tool_call_id: string; name: string; content: string } {
+  return {
+    role: "tool",
+    tool_call_id: toolCallId,
+    name,
+    content: wrapUntrustedToolResult(name, content),
+  };
+}
+
 /** 给外部工具结果加上不可伪造的信任边界；内部工具结果原样返回。 */
 export function wrapUntrustedToolResult(name: string, content: string): string {
   if (!isUntrustedTool(name) || content.length < WRAP_MIN_CHARS) return content;

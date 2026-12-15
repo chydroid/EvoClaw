@@ -44,7 +44,7 @@ import { coerceToolArguments, recordToolArgumentCoercion } from "./tool-argument
 import { toolQualityManager } from "./enhancement-runtime";
 import { runWithToolCallContext } from "./tool-call-context";
 import { createToolProgressReporter } from "./tool-progress";
-import { wrapUntrustedToolResult } from "./untrusted-tool-result";
+import { makeToolResultMessage } from "./untrusted-tool-result";
 import { StreamRedactor } from "./stream-redactor";
 import { redactSensitiveText } from "@evoclaw/security";
 import { resolveContextWindow } from "./model-context-window";
@@ -8706,7 +8706,7 @@ if (deps.contextPruningManager && !prunerNoop) {
             const cached = idempotencyCache.get(cacheKey);
             if (cached && Date.now() - cached.timestamp < IDEMPOTENCY_TTL) {
               asyncLog(`[AgentModelExecutor] Idempotent cache hit for ${toolName}\n`);
-              return { role: "tool", tool_call_id: tc.id, name: toolName, content: cached.result };
+              return makeToolResultMessage(toolName, cached.result, tc.id);
             }
           }
 
@@ -8722,7 +8722,7 @@ if (deps.contextPruningManager && !prunerNoop) {
             : deps.toolResultCache?.get(argsKey)?.result ?? null;
           if (cachedResult !== null) {
             asyncLog(`[AgentModelExecutor] Cache hit for ${toolName}\n`);
-            return { role: "tool", tool_call_id: tc.id, name: toolName, content: cachedResult };
+            return makeToolResultMessage(toolName, cachedResult, tc.id);
           }
 
           // ★ 2026-11-26（hermes `notify_other_tool_call` 对齐）：任何非读类工具
@@ -9526,10 +9526,7 @@ if (deps.contextPruningManager && !prunerNoop) {
           // 外部来源（web/browser/MCP）结果带攻击者可控文本：先截断到上下文上限，再包信任边界，
           // 避免正文中的 `<untrusted_tool_result>` 伪造标签跨过边界注入指令。
           const boundedResult = truncateToolResult(flaggedResult, maxChars);
-          return {
-            role: "tool", tool_call_id: tc.id, name: toolName,
-            content: wrapUntrustedToolResult(toolName, boundedResult),
-          };
+          return makeToolResultMessage(toolName, boundedResult, tc.id);
         };
 
         // ── Execute parallel-safe tools concurrently ──
