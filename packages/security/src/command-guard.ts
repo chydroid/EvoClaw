@@ -62,14 +62,70 @@ export function stripAnsi(text: string): string {
  *
  * 端口自 hermes-agent _normalize_command_for_detection。
  */
+/**
+ * ANSI-C 引用（`$'...'`）解码：bash/zsh 会先解码 `\x2f`、`\057`、`/` 等转义
+ * 再执行，检测侧必须看解码后的字面值——`$'\x2f'` 是 `/`，否则 `rm -rf $'\x2f'`
+ * 会被当成相对路径放行（hermes tools/approval_ansi_c.py 对齐）。
+ * 仅解码引号内的转义，不执行任何命令；未闭合的 `$'` 原样保留。
+ */
+export function expandAnsiCQuotes(input: string): string {
+  if (!input.includes("$'")) return input;
+  const named: Record<string, string> = {
+    a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v",
+    "\\": "\\", "'": "'", '"': '"', "?": "?",
+  };
+  const decode = (body: string): string => body.replace(
+    /\\(?:x([0-9A-Fa-f]{1,2})|([0-7]{1,3})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})|c(.)|(.))/g,
+    (whole, hex?: string, oct?: string, u4?: string, u8?: string, ctrl?: string, simple?: string) => {
+      if (hex || u4 || u8) {
+        const code = parseInt(hex ?? u4 ?? u8!, 16);
+        return code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)
+          ? String.fromCodePoint(code) : whole;
+      }
+      if (oct) return String.fromCharCode(parseInt(oct, 8) & 0xff);
+      if (ctrl) return String.fromCharCode(ctrl.charCodeAt(0) & 0x1f);
+      return named[simple ?? ""] ?? whole;
+    },
+  ).split("\x00", 1)[0];
+
+  let out = "";
+  let i = 0;
+  while (i < input.length) {
+    if (input.startsWith("$'", i)) {
+      // 引号正文：反斜杠转义的字符不结束引号。
+      let j = i + 2;
+      while (j < input.length) {
+        if (input[j] === "\\") { j += 2; continue; }
+        if (input[j] === "'") break;
+        j++;
+      }
+      if (j < input.length) {
+        const literal = decode(input.slice(i + 2, j)).replace(/'/g, `'\"'\"'`);
+        out += `'${literal}'`;
+        i = j + 1;
+        continue;
+      }
+    }
+    out += input[i++];
+  }
+  return out;
+}
+
 export function normalizeCommand(input: string): string {
   if (!input) return "";
 
   // 1. 剥离 ANSI 转义序列
   let cmd = stripAnsi(input);
 
+  // 1b. ANSI-C 引用解码（$'\x2f' → '/'）；必须在引号掩码之前展开。
+  cmd = expandAnsiCQuotes(cmd);
+
   // 2. 移除 null 字节
   cmd = cmd.replace(/\x00/g, "");
+
+  // 2b. 不可见 Unicode 变体选择符（hermes approval_variation_selectors.py）：
+  // NFKC 不会移除它们，正则 \b 会被它们打断（r︀m → 看似非 rm）。
+  cmd = Array.from(cmd).filter((ch) => { const cp = ch.codePointAt(0)!; return !(cp >= 0xFE00 && cp <= 0xFE0F) && !(cp >= 0xE0100 && cp <= 0xE01EF); }).join("");
 
   // 3. Unicode NFKC 归一化（fullwidth Latin、半角片假名等）
   cmd = cmd.normalize("NFKC");
@@ -992,6 +1048,31 @@ export interface DangerousCheckResult {
  */
 export function checkDangerous(command: string): DangerousCheckResult {
   return checkDangerousNormalized(normalizeCommand(command).toLowerCase());
+}
+
+/**
+ * 不可被 yolo 放过的 dangerous 子集（hermes approval_floors.py 对齐）。
+ *
+ * 注意：不能直接用 DANGEROUS_PATTERNS 的裸词模式——`crontab -l`、`sysctl -a`、
+ * `echo crontab`、`meet at 5` 都只是只读/散文，误判会让日常排查无法进行。
+ * 这里只认「真实修改动作 + 命令起始位置」，原因文案与 DANGEROUS_PATTERNS 保持一致。
+ */
+const DANGEROUS_HARDLINE_RULES: Array<{ re: RegExp; reason: string }> = [
+  { re: /\bsudo\s+-(?:S|k)\b/i, reason: "sudo -S/-k (credential/timestamp manipulation)" },
+  { re: /\bcrontab\s+-(?:[a-z]*[er]|r|e)\b|\bcrontab\s+--(?:edit|remove)\b/i, reason: "crontab modification" },
+  { re: /\bsysctl\s+-w\b|\bsysctl\s+[\w.]+\s*=/i, reason: "kernel parameter modification" },
+  { re: /(?:^|[;&|\n])\s*at\s+\d{1,2}:\d{2}\b/i, reason: "at (scheduled command)" },
+  { re: /\biptables\s+-(?:A|D|F|I|P|X|Z)\b|\bufw\s+(?:enable|disable|reload|default|allow|deny)\b/i, reason: "firewall rule modification" },
+];
+
+export function checkDangerousHardline(command: string): DangerousCheckResult {
+  const normalized = normalizeCommand(command);
+  for (const { re, reason } of DANGEROUS_HARDLINE_RULES) {
+    if (re.test(normalized)) {
+      return { needsApproval: true, reason, normalizedCommand: normalized };
+    }
+  }
+  return { needsApproval: false, normalizedCommand: normalized };
 }
 
 function checkDangerousNormalized(normalized: string): DangerousCheckResult {

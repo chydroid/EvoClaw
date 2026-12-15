@@ -9,6 +9,23 @@
 > 0.1.0 ~ 0.72.5 的早期记录沿用原 `History.md` 格式（`## vX.Y.Z`），0.79.0 起改用  
 > Keep a Changelog 格式（`## [X.Y.Z] - YYYY-MM-DD`）。
 
+## [Unreleased]
+
+**Hermes 安全与可靠性对齐（第二轮）：shell 混淆绕过 / cron 失败判定 / 工具输出信任边界 / 流式脱敏**
+
+### 改动
+
+- **shell 护栏混淆族封堵（对标 `approval_ansi_c.py` / `approval_git_options.py` / `approval_floors.py`）**：`normalizeCommand` 新增 ANSI-C `$'...'` 解码与 Unicode 变体选择符剥离；规则投影跳过 `git -C/-c/--git-dir` 全局选项；`DANGEROUS_PATTERNS` 中长期失守子集（sudo -S / crontab / sysctl / iptables / SQL DROP）重新接线为强制审批地板，SQL 解释器 `-c` 载荷单独识别。
+- **cron shell 失败不再记成功**：无命令/安全拦截/cwd 越界/非零退出/超时统一抛 `[CRON_FAILURE]`，ScheduleManager 直接记终局失败、不烧重试环；成功路径返回可审计结构化 output。
+- **外部工具结果信任边界（对标 `tool_dispatch_helpers.py`）**：web/browser/MCP 长文本包 `<untrusted_tool_result>`，结果中伪造的同名标签大小写不敏感 defang；内部工具与短回执不变，缓存前缀稳定。
+- **流式 token 密钥脱敏**：SSE delta 以 128 字符尾部缓冲做跨 chunk 脱敏，流结束补齐尾巴；不再等最终回复才 redact，避免密钥先以明文推送到前端。
+
+### 验证
+
+- `pnpm build → pnpm typecheck → pnpm test`：9263 passed / 14 skipped（新增 22 个回归用例）。
+- 新增/扩展：shell 混淆绕过 11 例、cron shell 结果 4 例、信任边界 4 例、流式脱敏 3 例。
+- 高审查稿 3 项 important 已修：dangerous 地板不再把只读命令升级为不可审批硬线；Node 24 `execFile` 超时按 `killed/SIGTERM` 判定并记失败；旧客户端 `reply` 旁路同样脱敏。
+
 ## [0.93.2] - 2026-12-15
 
 **Hermes 可靠性对齐：工具进度中继 / cron 存储健康 / 批量澄清 / 启动看门狗**

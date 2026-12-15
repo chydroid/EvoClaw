@@ -29,7 +29,7 @@
  *   `for` 循环里的 `$(wc -c < "$f")` 全部误杀（v32/v33 压测 5 次，每次白烧一轮）。
  */
 
-import { checkHardlineCore, normalizeCommand } from "./command-guard";
+import { checkDangerousHardline, checkHardlineCore, expandAnsiCQuotes, normalizeCommand } from "./command-guard";
 
 export type ShellRiskLevel = "safe" | "caution" | "critical" | "blocked";
 
@@ -250,11 +250,21 @@ function unquotePathWords(command: string): string {
   );
 }
 
-/** 供规则匹配的「shell 实际执行内容」：去路径引号 + 引号数据掩码 + 引号 heredoc 正文剥离。 */
+/**
+ * 去掉 git 的全局选项（hermes approval_git_options.py 对齐）：
+ * `git -C /repo push --force` 与 `git push --force` 等价；`git -c k=v`、
+ * `--git-dir=…`、`--work-tree=…` 同理。规则投影用的副本，不改动原命令。
+ */
+function stripGitGlobalOptions(text: string): string {
+  return text.replace(/\bgit\s+(?:(?:-C|--work-tree|--git-dir)(?:\s+|=)\S+\s+|(?:-c|--config-env)\s+\S+\s+)+/g, "git ");
+}
+
+/** 供规则匹配的「shell 实际执行内容」：ANSI-C 解码 + 去路径引号 + 引号数据掩码 + 引号 heredoc 正文剥离。 */
 export function shellVisibleText(command: string): string {
-  const heredocStripped = stripQuotedHeredocBodies(command);
-  if (SHELL_CARRIER_RE.test(heredocStripped)) return heredocStripped;
-  return maskQuotedData(unquotePathWords(heredocStripped));
+  const decoded = expandAnsiCQuotes(command);
+  const heredocStripped = stripQuotedHeredocBodies(decoded);
+  if (SHELL_CARRIER_RE.test(heredocStripped)) return stripGitGlobalOptions(heredocStripped);
+  return stripGitGlobalOptions(maskQuotedData(unquotePathWords(heredocStripped)));
 }
 
 /** 对单条命令做风险分级。永不抛出。 */
@@ -262,7 +272,7 @@ export function assessShellCommand(command: string): ShellRiskAssessment {
   if (typeof command !== "string" || command.trim() === "") {
     return { level: "blocked", reason: "命令为空", rule: "empty_command" };
   }
-  const cmd = command;
+  const cmd = expandAnsiCQuotes(command);
   // ★ hermes 对齐（2026-11-26）：判定对象是「shell 实际会执行的内容」——
   //   引号内的数据掩码、引号 heredoc 正文剥离；换行/`$()`/反引号本身不再是
   //   拦截理由，危险与否取决于它们分隔/包裹出来的命令。见文件头注释。
@@ -278,6 +288,14 @@ export function assessShellCommand(command: string): ShellRiskAssessment {
   // 载体抽离）——投影必须读**原始命令**（cmd）而非掩码后的 visible：
   // `sh -c "reboot"` 的引号载荷在掩码里是数据，只有原文里 shell 才真正执行它。
   const hardline = checkHardlineCore(normalized, cmd);
+  // dangerous 地板额外扫原始命令：SQL DROP / `sudo -S` 常出现在 -c 的引号载荷里，
+  // 对 shell 是数据、对被调用的解释器却是代码（hermes approval_floors 同样读原文）。
+  const dangerousFloorRaw = checkDangerousHardline(normalizeCommand(cmd));
+  // SQL 解释器 -c 载荷：对 shell 是引号数据，对 SQL 引擎是代码（仅命中真实解释器调用）。
+  const sqlInline = /(?:\b(?:psql|mysql|sqlcmd)\b[^\n]*\s-[ce]\s+|\bsqlite3\s+\S+\s+)["']?[^"'\n]*\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b/i.test(cmd);
+  const dangerousFloor = dangerousFloorRaw.needsApproval || sqlInline
+    ? { needsApproval: true, reason: sqlInline ? "SQL DROP/TRUNCATE via interpreter -c" : dangerousFloorRaw.reason }
+    : dangerousFloorRaw;
   const hardlineReason = hardline.blocked ? hardline.reason : undefined;
   const floor = hardlineReason ? { hardlineReason } : {};
 
@@ -293,6 +311,12 @@ export function assessShellCommand(command: string): ShellRiskAssessment {
     if (rule.re.test(normalized)) {
       return { level: "critical", reason: rule.reason, rule: rule.id, ...floor };
     }
+  }
+
+  // 2b. dangerous 地板只升 critical 走审批，绝不写进 hardlineReason——
+  //     hardline 语义是「任何档位 block、不可审批」（security-level.ts）。
+  if (dangerousFloor.needsApproval) {
+    return { level: "critical", reason: `高危命令：${dangerousFloor.reason}` };
   }
 
   // 3. 有副作用但可恢复 → 放行并标记（归一化后匹配）

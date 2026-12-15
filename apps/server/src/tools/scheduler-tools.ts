@@ -254,14 +254,14 @@ export function registerSchedulerTools(
     const config = task.handlerConfig as { command?: string; cwd?: string; timeout?: number };
     if (!config.command) {
       publish("scheduler.shell_error", { taskId: task.id, error: "No command specified" });
-      return;
+      throw new Error("No command specified");
     }
     // 安全：危险命令过滤，防止定时任务执行破坏性命令
     if (isSchedulerCommandBlocked(config.command)) {
       publish("scheduler.shell_error", {
         taskId: task.id, error: "Command blocked by safety filter: matched dangerous pattern",
       });
-      return;
+      throw new Error("Command blocked by safety filter: matched dangerous pattern");
     }
     const { execFile } = await import("child_process");
     const shell = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
@@ -274,7 +274,7 @@ export function registerSchedulerTools(
     // 校验 cwd 必须在 workspace 内
     if (cwd !== workspaceDir && !cwd.startsWith(workspaceDir + path.sep)) {
       publish("scheduler.shell_error", { taskId: task.id, error: "cwd must be within workspace" });
-      return;
+      throw new Error("cwd must be within workspace");
     }
     const timeout = Math.min(Math.max(config.timeout ?? 60000, 1000), 300000); // 1s~5min
     // SCHED-WSDUP 修复（2026-10-17 eval10-t06）：shell handler 的 cwd 是
@@ -295,24 +295,42 @@ export function registerSchedulerTools(
       }
     }
     try {
-      const { stdout, stderr, timedOut } = await new Promise<{ stdout: string; stderr: string; timedOut: boolean }>((resolve) => {
+      const { stdout, stderr, timedOut, failed, error } = await new Promise<{ stdout: string; stderr: string; timedOut: boolean; failed: boolean; error?: string }>((resolve) => {
         execFile(shell, [process.platform === "win32" ? "/c" : "-c", command], { cwd, timeout, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
-          // 超时时 Node 仍会回传已收集的 stdout/stderr，不丢弃
-          const isTimeout = !!(err && (err as NodeJS.ErrnoException & { timedOut?: boolean }).timedOut);
+          // 超时时 Node 仍会回传已收集的 stdout/stderr，不丢弃。
+          // Node 24 实测 execFile 超时回调里 timedOut 可能为 undefined，但 killed=true / signal=SIGTERM。
+          const execErr = err as (import("child_process").ExecException & { timedOut?: boolean }) | null;
+          const isTimeout = !!execErr && (execErr.timedOut === true || execErr.killed === true || execErr.signal === "SIGTERM");
           if (err && !isTimeout) {
-            resolve({ stdout: String(stdout), stderr: String(stderr || err.message), timedOut: false });
+            resolve({ stdout: String(stdout), stderr: String(stderr || err.message), timedOut: false, failed: true, error: err.message });
           } else {
-            resolve({ stdout: String(stdout), stderr: String(stderr), timedOut: isTimeout });
+            resolve({ stdout: String(stdout), stderr: String(stderr), timedOut: isTimeout, failed: false });
           }
         });
       });
-      publish(timedOut ? "scheduler.shell_timeout" : "scheduler.shell_completed", {
+      publish(timedOut ? "scheduler.shell_timeout" : failed ? "scheduler.shell_error" : "scheduler.shell_completed", {
         taskId: task.id, stdout: stdout.slice(0, 4096), stderr: stderr.slice(0, 1024), timedOut,
+        ...(failed ? { error: error ?? "Shell command failed" } : {}),
       });
+      if (failed) {
+        // shell 命令的失败是确定性结果（非零退出/信号），重复跑可能重复副作用；
+        // 用 [CRON_FAILURE] 让 schedule-manager 直接记终局失败，不进入阶梯重试。
+        throw new Error(`[CRON_FAILURE] ${error ?? "Shell command failed"}: ${stderr.slice(0, 1024)}`);
+      }
+      if (timedOut) {
+        // 超时同样不能记 success；已执行的副作用可能不完整，禁止盲目重试。
+        throw new Error(`[CRON_FAILURE] Shell command timed out after ${timeout}ms: ${stderr.slice(0, 1024)}`);
+      }
+      // 成功也要返回结构化结果，避免 ScheduleManager 只记 success 却没有可审计 output。
+      return { success: true, stdout, stderr, cwd, command };
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      // [CRON_FAILURE] 已由上方构造并 publish 过，避免重复事件。
+      if (message.startsWith("[CRON_FAILURE]")) throw err;
       publish("scheduler.shell_error", {
-        taskId: task.id, error: err instanceof Error ? err.message : String(err),
+        taskId: task.id, error: message,
       });
+      throw new Error(`[CRON_FAILURE] ${message}`);
     }
   });
 

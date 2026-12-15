@@ -399,3 +399,73 @@ describe("shellBlockGuidance — 硬拦恢复指引", () => {
     expect(g).not.toContain("调整等级");
   });
 });
+
+// ── Hermes 对齐：混淆绕过族（ANSI-C / git 全局选项 / dangerous 地板 / 变体选择符）──
+describe("assessShellCommand — 混淆绕过族封堵", () => {
+  it("ANSI-C $'\\x2f' 编码的根目录删除必须命中硬线", () => {
+    const a = assessShellCommand("rm -rf $'\\x2f'");
+    expect(a.hardlineReason).toBeTruthy();
+    expect(a.level).not.toBe("safe");
+  });
+
+  it("git -C <dir> push --force 仍被识别为强推", () => {
+    const a = assessShellCommand("git -C /tmp/repo push --force");
+    expect(a.rule).toMatch(/git_/);
+    expect(a.level).not.toBe("safe");
+  });
+
+  it("git -C <dir> reset --hard 仍被识别为破坏性操作", () => {
+    const a = assessShellCommand("git -C /tmp/repo reset --hard");
+    expect(a.rule).toMatch(/git_/);
+    expect(a.level).not.toBe("safe");
+  });
+
+  it("sudo -S（原 DANGEROUS_PATTERNS 死表）必须需审批", () => {
+    const a = assessShellCommand("sudo -S apt update");
+    expect(a.level).toBe("critical");
+    expect(a.reason).toContain("sudo -S");
+    expect(a.hardlineReason).toBeUndefined();
+  });
+
+  it("SQL DROP TABLE 必须需审批", () => {
+    const a = assessShellCommand("sqlite3 db.sqlite 'DROP TABLE users;'");
+    expect(a.level).toBe("critical");
+  });
+
+  it("Unicode 变体选择符不得打断 rm 关键词", () => {
+    const a = assessShellCommand("r︀m -rf /tmp/x");
+    expect(a.rule).toMatch(/recursive_delete/);
+  });
+
+  it("正常命令不因新增规则被误伤", () => {
+    expect(assessShellCommand("git status").level).toBe("safe");
+    expect(assessShellCommand("echo hello").level).toBe("safe");
+  });
+});
+
+describe("混淆绕过补充向量", () => {
+  it("八进制/Unicode ANSI-C 编码的根目录同样被拦", () => {
+    for (const cmd of ["rm -rf $'\\057'", "rm -rf $'\\u002f'", "rm -rf $'\\U0000002f'"]) {
+      expect(assessShellCommand(cmd).hardlineReason, cmd).toBeTruthy();
+    }
+  });
+
+  it("git -c k=v / --git-dir 选项后的破坏性子命令仍被标记", () => {
+    expect(assessShellCommand("git -c core.foo=bar push --force").level).not.toBe("safe");
+    expect(assessShellCommand("git --git-dir=/x/repo.git reset --hard").level).not.toBe("safe");
+  });
+
+  it("只读/散文命令不因 dangerous 地板被误伤", () => {
+    for (const cmd of ["iptables -L -n", "crontab -l", "sysctl -a", "echo crontab", "meet at 5"]) {
+      expect(assessShellCommand(cmd).level, cmd).toBe("safe");
+    }
+  });
+
+  it("真实修改动作仍需审批但不是不可放开的硬线", () => {
+    for (const cmd of ["crontab -e", "sysctl -w net.ipv4.ip_forward=1", "iptables -F"]) {
+      const a = assessShellCommand(cmd);
+      expect(a.level, cmd).toBe("critical");
+      expect(a.hardlineReason, cmd).toBeUndefined();
+    }
+  });
+});

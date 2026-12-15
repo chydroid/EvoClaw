@@ -81,10 +81,12 @@ export { validateWithinDir, safeJoin, hasTraversalComponent, hasNullByte, saniti
 // Command Guard — 命令安全护栏（Hardline 阻止 + 命令归一化 + 环境变量黑名单）
 export {
   stripAnsi,
+  expandAnsiCQuotes,
   normalizeCommand,
   checkHardline,
   checkHardlineCore,
   checkDangerous,
+  checkDangerousHardline,
   checkAllCommandGuards,
   HARDLINE_PATTERNS,
   DANGEROUS_PATTERNS,

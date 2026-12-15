@@ -44,6 +44,9 @@ import { coerceToolArguments, recordToolArgumentCoercion } from "./tool-argument
 import { toolQualityManager } from "./enhancement-runtime";
 import { runWithToolCallContext } from "./tool-call-context";
 import { createToolProgressReporter } from "./tool-progress";
+import { wrapUntrustedToolResult } from "./untrusted-tool-result";
+import { StreamRedactor } from "./stream-redactor";
+import { redactSensitiveText } from "@evoclaw/security";
 import { resolveContextWindow } from "./model-context-window";
 import { estimateMessagesTokens } from "./error-classifier";
 import { estimateTokensCached, estimateMessagesTokensCached } from "./token-estimate-cache";
@@ -4061,6 +4064,16 @@ export async function parseStreamingResponse(
   let reasoningAccum = "";
   let lastReasoningPushAt = 0;
   const REASONING_SNAPSHOT_MS = 400;
+  // 流式密钥脱敏：token 事件在最终回复脱敏之前就已推送到前端（SSE 不可撤回）。
+  const streamRedactor = new StreamRedactor();
+  const flushStreamRedactor = (): void => {
+    const tail = streamRedactor.flush();
+    if (!tail) return;
+    onProgress({
+      type: "token", phase: "generating", detail: "正在生成回复...", progress: 80, delta: tail,
+      roundIndex: trace ? trace.round : 1,
+    });
+  };
 
   // ── 文本增量统一处理（OpenAI delta.content / Anthropic text_delta 共用）──
   // 清洗推理标签 → 看门狗 → token/status 事件下发。返回 true 表示触发
@@ -4116,7 +4129,8 @@ export async function parseStreamingResponse(
     // render incrementally without diffing the accumulated `reply`.
     // Backward-compat: still emit the throttled `status` event with
     // the full accumulated `reply` for older clients that expect it.
-    if (cleaned) {
+    const safeDelta = streamRedactor.push(cleaned);
+    if (safeDelta) {
       // ★ roundIndex：只在本轮**首个**正文 token 上携带一次。
       // 前端据此新建气泡，从而「每轮回复各占一个气泡、互不覆盖」
       // （用户反馈 2026-10-08：输出框互相冲掉）。
@@ -4134,8 +4148,9 @@ export async function parseStreamingResponse(
         phase: "generating",
         detail: "正在生成回复...",
         progress: 80,
-        delta: cleaned,
-        ...(includeAccumulatedReplyInTokenEvents ? { reply: content } : {}),
+        delta: safeDelta,
+        // 旧客户端的全量 reply 旁路也必须脱敏，否则密钥会经 SSE 明文下发。
+        ...(includeAccumulatedReplyInTokenEvents ? { reply: redactSensitiveText(content).redacted } : {}),
         ...(isFirstTokenOfRound ? { roundIndex: currentRoundForToken } : {}),
       });
     }
@@ -4153,7 +4168,8 @@ export async function parseStreamingResponse(
         phase: "generating",
         detail: "正在生成回复...",
         progress: 80,
-        ...(includeAccumulatedReplyInTokenEvents ? { reply: content } : {}),
+        // 旧客户端的全量 reply 旁路也必须脱敏，否则密钥会经 SSE 明文下发。
+        ...(includeAccumulatedReplyInTokenEvents ? { reply: redactSensitiveText(content).redacted } : {}),
       });
       lastChunkTime = now;
     }
@@ -4459,6 +4475,7 @@ export async function parseStreamingResponse(
       // 先 flush 清洗器，获取残留的缓冲内容
       const flushedTail = tagScrubber.flush();
       if (flushedTail) content += flushedTail;
+      flushStreamRedactor();
 
       const recovery = getStreamingRecoveryManager();
       const toolNames = Array.from(toolCallsMap.values()).map((tc) => tc.name).filter(Boolean);
@@ -4545,6 +4562,7 @@ export async function parseStreamingResponse(
   if (flushedTail) {
     content += flushedTail;
   }
+  flushStreamRedactor();
 
   // ── 4a reasoning promotion（对齐 Hermes extract_content_or_reasoning）──
   // 最终回复为空但推理内容含完整答案（模型把答案放进了 reasoning_content /
@@ -9505,7 +9523,13 @@ if (deps.contextPruningManager && !prunerNoop) {
           //   的 `_warning`。必须在截断**之前**注入（`_warning` 排在最前，长结果
           //   头部截断也不会丢），且只在 JSON 对象结果上生效（纯文本命令输出原样）。
           const flaggedResult = flagUnknownToolArguments(toolResult, toolName, unknownArgNames, validParamNames);
-          return { role: "tool", tool_call_id: tc.id, name: toolName, content: truncateToolResult(flaggedResult, maxChars) };
+          // 外部来源（web/browser/MCP）结果带攻击者可控文本：先截断到上下文上限，再包信任边界，
+          // 避免正文中的 `<untrusted_tool_result>` 伪造标签跨过边界注入指令。
+          const boundedResult = truncateToolResult(flaggedResult, maxChars);
+          return {
+            role: "tool", tool_call_id: tc.id, name: toolName,
+            content: wrapUntrustedToolResult(toolName, boundedResult),
+          };
         };
 
         // ── Execute parallel-safe tools concurrently ──
