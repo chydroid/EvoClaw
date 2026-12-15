@@ -93,6 +93,8 @@ import type { ComputerBackend } from "./tools";
 import { loadAndRegisterToolExtensions } from "./tools";
 
 export class EvoClawServer {
+  /** 启动看门狗的阶段上报钩子（由 main() 注入；无看门狗时为 null）。 */
+  startupPhaseReporter: ((phase: string) => void) | null = null;
   private registry: ServiceRegistry;
   private eventBus: EventBus;
   private configManager: ConfigManager;
@@ -1220,6 +1222,7 @@ export class EvoClawServer {
   }
 
   async start(): Promise<void> {
+    this.startupPhaseReporter?.("tracing");
     // Initialize OpenTelemetry tracing before any other initialization
     initTracing("evoclaw", SERVER_VERSION, process.env.EVOCLAW_OTLP_ENDPOINT);
 
@@ -1267,6 +1270,7 @@ export class EvoClawServer {
     }
 
     this.logger.info("server", "Gateway server starting...");
+    this.startupPhaseReporter?.("gateway_start");
     await this.gateway.start();
 
     // ── 跨重启续跑：把上次未完成的超长任务（paused/running）转入后台继续，
@@ -1761,6 +1765,7 @@ export class EvoClawServer {
       timezone: "Asia/Shanghai",
     });
 
+    this.startupPhaseReporter?.("system_ready");
     await this.eventBus.publish(SystemEvents.SYSTEM_READY, {
       version: SERVER_VERSION,
       serviceCount: this.registry.getRegisteredServices().length,
@@ -3322,9 +3327,23 @@ function armStartupWatchdog(): StartupWatchdogHandle | null {
       if (timer) clearTimeout(timer);
     },
     report: (phase: string) => {
+      // 阶段推进即视作启动仍在活动：重置 deadline 并记录真实阶段，
+      // 让慢启动（迁移/恢复）不会误触发，且超时诊断能定位卡点。
       startupPhase = phase;
       if (timer) {
-        timer.refresh?.();
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          if (disarmed) return;
+          const detail = [
+            `[EvoClaw] 启动看门狗触发：${timeoutMs}ms 内未就绪`,
+            `pid=${process.pid} phase=${startupPhase} armedAt=${new Date(armedAt).toISOString()}`,
+            `uptime=${process.uptime().toFixed(1)}s rss=${Math.round(process.memoryUsage().rss / 1048576)}MB`,
+          ].join("\n");
+          process.stderr.write(detail + "\n");
+          try { process.emitWarning(`startup watchdog fired at phase ${startupPhase}`); } catch { /* best-effort */ }
+          process.exit(STARTUP_WATCHDOG_RESTART_EXIT_CODE);
+        }, timeoutMs);
+        timer.unref?.();
       }
     },
   };
@@ -3333,6 +3352,7 @@ function armStartupWatchdog(): StartupWatchdogHandle | null {
 async function main(): Promise<void> {
   const watchdog = armStartupWatchdog();
   const server = new EvoClawServer();
+  server.startupPhaseReporter = watchdog?.report ?? null;
   await server.start();
   watchdog?.disarm();
 }

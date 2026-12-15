@@ -212,9 +212,11 @@ export class SessionSearch {
       sessionId,
       parentSessionId: info?.parentSessionId ?? info?.predecessorSessionId,
       score: 0,
-      snippet: anchorIdx >= 0
-        ? shapeMessage(transcript[anchorIdx]).content
-        : "",
+      snippet: (() => {
+        if (anchorIdx < 0) return "";
+        const shaped = shapeMessage(transcript[anchorIdx]);
+        return shaped.content_truncated ? `${shaped.content}…（已截断）` : shaped.content;
+      })(),
       messageWindow,
       timestamp: info?.createdAt ?? new Date(0).toISOString(),
       source: info?.source,

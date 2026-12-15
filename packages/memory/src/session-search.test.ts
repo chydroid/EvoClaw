@@ -397,7 +397,8 @@ describe("SessionSearch", () => {
       const msg = result.messageWindow![0];
       expect(msg.content).toHaveLength(2000);
       expect(msg.content_truncated).toBe(true);
-      expect(result.snippet).toHaveLength(2000);
+      expect(result.snippet).toContain("已截断");
+      expect(result.snippet).toContain("X".repeat(100));
     });
 
     it("未超限消息不变，不产生截断标记", async () => {

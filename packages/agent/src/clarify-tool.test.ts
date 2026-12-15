@@ -375,6 +375,15 @@ describe("clarify-tool: 批量 questions", () => {
     expect(r.outcome).toBe("answered");
   });
 
+  it("多选字符串答案中的逗号不得切碎自由文本", async () => {
+    const cb = vi.fn(async () => ({ answers: { q0: "dev, staging (custom)" }, outcome: "answered" }));
+    const r = await clarifyTool({
+      questions: [{ question: "regions?", choices: ["prod", "dev"], multi_select: true }],
+      batchCallback: cb,
+    });
+    expect(r.responses?.[0].user_response).toEqual(["dev, staging (custom)"]);
+  });
+
   it("未答/跳过状态区分，空串按 skipped", async () => {
     const cb = vi.fn(async () => ({ answers: { q0: "" }, outcome: "partial" }));
     const r = await clarifyTool({

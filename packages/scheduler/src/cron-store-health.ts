@@ -114,7 +114,11 @@ export function degradedStatus(store: string): {
   };
 }
 
-/** 探测 store 是否恢复：尝试创建一个空探针文件，成功返回 null，失败返回错误。 */
+/**
+ * 探测 store 是否恢复：尝试创建一个空探针文件，成功返回 null，失败返回错误。
+ * 豁免 atomicWriteFile 约定：探针文件创建后立即删除，不承载任何持久状态，
+ * 原子写（temp + fsync + rename）在此只会掩盖目标目录的真实写权限问题。
+ */
 function probe(store: string): NodeJS.ErrnoException | null {
   try {
     fs.mkdirSync(store, { recursive: true });

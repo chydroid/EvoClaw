@@ -287,10 +287,25 @@ export function buildBatchResult(
         const text = String(v ?? "").trim();
         return backMap.get(text) ?? stripRecommended(text);
       };
-      value = entry.multiSelect && Array.isArray(raw)
-        ? raw.map(mapOne)
-        : entry.multiSelect && typeof raw === "string"
-          ? raw.split(",").map((s) => mapOne(s))
+      // 多选（Hermes `_clean_answer` 对齐）：数组/JSON 数组字符串按元素回映射，
+      // 普通字符串作为一条自由文本整体保留——含逗号的自定义答案不得被切碎。
+      let multiRaw: unknown[] | null = null;
+      if (entry.multiSelect) {
+        if (Array.isArray(raw)) {
+          multiRaw = raw;
+        } else if (typeof raw === "string") {
+          try {
+            const parsed: unknown = JSON.parse(raw);
+            if (Array.isArray(parsed)) multiRaw = parsed;
+          } catch {
+            // 非 JSON → 作为一条普通文本，见下方回退
+          }
+        }
+      }
+      value = multiRaw
+        ? multiRaw.map(mapOne)
+        : entry.multiSelect
+          ? [mapOne(raw)]
           : mapOne(raw);
     }
     return {
