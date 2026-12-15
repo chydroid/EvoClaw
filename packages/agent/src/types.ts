@@ -124,7 +124,9 @@ export interface AgentProgressEvent {
      * 转发 → SSE `usage` 事件 → WebChatPage 即时刷新分子/进度条。
      * `promptTokens === 0` 表示本次调用 provider 未回报 usage，前端忽略。
      */
-    | "usage";
+    | "usage"
+    /** MCP 长时工具调用期间的进度更新（Hermes tool.progress 对齐） */
+    | "tool_progress";
   phase?: TaskStatus["phase"];
   detail: string;
   progress?: number;
@@ -132,6 +134,14 @@ export interface AgentProgressEvent {
   toolArgs?: Record<string, unknown>;
   toolResult?: string;
   toolError?: boolean;
+  /** tool_progress 事件：本次工具调用 id（对齐 Hermes tool_call_id）。 */
+  toolCallId?: string;
+  /** tool_progress 事件：server 上报的原始进度值。 */
+  toolProgress?: number;
+  /** tool_progress 事件：server 上报的总量（无总量时为 undefined）。 */
+  toolProgressTotal?: number;
+  /** tool_progress 事件：0–100 百分比（无总量时为 undefined）。 */
+  toolProgressPercent?: number;
   providerName?: string;
   round?: number;
   /** Accumulated reply content (sent for backward-compat with status events). */

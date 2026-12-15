@@ -227,3 +227,45 @@ describe("MCPClientTransport.callTool：outputSchema 降级（R23G）", () => {
       .rejects.toThrow(/output schema/);
   });
 });
+
+describe("MCPClientTransport.callTool：notifications/progress 中继（Hermes tool.progress）", () => {
+  it("有 reporter 时给 SDK 挂 onprogress，通知按 (progress,total,message) 转发且有节流", async () => {
+    const { createToolProgressReporter, runWithToolCallContext } = await import("@evoclaw/agent");
+    const received: Array<{ progress?: number; total?: number; msg?: string }> = [];
+    const cb = vi.fn((ev: { toolProgress?: number; toolProgressTotal?: number; detail: string }) => {
+      received.push({ progress: ev.toolProgress, total: ev.toolProgressTotal, msg: ev.detail });
+    });
+    let clock = 0;
+    const reporter = createToolProgressReporter(cb, { toolName: "mcp__srv__long", now: () => clock });
+
+    const callTool = vi.fn(async (_params: unknown, _schema: unknown, options: { onprogress?: (u: { progress: number; total?: number; message?: string }) => void }) => {
+      options.onprogress?.({ progress: 1, total: 10, message: "开始" });
+      clock += 100;
+      options.onprogress?.({ progress: 2, total: 10, message: "节流丢弃" });
+      clock += 500;
+      options.onprogress?.({ progress: 10, total: 10, message: "完成" });
+      return { content: [] };
+    });
+    const t = makeTransport("srv");
+    setClient(t, { callTool, request: vi.fn() });
+
+    await runWithToolCallContext({ sessionId: "s", runId: "r", reportProgress: reporter }, () =>
+      t.callTool({ toolName: "long", args: {}, signal: new AbortController().signal }),
+    );
+
+    const options = callTool.mock.calls[0]?.[2] as { onprogress?: unknown; signal?: unknown };
+    expect(typeof options.onprogress).toBe("function");
+    expect(options.signal).toBeDefined();
+    expect(received.map((r) => r.progress)).toEqual([1, 10]);
+    expect(received[1].msg).toBe("完成");
+  });
+
+  it("无 reporter 时不给 SDK 传 onprogress（行为与旧版一致）", async () => {
+    const callTool = vi.fn(async () => ({ content: [] }));
+    const t = makeTransport("srv");
+    setClient(t, { callTool, request: vi.fn() });
+    await t.callTool({ toolName: "ping", args: {}, signal: new AbortController().signal });
+    const options = callTool.mock.calls[0]?.[2] as { onprogress?: unknown };
+    expect(options.onprogress).toBeUndefined();
+  });
+});

@@ -43,6 +43,7 @@ import { normalizeToolActionArg, normalizeToolArgumentAliases } from "./tool-arg
 import { coerceToolArguments, recordToolArgumentCoercion } from "./tool-argument-coercer";
 import { toolQualityManager } from "./enhancement-runtime";
 import { runWithToolCallContext } from "./tool-call-context";
+import { createToolProgressReporter } from "./tool-progress";
 import { resolveContextWindow } from "./model-context-window";
 import { estimateMessagesTokens } from "./error-classifier";
 import { estimateTokensCached, estimateMessagesTokensCached } from "./token-estimate-cache";
@@ -8747,7 +8748,17 @@ if (deps.contextPruningManager && !prunerNoop) {
                   const argsWithSignal = { ...args, _signal: toolAbortController.signal };
                   try {
                     const toolPromise = runWithToolCallContext(
-                      { sessionId, runId: toolRunId },
+                      {
+                        sessionId,
+                        runId: toolRunId,
+                        // Hermes bound_tool_progress：每次工具调用绑定一个节流上报器，
+                        // 工具内部（如 MCP transport）从 ALS 取用，挂到 server 的
+                        // notifications/progress 上；无回调时是 no-op。
+                        reportProgress: createToolProgressReporter(onProgress, {
+                          toolName,
+                          toolCallId: tc.id,
+                        }),
+                      },
                       () => toolEntry.handler(argsWithSignal),
                     );
                     toolPromise.catch(() => {}); // 防止超时后 unhandledRejection

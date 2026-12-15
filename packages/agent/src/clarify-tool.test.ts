@@ -5,6 +5,12 @@ import {
   clarifyError,
   clarifySuccess,
   checkClarifyRequirements,
+  MAX_CHOICE_CHARS,
+  MAX_QUESTIONS,
+  normalizeQuestions,
+  RECOMMENDED_LABEL,
+  stripRecommended,
+  markRecommended,
   ClarifyGateway,
   getClarifyGateway,
   _resetClarifyGatewayForTests,
@@ -56,6 +62,44 @@ describe("clarify-tool: flattenChoice", () => {
   });
 });
 
+// ── 推荐标记与展示文案清洗（Hermes clarify_tool 对齐）────────────────
+describe("clarify-tool: recommended label", () => {
+  it("markRecommended 幂等，单选项不标记", () => {
+    expect(markRecommended(["only"])).toEqual(["only"]);
+    expect(markRecommended(["best", "alt"])).toEqual([`best ${RECOMMENDED_LABEL}`, "alt"]);
+    expect(markRecommended([`best ${RECOMMENDED_LABEL}`, "alt"])).toEqual([
+      `best ${RECOMMENDED_LABEL}`,
+      "alt",
+    ]);
+  });
+
+  it("stripRecommended 只剥展示标记，保留正常文案", () => {
+    expect(stripRecommended(`staging ${RECOMMENDED_LABEL}`)).toBe("staging");
+    expect(stripRecommended("staging")).toBe("staging");
+    expect(stripRecommended("")).toBe("");
+  });
+
+  it("用户选了带标记的展示文案 → user_response 回映射为原始选项", async () => {
+    const cb = vi.fn(async (_q: string, choices: string[] | null) => choices![0]);
+    const r = await clarifyTool({ question: "target?", choices: ["staging", "prod"], callback: cb });
+    expect(cb.mock.calls[0][1]).toEqual([`staging ${RECOMMENDED_LABEL}`, "prod"]);
+    expect(r.choices_offered).toEqual(["staging", "prod"]);
+    expect(r.choices_shown).toEqual([`staging ${RECOMMENDED_LABEL}`, "prod"]);
+    expect(r.user_response).toBe("staging");
+  });
+
+  it("超长选项在源端拒绝", async () => {
+    const cb = vi.fn(async () => "x");
+    const r = await clarifyTool({
+      question: "Q?",
+      choices: ["y".repeat(MAX_CHOICE_CHARS + 1)],
+      callback: cb,
+    });
+    expect(r.error).toContain(`limit is ${MAX_CHOICE_CHARS}`);
+    expect(cb).not.toHaveBeenCalled();
+  });
+});
+
 // ── clarifyError / clarifySuccess / checkClarifyRequirements ──────────
 describe("clarify-tool: result helpers", () => {
   it("clarifyError wraps message", () => {
@@ -96,7 +140,7 @@ describe("clarify-tool: clarifyTool", () => {
       callback: cb,
     });
     expect(r.choices_offered).toEqual(["a", "b", "c", "d"]);
-    expect(cb).toHaveBeenCalledWith("Q?", ["a", "b", "c", "d"]);
+    expect(cb).toHaveBeenCalledWith("Q?", [`a ${RECOMMENDED_LABEL}`, "b", "c", "d"]);
   });
 
   it("dict-shaped choices are flattened before reaching callback", async () => {
@@ -106,7 +150,7 @@ describe("clarify-tool: clarifyTool", () => {
       choices: [{ label: "Yes" }, { description: "Maybe" }, "No"],
       callback: cb,
     });
-    expect(cb).toHaveBeenCalledWith("Q?", ["Yes", "Maybe", "No"]);
+    expect(cb).toHaveBeenCalledWith("Q?", [`Yes ${RECOMMENDED_LABEL}`, "Maybe", "No"]);
   });
 
   it("no callback → context error", async () => {
@@ -290,5 +334,60 @@ describe("clarify-tool: singleton", () => {
     const b = getClarifyGateway();
     expect(b).not.toBe(a);
     expect(b.hasPending("sx")).toBe(false);
+  });
+});
+
+// ── 批量问题（Hermes questions 数组）──────────────────────────────────
+describe("clarify-tool: 批量 questions", () => {
+  it("qid 稳定 q0/q1，超 MAX_QUESTIONS 拒绝", () => {
+    const { normalized, error } = normalizeQuestions([
+      { question: "A?" },
+      { question: "B?", choices: ["x", "y"], multi_select: true },
+    ]);
+    expect(error).toBeUndefined();
+    expect(normalized.map((q) => q.qid)).toEqual(["q0", "q1"]);
+    expect(normalized[1].choicesShown).toEqual([`x ${RECOMMENDED_LABEL}`, "y"]);
+    expect(normalized[1].multiSelect).toBe(true);
+
+    const tooMany = Array.from({ length: MAX_QUESTIONS + 1 }, (_, i) => ({ question: `Q${i}?` }));
+    expect(normalizeQuestions(tooMany).error).toMatch(/at most 5/);
+  });
+
+  it("batchCallback 按 qid 汇总状态，展示副本映射回原始选项", async () => {
+    const cb = vi.fn(async (questions) => ({
+      answers: {
+        q0: `staging ${RECOMMENDED_LABEL}`,
+        q1: ["prod", "dev (custom)"],
+      },
+      outcome: "answered",
+    }));
+    const r = await clarifyTool({
+      questions: [
+        { question: "target?", choices: ["staging", "prod"] },
+        { question: "regions?", choices: ["prod", "dev"], multi_select: true },
+      ],
+      batchCallback: cb,
+    });
+    expect(cb).toHaveBeenCalledTimes(1);
+    expect(r.responses?.map((x) => x.status)).toEqual(["answered", "answered"]);
+    expect(r.responses?.[0].user_response).toBe("staging");
+    expect(r.responses?.[1].user_response).toEqual(["prod", "dev (custom)"]);
+    expect(r.outcome).toBe("answered");
+  });
+
+  it("未答/跳过状态区分，空串按 skipped", async () => {
+    const cb = vi.fn(async () => ({ answers: { q0: "" }, outcome: "partial" }));
+    const r = await clarifyTool({
+      questions: [{ question: "A?" }, { question: "B?" }],
+      batchCallback: cb,
+    });
+    expect(r.responses?.map((x) => x.status)).toEqual(["skipped", "unanswered"]);
+  });
+
+  it("老平台无 batchCallback 时逐题走单题回调", async () => {
+    const cb = vi.fn(async () => "answer");
+    const r = await clarifyTool({ questions: [{ question: "A?" }, { question: "B?" }], callback: cb });
+    expect(cb).toHaveBeenCalledTimes(2);
+    expect(r.responses?.every((x) => x.status === "answered")).toBe(true);
   });
 });

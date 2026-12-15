@@ -384,6 +384,39 @@ describe("SessionSearch", () => {
       expect(result.messageWindow![1].content).toBe("Message 2");
     });
 
+    it("Hermes 对齐：单条消息回读封顶 2000 字符并标记截断", async () => {
+      const provider = new FakeProvider();
+      const longContent = "X".repeat(2500);
+      provider.addSession(
+        makeInfo("sess-1"),
+        [makeTurn("assistant", longContent, { metadata: { id: "m1" } })],
+      );
+
+      const search = new SessionSearch(fts, provider);
+      const result = await search.scroll("sess-1", "m1", 1);
+      const msg = result.messageWindow![0];
+      expect(msg.content).toHaveLength(2000);
+      expect(msg.content_truncated).toBe(true);
+      expect(result.snippet).toHaveLength(2000);
+    });
+
+    it("未超限消息不变，不产生截断标记", async () => {
+      const provider = new FakeProvider();
+      provider.addSession(
+        makeInfo("sess-1"),
+        [makeTurn("assistant", "short", { metadata: { id: "m1" } })],
+      );
+
+      const search = new SessionSearch(fts, provider);
+      const result = await search.scroll("sess-1", "m1", 1);
+      expect(result.messageWindow![0]).toEqual({
+        role: "assistant",
+        content: "short",
+        messageId: "m1",
+      });
+      expect(result.messageWindow![0].content_truncated).toBeUndefined();
+    });
+
     it("returns empty window when transcript is empty", async () => {
       const provider = new FakeProvider();
       provider.addSession(makeInfo("sess-1"), []);

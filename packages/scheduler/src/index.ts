@@ -5,6 +5,18 @@ export type {
   ScheduleStats,
 } from "./schedule-manager";
 
+// Cron store health（Hermes cron/store_health.py 对齐）：不可写磁盘降级 + 节流重探测
+export {
+  degradedStatus,
+  dispatchBlocked,
+  isUnwritableError,
+  noteUnwritable,
+  noteWritable,
+  resetStoreHealth,
+  STORE_PROBE_INTERVAL_MS,
+} from "./cron-store-health";
+export type { StoreDegradedRecord } from "./cron-store-health";
+
 // R25（对标 hermes cron/jobs.py parse_schedule）：自然语言 schedule 串 → cron/interval/once/timestamp
 export {
   parseNlSchedule,

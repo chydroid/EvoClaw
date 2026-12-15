@@ -15,7 +15,19 @@ export interface ToolRuntimeContext {
   sessionId: string;
   /** 单次 chat()/turn 的运行标识；程序化脚本的 RPC token 与之绑定 */
   runId: string;
+  /** 当前工具调用的进度上报器（Hermes tool_progress_relay 对齐） */
+  reportProgress?: ToolProgressReporter;
 }
+
+/**
+ * 单次工具调用的进度回调签名（Hermes `ProgressReporter` 对齐）。
+ * `total` 为 undefined 表示 server 未给总数，`percent` 由 reporter 计算。
+ */
+export type ToolProgressReporter = (
+  progress: number,
+  total?: number | null,
+  message?: string | null,
+) => void;
 
 const storage = new AsyncLocalStorage<ToolRuntimeContext>();
 
@@ -27,4 +39,9 @@ export function runWithToolCallContext<T>(ctx: ToolRuntimeContext, fn: () => T):
 /** 当前异步调用链的工具上下文；顶层（无上下文）返回 undefined */
 export function getCurrentToolCallContext(): ToolRuntimeContext | undefined {
   return storage.getStore();
+}
+
+/** 当前工具调用的进度上报器；无上报器/上下文外返回 null。 */
+export function getCurrentToolProgress(): ToolProgressReporter | null {
+  return storage.getStore()?.reportProgress ?? null;
 }

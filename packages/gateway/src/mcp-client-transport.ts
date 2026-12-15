@@ -17,6 +17,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { CreateMessageRequestSchema, CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { buildMcpSafeEnv } from "@evoclaw/security";
+import { getCurrentToolProgress } from "@evoclaw/agent";
 import { OAuthTokenReadError } from "./mcp-oauth.js";
 import {
   createSamplingHandler,
@@ -479,10 +480,29 @@ export class MCPClientTransport {
       throw new Error(`MCP server "${this.name}" is not connected`);
     }
     try {
+      // Hermes 对齐（tool_progress_relay）：SDK 在提供 onprogress 时自动给
+      // tools/call 注入 _meta.progressToken，并把 notifications/progress 分发到
+      // 这里。progress reporter 由本次工具调用的 ALS 上下文提供（每次调用独立
+      // 节流、自动归属会话/onProgress）；无 reporter（如直接经 MCPGateway 调用）
+      // 时不传 onprogress，SDK 行为与旧版完全一致。
+      const report = getCurrentToolProgress();
       return await this.client.callTool(
         { name: params.toolName, arguments: params.args },
         undefined,
-        { signal: params.signal },
+        {
+          signal: params.signal,
+          ...(report
+            ? {
+                onprogress: (update: { progress: number; total?: number; message?: string }) => {
+                  try {
+                    report(update.progress, update.total ?? null, update.message ?? null);
+                  } catch {
+                    // 上报绝不影响工具调用本身
+                  }
+                },
+              }
+            : {}),
+        },
       );
     } catch (err) {
       // ── R23F+R24G：会话过期 **或** 连接丢失（stdio 崩溃 in-flight reject）→ 重连 + 只读工具重放一次 ──

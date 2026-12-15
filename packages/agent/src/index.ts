@@ -15,8 +15,14 @@ export type {
   SkillQualityHintProvider,
 } from "./agent-model-executor";
 export { destroyHttpAgents } from "./llm-caller";
-export { runWithToolCallContext, getCurrentToolCallContext } from "./tool-call-context";
-export type { ToolRuntimeContext } from "./tool-call-context";
+export {
+  runWithToolCallContext,
+  getCurrentToolCallContext,
+  getCurrentToolProgress,
+} from "./tool-call-context";
+export type { ToolRuntimeContext, ToolProgressReporter } from "./tool-call-context";
+export { TOOL_PROGRESS_EVENT, createToolProgressReporter } from "./tool-progress";
+export type { ToolProgressReporterOptions } from "./tool-progress";
 // v0.36: 可持久化超长任务引擎（断点续跑，超时不再失败）
 export { DurableTaskRunner, getDurableTaskRunner, resetDurableTaskRunner } from "./durable-task-runner";
 export type { DurableTask, DurableTaskStatus, ResumeDriver, DeliverFn } from "./durable-task-runner";
@@ -617,11 +623,22 @@ export {
   _resetClarifyGatewayForTests,
   CLARIFY_SCHEMA,
   MAX_CHOICES,
+  MAX_QUESTIONS,
+  MAX_CHOICE_CHARS,
+  RECOMMENDED_LABEL,
+  stripRecommended,
+  markRecommended,
+  normalizeQuestions,
+  buildBatchResult,
   DEFAULT_CLARIFY_TIMEOUT_MS,
 } from "./clarify-tool";
 export type {
   ClarifyCallback,
+  ClarifyBatchCallback,
   ClarifyResult,
+  ClarifyQuestionResponse,
+  ClarifyQuestionInput,
+  NormalizedQuestion,
   ClarifyEntry,
 } from "./clarify-tool";
 

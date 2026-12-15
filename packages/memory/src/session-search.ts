@@ -24,11 +24,17 @@ export interface SessionSearchResult {
   score: number;
   snippet: string;
   /** DISCOVERY/SCROLL 模式下的 ±N 消息窗口 */
-  messageWindow?: Array<{ role: string; content: string; messageId: string }>;
+  messageWindow?: Array<{
+    role: string;
+    content: string;
+    messageId?: string;
+    /** Hermes `_READ_MAX_CONTENT` 对齐：超长消息被截断时标记，避免静默丢信息 */
+    content_truncated?: boolean;
+  }>;
   /** 会话起始 bookend（前几条消息） */
-  bookendStart?: Array<{ role: string; content: string }>;
+  bookendStart?: Array<{ role: string; content: string; content_truncated?: boolean }>;
   /** 会话结尾 bookend（后几条消息） */
-  bookendEnd?: Array<{ role: string; content: string }>;
+  bookendEnd?: Array<{ role: string; content: string; content_truncated?: boolean }>;
   timestamp: string;
   /** 会话来源（cron/scheduler/subagent/tool 等），用于过滤和排序 */
   source?: string;
@@ -74,6 +80,32 @@ export interface SessionTurnLike {
 const DEFAULT_DISCOVERY_WINDOW = 5;
 /** bookend 默认条数 */
 const DEFAULT_BOOKEND_SIZE = 2;
+
+/**
+ * 单条消息回读上限（Hermes `_READ_MAX_CONTENT` 对齐）。
+ * 一条超长的归档工具结果能把召回成本从 50K 抬到 89K token；
+ * 超限时截断并标记 `content_truncated`，模型可按需 scroll 定位原文。
+ */
+const READ_MAX_CONTENT = 2000;
+
+interface ShapedMessage {
+  role: string;
+  content: string;
+  messageId?: string;
+  content_truncated?: boolean;
+}
+
+/** 统一裁剪回读消息内容，避免裸 `t.content` 把整段归档灌进上下文。 */
+function shapeMessage(t: SessionTurnLike, messageId?: string): ShapedMessage {
+  const raw = t.content ?? "";
+  const truncated = raw.length > READ_MAX_CONTENT;
+  return {
+    role: t.role,
+    content: truncated ? raw.slice(0, READ_MAX_CONTENT) : raw,
+    ...(messageId !== undefined ? { messageId } : {}),
+    ...(truncated ? { content_truncated: true } : {}),
+  };
+}
 
 export class SessionSearch {
   /** 稳定排序时压后的来源（cron/scheduler 触发的会话） */
@@ -172,17 +204,17 @@ export class SessionSearch {
     const end = Math.min(transcript.length, anchorIdx + half + 1);
     const windowTurns = transcript.slice(start, end);
 
-    const messageWindow = windowTurns.map((t, i) => ({
-      role: t.role,
-      content: t.content ?? "",
-      messageId: this.deriveMessageId(t, start + i),
-    }));
+    const messageWindow = windowTurns.map((t, i) =>
+      shapeMessage(t, this.deriveMessageId(t, start + i)),
+    );
 
     return {
       sessionId,
       parentSessionId: info?.parentSessionId ?? info?.predecessorSessionId,
       score: 0,
-      snippet: anchorIdx >= 0 ? (transcript[anchorIdx].content ?? "") : "",
+      snippet: anchorIdx >= 0
+        ? shapeMessage(transcript[anchorIdx]).content
+        : "",
       messageWindow,
       timestamp: info?.createdAt ?? new Date(0).toISOString(),
       source: info?.source,
@@ -279,25 +311,17 @@ export class SessionSearch {
     const start = Math.max(0, anchorIdx - half);
     const end = Math.min(transcript.length, anchorIdx + half + 1);
 
-    result.messageWindow = transcript.slice(start, end).map((t, i) => ({
-      role: t.role,
-      content: t.content ?? "",
-      messageId: this.deriveMessageId(t, start + i),
-    }));
+    result.messageWindow = transcript.slice(start, end).map((t, i) =>
+      shapeMessage(t, this.deriveMessageId(t, start + i)),
+    );
 
     // bookend：会话首尾各 DEFAULT_BOOKEND_SIZE 条
     const bookendSize = Math.min(DEFAULT_BOOKEND_SIZE, transcript.length);
     if (bookendSize > 0) {
-      result.bookendStart = transcript.slice(0, bookendSize).map((t) => ({
-        role: t.role,
-        content: t.content ?? "",
-      }));
+      result.bookendStart = transcript.slice(0, bookendSize).map((t) => shapeMessage(t));
       result.bookendEnd = transcript
         .slice(transcript.length - bookendSize)
-        .map((t) => ({
-          role: t.role,
-          content: t.content ?? "",
-        }));
+        .map((t) => shapeMessage(t));
     }
   }
 

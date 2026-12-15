@@ -22,8 +22,39 @@
 // ── Constants ─────────────────────────────────────────────────────────
 import * as crypto from "crypto";
 
-/** Maximum number of predefined choices the agent can offer. */
+/** Maximum number of predefined choices the agent can offer per question. */
 export const MAX_CHOICES = 4;
+
+/** Hermes `MAX_QUESTIONS`：一次调用可独立提出 1–5 个问题。 */
+export const MAX_QUESTIONS = 5;
+
+/**
+ * Hermes `MAX_CHOICE_CHARS`：选项过长时各渲染端会静默丢弃该选项，
+ * 但 `choices_offered` 又声称已展示，模型据此误判。源端直接拒绝。
+ */
+export const MAX_CHOICE_CHARS = 8000;
+
+/**
+ * Hermes `RECOMMENDED_LABEL`：第一个选项（schema 约定最优优先）统一加标记，
+ * 在单一入口完成，所有端渲染一致。
+ */
+export const RECOMMENDED_LABEL = "(Recommended)";
+
+/** 去掉展示层标记，保证 `user_response` 永不把 presentation 泄漏给模型。 */
+export function stripRecommended(text: string): string {
+  const trimmed = String(text ?? "").trim();
+  return trimmed.toLowerCase().endsWith(RECOMMENDED_LABEL.toLowerCase())
+    ? trimmed.slice(0, -RECOMMENDED_LABEL.length).trim()
+    : trimmed;
+}
+
+/** 给第一个选项打推荐标记；幂等，单个选项无需比较则不标记。 */
+export function markRecommended(choices: string[]): string[] {
+  if (choices.length < 2) return choices;
+  const first = choices[0].trim();
+  if (!first || first !== stripRecommended(first)) return choices;
+  return [`${first} ${RECOMMENDED_LABEL}`, ...choices.slice(1)];
+}
 
 // ── _flatten_choice ───────────────────────────────────────────────────
 /**
@@ -64,10 +95,13 @@ export function flattenChoice(c: unknown): string {
 export const CLARIFY_SCHEMA = {
   name: "clarify",
   description:
-    "Ask the user a question when you need clarification, feedback, or a " +
-    "decision before proceeding. Supports two modes:\n\n" +
-    "1. **Multiple choice** — provide up to 4 choices. The user picks one " +
-    "or types their own answer via a 5th 'Other' option.\n" +
+    "Ask the user one or more questions when you need clarification, feedback, or a " +
+    "decision before proceeding. Pass INDEPENDENT questions together in `questions` " +
+    "(1–5 entries) so the user answers them in one round; a single question may use " +
+    "the legacy `question`/`choices` fields. Modes:\n\n" +
+    "1. **Multiple choice** — provide up to 4 choices per question (best first; the " +
+    "first is automatically marked '(Recommended)'). The user picks one " +
+    "(or several with multi_select=true) or types their own answer via 'Other'.\n" +
     "2. **Open-ended** — omit choices entirely. The user types a free-form " +
     "response.\n\n" +
     "CRITICAL: when you are offering options, put each option ONLY in the " +
@@ -87,6 +121,23 @@ export const CLARIFY_SCHEMA = {
   parameters: {
     type: "object",
     properties: {
+      questions: {
+        type: "array",
+        maxItems: MAX_QUESTIONS,
+        description:
+          "Preferred: 1–5 independent questions in one call. Each entry is " +
+          "{question, choices?, multi_select?}; choices is an array of 1–4 " +
+          "strings. Put each option ONLY in choices, never in the question text.",
+        items: {
+          type: "object",
+          properties: {
+            question: { type: "string" },
+            choices: { type: "array", items: { type: "string" }, maxItems: MAX_CHOICES },
+            multi_select: { type: "boolean", description: "Allow picking several choices (only with choices)." },
+          },
+          required: ["question"],
+        },
+      },
       question: {
         type: "string",
         description:
@@ -121,12 +172,139 @@ export type ClarifyCallback = (
   choices: string[] | null,
 ) => string | Promise<string>;
 
+/** 批量模式回调：收到规范化问题列表，返回按 qid 索引的答案（或纯文本/取消）。 */
+export type ClarifyBatchCallback = (
+  questions: NormalizedQuestion[],
+) => { answers?: Record<string, unknown>; outcome?: string; notice?: string } | string | Promise<{ answers?: Record<string, unknown>; outcome?: string; notice?: string } | string>;
+
 // ── Tool result shape ─────────────────────────────────────────────────
+/** 多问一答的单题答复（Hermes `_result` 对齐）。 */
+export interface ClarifyQuestionResponse {
+  question: string;
+  choices_offered: string[] | null;
+  status: "answered" | "skipped" | "unanswered";
+  user_response: string | string[] | null;
+}
+
 export interface ClarifyResult {
   question?: string;
   choices_offered?: string[] | null;
+  /** 展示给用户的选项（可能含 `(Recommended)` 标记），仅用于 UI 回显。 */
+  choices_shown?: string[] | null;
   user_response?: string;
+  /** 批量问题（questions 参数）：每题一条响应。 */
+  responses?: ClarifyQuestionResponse[];
+  /** 等待结束方式（callback 提供的 outcome）。 */
+  outcome?: string;
+  notice?: string;
   error?: string;
+}
+
+/** 批量问题的单题输入。 */
+export interface ClarifyQuestionInput {
+  question: string;
+  choices?: unknown[] | null;
+  multi_select?: boolean;
+}
+
+/** normalized 单题（qid 稳定线路 id；choices 已打推荐标记）。 */
+interface NormalizedQuestionBase {
+  qid: string;
+  question: string;
+  choices: string[] | null;
+  choicesShown: string[] | null;
+  multiSelect: boolean;
+}
+export type NormalizedQuestion = NormalizedQuestionBase;
+
+/**
+ * 规范化批量问题（Hermes `_normalize_questions` 对齐）：
+ * 校验数量/文本/选项，生成稳定 qid（q0…），标注推荐选项与 multi_select。
+ */
+export function normalizeQuestions(questions: unknown): { normalized: NormalizedQuestion[]; error?: string } {
+  if (!Array.isArray(questions) || questions.length === 0) {
+    return { normalized: [], error: `questions must be a non-empty array (1–${MAX_QUESTIONS}).` };
+  }
+  if (questions.length > MAX_QUESTIONS) {
+    return { normalized: [], error: `questions supports at most ${MAX_QUESTIONS} items.` };
+  }
+  const normalized: NormalizedQuestion[] = [];
+  for (let index = 0; index < questions.length; index++) {
+    const item = questions[index];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return { normalized: [], error: `questions[${index}] must be an object.` };
+    }
+    const q = item as Record<string, unknown>;
+    const text = String(q.question ?? "").trim();
+    if (!text) return { normalized: [], error: `questions[${index}].question must be non-empty text.` };
+
+    let choices: string[] | null = null;
+    if (q.choices !== null && q.choices !== undefined) {
+      if (!Array.isArray(q.choices)) {
+        return { normalized: [], error: `questions[${index}].choices must be a list.` };
+      }
+      const flattened = q.choices.map((c) => flattenChoice(c)).filter((s) => s.length > 0);
+      const tooLong = flattened.find((c) => c.length > MAX_CHOICE_CHARS);
+      if (tooLong) {
+        return { normalized: [], error: `questions[${index}].choices contains a ${tooLong.length}-character choice; limit is ${MAX_CHOICE_CHARS}.` };
+      }
+      if (flattened.length > 0) choices = flattened.slice(0, MAX_CHOICES);
+      else if (q.choices.length > 0) {
+        return { normalized: [], error: `questions[${index}].choices entries are all blank.` };
+      }
+    }
+    normalized.push({
+      qid: `q${index}`,
+      question: text,
+      choices,
+      choicesShown: choices ? markRecommended([...choices]) : null,
+      multiSelect: Boolean(q.multi_select) && Boolean(choices),
+    });
+  }
+  return { normalized };
+}
+
+/** 把每题的回答按 qid 汇总为批量结果（Hermes `_result` 对齐）。 */
+export function buildBatchResult(
+  normalized: NormalizedQuestion[],
+  answers: Record<string, unknown> | null | undefined,
+  outcome: string,
+  notice?: string,
+): ClarifyResult {
+  const reply = answers ?? {};
+  const responses: ClarifyQuestionResponse[] = normalized.map((entry) => {
+    const raw = reply[entry.qid];
+    const hasKey = Object.prototype.hasOwnProperty.call(reply, entry.qid);
+    const isEmpty = raw === null || raw === undefined || raw === "";
+    let value: string | string[] | null = null;
+    if (!isEmpty) {
+      // 把展示副本（含推荐标记）映射回原始选项；按位置对齐而非按字符串相等。
+      const backMap = new Map<string, string>();
+      (entry.choicesShown ?? []).forEach((shown, i) => {
+        if (entry.choices?.[i] !== undefined) backMap.set(shown, entry.choices[i]);
+      });
+      const mapOne = (v: unknown): string => {
+        const text = String(v ?? "").trim();
+        return backMap.get(text) ?? stripRecommended(text);
+      };
+      value = entry.multiSelect && Array.isArray(raw)
+        ? raw.map(mapOne)
+        : entry.multiSelect && typeof raw === "string"
+          ? raw.split(",").map((s) => mapOne(s))
+          : mapOne(raw);
+    }
+    return {
+      question: entry.question,
+      choices_offered: entry.choices,
+      status: value ? "answered" : hasKey ? "skipped" : "unanswered",
+      user_response: value || null,
+    };
+  });
+  return {
+    responses,
+    outcome,
+    ...(notice ? { notice: String(notice) } : {}),
+  };
 }
 
 export function clarifyError(message: string): ClarifyResult {
@@ -137,11 +315,21 @@ export function clarifySuccess(
   question: string,
   choices: string[] | null,
   userResponse: string,
+  choicesShown?: string[] | null,
 ): ClarifyResult {
+  // 把展示标记映射回原始选项：用户点了「staging (Recommended)」，
+  // 模型应看到 `staging` 而不是带标记的展示文案。
+  let answer = userResponse.trim();
+  const shown = choicesShown ?? choices;
+  if (shown && choices) {
+    const idx = shown.findIndex((c) => c.trim() === answer);
+    if (idx >= 0 && idx < choices.length) answer = choices[idx];
+  }
   return {
     question,
     choices_offered: choices,
-    user_response: userResponse.trim(),
+    ...(choicesShown && choicesShown !== choices ? { choices_shown: choicesShown } : {}),
+    user_response: stripRecommended(answer),
   };
 }
 
@@ -154,11 +342,43 @@ export function clarifySuccess(
  * prefer structured returns and let the caller choose the serialization.
  */
 export async function clarifyTool(opts: {
-  question: string;
+  question?: string;
   choices?: unknown[] | null;
+  questions?: unknown;
   callback?: ClarifyCallback | null;
+  batchCallback?: ClarifyBatchCallback | null;
 }): Promise<ClarifyResult> {
-  const { callback } = opts;
+  const { callback, batchCallback } = opts;
+
+  // ── 批量问题（Hermes questions 数组；一次问 1–5 题）──
+  if (opts.questions !== undefined && opts.questions !== null) {
+    const { normalized, error } = normalizeQuestions(opts.questions);
+    if (error) return clarifyError(error);
+    if (!batchCallback && !callback) {
+      return clarifyError("Clarify tool is not available in this execution context.");
+    }
+    try {
+      if (batchCallback) {
+        const reply = await batchCallback(normalized);
+        if (typeof reply === "string") {
+          return { ...buildBatchResult(normalized, {}, "answered"), notice: reply };
+        }
+        return buildBatchResult(normalized, reply.answers, reply.outcome ?? "answered", reply.notice);
+      }
+      // 没有批量回调时（老平台），逐题走单题回调，答案按 qid 汇总。
+      const answers: Record<string, unknown> = {};
+      for (const entry of normalized) {
+        const shown = entry.choicesShown;
+        const text = await callback!(entry.question, shown);
+        answers[entry.qid] = text === "(用户未响应，已超时)" ? "" : text;
+      }
+      return buildBatchResult(normalized, answers, "answered");
+    } catch (exc) {
+      const msg = exc instanceof Error ? exc.message : String(exc);
+      return clarifyError(`Failed to get user input: ${msg}`);
+    }
+  }
+
   const question = (opts.question ?? "").trim();
   if (!question) return clarifyError("Question text is required.");
 
@@ -175,6 +395,13 @@ export async function clarifyTool(opts: {
     const flattened = opts.choices
       .map((c) => flattenChoice(c))
       .filter((s) => s.length > 0);
+    const tooLong = flattened.find((c) => c.length > MAX_CHOICE_CHARS);
+    if (tooLong) {
+      return clarifyError(
+        `Choice is ${tooLong.length} characters; the limit is ${MAX_CHOICE_CHARS}. ` +
+          `Move detail into the question text and resend.`,
+      );
+    }
     if (flattened.length > MAX_CHOICES) {
       choices = flattened.slice(0, MAX_CHOICES);
     } else if (flattened.length > 0) {
@@ -187,15 +414,17 @@ export async function clarifyTool(opts: {
     return clarifyError("Clarify tool is not available in this execution context.");
   }
 
+  // 展示副本才带推荐标记；raw choices 保持原样作为回映射真相。
+  const choicesShown = choices ? markRecommended([...choices]) : null;
   let userResponse: string;
   try {
-    userResponse = await callback(question, choices);
+    userResponse = await callback(question, choicesShown);
   } catch (exc) {
     const msg = exc instanceof Error ? exc.message : String(exc);
     return clarifyError(`Failed to get user input: ${msg}`);
   }
 
-  return clarifySuccess(question, choices, userResponse);
+  return clarifySuccess(question, choices, userResponse, choicesShown);
 }
 
 /** Clarify tool has no external requirements — always available. */

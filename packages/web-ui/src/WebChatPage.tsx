@@ -87,6 +87,7 @@ function stepToLine(step: { type: string; detail?: string; toolName?: string; to
     case "progress_summary": return detail;
     case "working": return `⚙️ ${detail}`;
     case "tool_call": return `🔧 ${step.toolName || ""}: ${detail}`;
+    case "tool_progress": return `⏳ ${step.toolName || ""}: ${detail}`;
     case "tool_result": return `${step.toolError ? "❌" : "✅"} ${step.toolName || ""}: ${detail}`;
     case "llm_call": return `🧠 ${detail}`;
     case "final": return `✅ ${detail}`;
@@ -637,7 +638,7 @@ interface SlashCommand {
 }
 
 interface ProgressStep {
-  type: "status" | "tool_call" | "tool_result" | "llm_call" | "final" | "error" | "understanding" | "progress_summary";
+  type: "status" | "tool_call" | "tool_progress" | "tool_result" | "llm_call" | "final" | "error" | "understanding" | "progress_summary";
   detail: string;
   progress?: number;
   toolName?: string;
@@ -1641,6 +1642,20 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
                       round: eventData.round,
                       timestamp: Date.now(),
                     };
+                    // MCP notifications/progress（tool_progress）：同一工具的进度
+                    // 就地更新，避免 500ms 一条把执行过程刷满；百分比进状态栏。
+                    if (step.type === "tool_progress") {
+                      setProgressSteps((prev) => {
+                        const last = prev[prev.length - 1];
+                        if (last && last.type === "tool_progress" && last.toolName === step.toolName) {
+                          return [...prev.slice(0, -1), step];
+                        }
+                        return [...prev, step];
+                      });
+                      if (typeof step.progress === "number") {
+                        setStatusMessage(`⏳ ${step.toolName || ""} ${step.progress}%`);
+                      }
+                    }
                     const isSearchOrFetchResult = step.type === "tool_result" && (step.toolName === "web_search" || step.toolName === "fetch_node_page");
                     // ★ 刷屏噪声过滤（2026-10-08）：`token` 每片段一条、
                     //   `status`+generating 每 50ms 一条，detail 恒为
@@ -1652,7 +1667,9 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
                       phase: eventData.phase as string | undefined,
                       detail: step.detail,
                     });
-                    if (!isSearchOrFetchResult && !isNoise) {
+                    if (step.type === "tool_progress") {
+                      // 上面已就地更新，不再走通用追加分支。
+                    } else if (!isSearchOrFetchResult && !isNoise) {
                       setProgressSteps((prev) => {
                         const lastStep = prev[prev.length - 1];
                         if (lastStep && lastStep.type === step.type && lastStep.toolName === step.toolName && lastStep.detail === step.detail) {
@@ -3233,6 +3250,7 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
                               }
                               let icon = "📡";
                               if (step.type === "tool_call") icon = step.toolName === "web_search" ? "🔍" : step.toolName === "fetch_node_page" ? "📄" : "🔧";
+                              else if (step.type === "tool_progress") icon = "⏳";
                               else if (step.type === "tool_result") icon = step.toolError ? "❌" : "✅";
                               else if (step.type === "llm_call") icon = "🧠";
                               return (

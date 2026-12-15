@@ -3276,9 +3276,65 @@ export class EvoClawServer {
   }
 }
 
+// ── 启动看门狗（Hermes hermes_startup_watchdog.py 对齐）──
+// 事件循环尚未存活时，其他 liveness 机制（loop watchdog / 心跳）都尚未安装。
+// 这里在 main() 之前装一个 unref 定时器：若启动在超时前未走到 SYSTEM_READY，
+// 打印诊断（进程/阶段/各线程栈近似）并以服务重启码退出，交由 supervisor 拉起。
+// 设计约束：绝不能让看门狗本身影响启动——定时器 unref，触发路径只写 stderr。
+const STARTUP_WATCHDOG_ENV = "EVOCLAW_STARTUP_WATCHDOG";
+const STARTUP_WATCHDOG_TIMEOUT_ENV = "EVOCLAW_STARTUP_WATCHDOG_TIMEOUT_MS";
+const STARTUP_WATCHDOG_DEFAULT_MS = 300_000;
+const STARTUP_WATCHDOG_MIN_MS = 30_000;
+const STARTUP_WATCHDOG_RESTART_EXIT_CODE = 75;
+let startupPhase = "process_entry";
+
+interface StartupWatchdogHandle {
+  disarm: () => void;
+  report: (phase: string) => void;
+}
+
+function armStartupWatchdog(): StartupWatchdogHandle | null {
+  const flag = String(process.env[STARTUP_WATCHDOG_ENV] ?? "").trim().toLowerCase();
+  if (flag === "0" || flag === "false" || flag === "no" || flag === "off") return null;
+  const raw = String(process.env[STARTUP_WATCHDOG_TIMEOUT_ENV] ?? "").trim();
+  const parsed = raw ? Number(raw) : NaN;
+  const timeoutMs = Number.isFinite(parsed) && parsed > 0
+    ? Math.max(parsed, STARTUP_WATCHDOG_MIN_MS)
+    : STARTUP_WATCHDOG_DEFAULT_MS;
+  const armedAt = Date.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let disarmed = false;
+  timer = setTimeout(() => {
+    if (disarmed) return;
+    const detail = [
+      `[EvoClaw] 启动看门狗触发：${timeoutMs}ms 内未就绪`,
+      `pid=${process.pid} phase=${startupPhase} armedAt=${new Date(armedAt).toISOString()}`,
+      `uptime=${process.uptime().toFixed(1)}s rss=${Math.round(process.memoryUsage().rss / 1048576)}MB`,
+    ].join("\n");
+    process.stderr.write(detail + "\n");
+    try { process.emitWarning(`startup watchdog fired at phase ${startupPhase}`); } catch { /* best-effort */ }
+    process.exit(STARTUP_WATCHDOG_RESTART_EXIT_CODE);
+  }, timeoutMs);
+  timer.unref?.();
+  return {
+    disarm: () => {
+      disarmed = true;
+      if (timer) clearTimeout(timer);
+    },
+    report: (phase: string) => {
+      startupPhase = phase;
+      if (timer) {
+        timer.refresh?.();
+      }
+    },
+  };
+}
+
 async function main(): Promise<void> {
+  const watchdog = armStartupWatchdog();
   const server = new EvoClawServer();
   await server.start();
+  watchdog?.disarm();
 }
 
 main().catch((err) => {

@@ -1,4 +1,11 @@
 import { ServiceRegistry, EventBus, atomicWriteFileSync, readJsonArraySafe } from "@evoclaw/core";
+import {
+  degradedStatus,
+  dispatchBlocked,
+  isUnwritableError,
+  noteUnwritable,
+  noteWritable,
+} from "./cron-store-health";
 import * as cron from "node-cron";
 import * as fs from "fs";
 import * as path from "path";
@@ -189,6 +196,13 @@ export interface ScheduleStats {
   totalRuns: number;
   totalErrors: number;
   lastRun?: Date;
+  /** Cron 存储健康度（Hermes store_health 对齐；不可写时任务派发被跳过）。 */
+  storeHealth?: {
+    degraded: boolean;
+    error?: string;
+    since?: string;
+    skippedRuns: number;
+  };
 }
 
 export class ScheduleManager {
@@ -668,6 +682,7 @@ export class ScheduleManager {
       lastRun: this.runHistory.length > 0
         ? this.runHistory[this.runHistory.length - 1].runAt
         : undefined,
+      storeHealth: degradedStatus(this.dataDir),
     };
   }
 
@@ -1192,6 +1207,25 @@ export class ScheduleManager {
       return result;
     }
 
+    // Hermes store_health：store 已知不可写时，跳过必然失败的 advance/claim
+    //（无耐久认领就派发会破坏 at-most-once 与崩溃恢复）。节流重探测通过后恢复派发。
+    if (trigger === "scheduled" && dispatchBlocked(this.dataDir, [`${task.id}:${task.nextRun?.toISOString() ?? ""}`])) {
+      const result: TaskRunResult = {
+        taskId: task.id,
+        runAt: new Date(),
+        success: false,
+        duration: 0,
+        error: "Cron store unwritable; dispatch skipped",
+      };
+      this.recordExecution(task.id, result, "missed");
+      this.eventBus.publish(
+        "scheduler.task_skipped",
+        { taskId: task.id, name: task.name, reason: "store_unwritable", store: this.dataDir },
+        "schedule-manager",
+      );
+      return result;
+    }
+
     this.runningTasks.add(task.id);
     this.cancelRequests.delete(task.id);
 
@@ -1207,7 +1241,7 @@ export class ScheduleManager {
         stampedAt: new Date().toISOString(),
         owner: process.pid,
       };
-      this.saveTasksSync();
+      this.saveTasksSync("claim");
     }
 
     let result: TaskRunResult;
@@ -1602,8 +1636,11 @@ export class ScheduleManager {
     this.saveTasksSync();
   }
 
-  /** 同步落盘（P7：派发前认领窗口必须在下一次 tick 前写入磁盘） */
-  private saveTasksSync(): void {
+  /**
+   * 同步落盘（P7：派发前认领窗口必须在下一次 tick 前写入磁盘）。
+   * site="claim" 记录 dispatch 写失败并启动节流重探测；其他站点（save/scan）仅记降级。
+   */
+  private saveTasksSync(site: "claim" | "save" = "save"): void {
     if (this.loadCorrupted) {
       process.stderr.write("[ScheduleManager] Refusing to overwrite corrupt tasks.json (quarantined .bak kept; restore or rebuild explicitly)\n");
       return;
@@ -1612,7 +1649,11 @@ export class ScheduleManager {
       const filePath = path.join(this.dataDir, "tasks.json");
       const data = [...this.tasks.values()];
       atomicWriteFileSync(filePath, JSON.stringify(data, null, 2));
+      noteWritable(this.dataDir);
     } catch (err) {
+      if (isUnwritableError(err)) {
+        noteUnwritable(this.dataDir, err, "tasks.json save failed", site);
+      }
       process.stderr.write("[ScheduleManager] Failed to save tasks:" + " " + err + "\n");
     }
   }

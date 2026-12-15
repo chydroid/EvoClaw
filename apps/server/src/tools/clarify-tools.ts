@@ -1,5 +1,11 @@
 import type { AgentModelExecutor } from "@evoclaw/agent";
-import { clarifyTool, getClarifyGateway, type ClarifyCallback } from "@evoclaw/agent";
+import {
+  clarifyTool,
+  getClarifyGateway,
+  MAX_CHOICES,
+  MAX_QUESTIONS,
+  type ClarifyCallback,
+} from "@evoclaw/agent";
 
 /**
  * Clarify Tools — 交互式澄清问题复合工具
@@ -102,40 +108,77 @@ export function registerClarifyTools(executor: AgentModelExecutor): void {
     return userResponse;
   };
 
+  // 批量模式（questions 数组）：当前 channel 侧一次只等待一条文本回复，
+  // clarifyTool 在没有 batchCallback 时按题顺序走单题 callback，
+  // 汇总为按 qid 索引的 responses（answered/skipped/unanswered）。
+  // 故意不注册 batchCallback：逐题展示选项列表，用户逐题作答。
+
   executor.registerTool(
     "clarify",
     {
       name: "clarify",
       description:
-        "Ask the user a question when you need clarification, feedback, or a " +
-        "decision before proceeding. Supports two modes:\n\n" +
-        "1. **Multiple choice** — provide up to 4 choices. The user picks one " +
-        "or types their own answer via a 5th 'Other' option.\n" +
-        "2. **Open-ended** — omit choices entirely. The user types a free-form " +
-        "response.\n\n" +
+        "Ask the user one or more questions when you need clarification, feedback, " +
+        "or a decision before proceeding. Pass INDEPENDENT questions together in " +
+        "`questions` (1–5 entries) so the user answers them in one round; a single " +
+        "question may use the legacy `question`/`choices` fields.\n\n" +
+        "Modes:\n" +
+        "1. **Multiple choice** — provide up to 4 choices per question (best first; " +
+        "first is auto-marked '(Recommended)'). The user picks one (or several with " +
+        "multi_select=true) or types their own answer via 'Other'.\n" +
+        "2. **Open-ended** — omit choices entirely. The user types a free-form response.\n\n" +
         "CRITICAL: when you are offering options, put each option ONLY in the " +
         "`choices` array — NEVER enumerate the options inside the `question` " +
         "text. The UI renders `choices` as selectable rows; options written " +
         "into the question string render as dead prose the user can't pick.",
       parameters: {
-        question: {
-          type: "string",
-          description:
-            "The question itself, and ONLY the question (e.g. 'Which " +
-            "deployment target?'). Do NOT embed the answer options here " +
-            "— pass them as separate elements in `choices`.",
-          required: true,
-        },
-        choices: {
-          type: "string",
-          description:
-            "Comma-separated choices (up to 4). Omit for open-ended questions. " +
-            "The user picks by number or types their own answer.",
-          required: false,
+        type: "object",
+        properties: {
+          questions: {
+            type: "array",
+            description:
+              "Preferred: 1–5 independent questions in one call; each entry is " +
+              "{question, choices?, multi_select?} with 1–4 choices.",
+            items: {
+              type: "object",
+              properties: {
+                question: { type: "string" },
+                choices: { type: "array", items: { type: "string" }, maxItems: MAX_CHOICES },
+                multi_select: { type: "boolean" },
+              },
+              required: ["question"],
+            },
+            maxItems: MAX_QUESTIONS,
+            required: false,
+          },
+          question: {
+            type: "string",
+            description:
+              "The question itself, and ONLY the question (e.g. 'Which " +
+              "deployment target?'). Do NOT embed the answer options here " +
+              "— pass them as separate elements in `choices`.",
+            required: false,
+          },
+          choices: {
+            type: "string",
+            description:
+              "Comma-separated choices (up to 4). Omit for open-ended questions. " +
+              "The user picks by number or types their own answer.",
+            required: false,
+          },
         },
       },
     },
     async (params: Record<string, unknown>) => {
+      // 批量问题（questions 数组）——逐题等待单题回调，聚合为 qid 响应
+      if (params.questions !== undefined && params.questions !== null) {
+        const result = await clarifyTool({
+          questions: params.questions,
+          callback,
+        });
+        return JSON.stringify(result);
+      }
+
       const question = String(params.question || "").trim();
       if (!question) {
         return JSON.stringify({ error: "Question text is required." });
@@ -149,7 +192,7 @@ export function registerClarifyTools(executor: AgentModelExecutor): void {
           .split(",")
           .map((c) => c.trim())
           .filter((c) => c.length > 0)
-          .slice(0, 4);
+          .slice(0, MAX_CHOICES);
         if (choices.length === 0) choices = null;
       }
 
