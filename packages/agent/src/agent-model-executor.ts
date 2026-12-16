@@ -192,6 +192,16 @@ export class AgentModelExecutor {
   private idleCompactAfterSeconds = 0;
   /** 空闲触发压缩的会话级活动/产出追踪器（借鉴 hermes `_last_activity_ts` + `last_compression_rough_tokens`）。 */
   private readonly idleCompactionTracker = new IdleCompactionTracker();
+  /**
+   * /learn 技能学习器注入（Hermes R38 对齐）：此前 SkillLearner 从未实例化，
+   * slash-commands.ts 的 deps.skillLearner 永远为空 → /learn 恒返回"未注册"。
+   * 服务器在技能目录就绪后调用本 setter 注入。
+   */
+  private skillLearner?: import("./slash-commands").SlashCommandDeps["skillLearner"];
+  setSkillLearner(learner: NonNullable<import("./slash-commands").SlashCommandDeps["skillLearner"]>): void {
+    this.skillLearner = learner;
+  }
+
   private memoryHub: {
     getLongTerm(): {
       store(entry: import("@evoclaw/core").MemoryEntry): Promise<import("@evoclaw/core").MemoryEntry>;
@@ -4180,6 +4190,7 @@ export class AgentModelExecutor {
         return { answer: aux.content, tokensUsed: aux.usage?.totalTokens ?? 0 };
       },
       reviewForkFn: (snapshot) => this.runReviewFork(sessionId, snapshot),
+      skillLearner: this.skillLearner,
     };
     const result = await handleSlashCommandFn(deps, message, sessionId, startTime);
     if (!result) return null;

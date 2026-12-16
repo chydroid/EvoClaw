@@ -6,6 +6,11 @@
  *   - Variant B = 新进化行为
  *   - 当 B 的成功率显著低于 A 时自动建议回滚
  *   - 超过 24 小时的测试自动结束
+ *
+ * Hermes R38 对齐：A/B 测试从「只 startTest 从不回收」变成真闭环——
+ *   - toJSON()/loadFrom() 跨重启持久化（与 EvolutionEngine state.json 同源）；
+ *   - skillId/cycleByTest 把测试关联到具体技能，recordSkillResult 直接按技能名记录；
+ *   - consumeDueRollbacks() 供引擎/网关轮询，shouldRollback 命中即发出回滚事件。
  */
 
 import { randomUUID } from "crypto";
@@ -15,6 +20,8 @@ import { randomUUID } from "crypto";
 interface TestRecord {
   testId: string;
   evolutionId: string;
+  /** 被测试的技能 ID（持久化后用于跨重启的结果归因） */
+  skillId?: string;
   variantA: { successes: number; failures: number };
   variantB: { successes: number; failures: number };
   metricsA: Array<Record<string, number>>;
@@ -22,6 +29,8 @@ interface TestRecord {
   startedAt: Date;
   concluded: boolean;
   winner?: "A" | "B";
+  /** 已对外发布的回滚决定，避免重复回滚 */
+  rollbackEmitted?: boolean;
 }
 
 export interface TestStatus {
@@ -47,7 +56,7 @@ export class EvolutionABTest {
    * 启动一个 A/B 测试。
    * @returns testId
    */
-  startTest(evolutionId: string, _originalBehavior: string, _newBehavior: string): string {
+  startTest(evolutionId: string, _originalBehavior: string, _newBehavior: string, skillId?: string): string {
     this.expireOldTests();
 
     const testId = `abt-${randomUUID()}`;
@@ -55,6 +64,7 @@ export class EvolutionABTest {
     this.tests.set(testId, {
       testId,
       evolutionId,
+      skillId,
       variantA: { successes: 0, failures: 0 },
       variantB: { successes: 0, failures: 0 },
       metricsA: [],
@@ -89,6 +99,87 @@ export class EvolutionABTest {
 
     // Check if we can conclude the test
     this.maybeConcludeTest(test);
+  }
+
+  /**
+   * 按技能 ID 归因一次真实执行结果（B 组）。
+   * 引擎在技能使用成功/失败时调用：找到该技能最近的未结束测试并记录。
+   * 没有关联测试时静默返回 false（普通技能使用不产生 A/B 样本）。
+   */
+  recordSkillResult(skillId: string, success: boolean): boolean {
+    this.expireOldTests();
+    for (const test of this.tests.values()) {
+      if (test.skillId !== skillId || test.concluded) continue;
+      this.recordResult(test.testId, "B", success);
+      return true;
+    }
+    return false;
+  }
+
+  /** 有该技能在飞的测试（供引擎判断是否进入 A/B 观测期） */
+  hasActiveTest(skillId: string): boolean {
+    this.expireOldTests();
+    return [...this.tests.values()].some((t) => t.skillId === skillId && !t.concluded);
+  }
+
+  /**
+   * 拉取所有「B 显著差于 A 且尚未对外发布」的回滚决定。
+   * 引擎消费后发 EVOLUTION_ROLLBACK 事件；重复调用不会重复发布。
+   */
+  consumeDueRollbacks(): Array<{ testId: string; cycleId: string; skillId?: string; rateA: number; rateB: number }> {
+    this.expireOldTests();
+    const due: Array<{ testId: string; cycleId: string; skillId?: string; rateA: number; rateB: number }> = [];
+    for (const test of this.tests.values()) {
+      if (test.rollbackEmitted || !this.shouldRollback(test.testId)) continue;
+      const totalA = test.variantA.successes + test.variantA.failures;
+      const totalB = test.variantB.successes + test.variantB.failures;
+      test.rollbackEmitted = true;
+      test.concluded = true;
+      test.winner = "A";
+      due.push({
+        testId: test.testId,
+        cycleId: test.evolutionId,
+        skillId: test.skillId,
+        rateA: totalA > 0 ? test.variantA.successes / totalA : 0,
+        rateB: totalB > 0 ? test.variantB.successes / totalB : 0,
+      });
+    }
+    return due;
+  }
+
+  /** 序列化全部测试状态（与 EvolutionEngine state.json 同源持久化） */
+  toJSON(): unknown[] {
+    return [...this.tests.values()];
+  }
+
+  /** 从持久化状态恢复（坏数据逐条跳过，不影响其余测试） */
+  loadFrom(data: unknown): void {
+    this.tests.clear();
+    if (!Array.isArray(data)) return;
+    for (const raw of data) {
+      if (!raw || typeof raw !== "object") continue;
+      const t = raw as Partial<TestRecord> & { startedAt?: string };
+      if (typeof t.testId !== "string" || typeof t.evolutionId !== "string") continue;
+      this.tests.set(t.testId, {
+        testId: t.testId,
+        evolutionId: t.evolutionId,
+        skillId: typeof t.skillId === "string" ? t.skillId : undefined,
+        variantA: {
+          successes: Number(t.variantA?.successes) || 0,
+          failures: Number(t.variantA?.failures) || 0,
+        },
+        variantB: {
+          successes: Number(t.variantB?.successes) || 0,
+          failures: Number(t.variantB?.failures) || 0,
+        },
+        metricsA: [],
+        metricsB: [],
+        startedAt: t.startedAt ? new Date(t.startedAt) : new Date(),
+        concluded: Boolean(t.concluded),
+        winner: t.winner === "A" || t.winner === "B" ? t.winner : undefined,
+        rollbackEmitted: Boolean(t.rollbackEmitted),
+      });
+    }
   }
 
   /**

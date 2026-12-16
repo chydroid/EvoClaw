@@ -31,7 +31,7 @@ If nothing is worth saving, just say 'Nothing to save.' and stop.`;
 /**
  * Skill review prompt — 聚焦工作流/技术/模式。
  */
-export const SKILL_REVIEW_PROMPT = `Review the conversation above and update the skill library. Be ACTIVE — most sessions produce at least one skill update, even if small. A pass that does nothing is a missed learning opportunity, not a neutral outcome.
+export const SKILL_REVIEW_PROMPT = `Review the conversation above and update the skill library. Be conservative: only act when a durable, generalizable lesson exists. Many sessions legitimately produce no skill change; 'Nothing to save.' is a fully valid outcome.
 
 Target shape of the library: CLASS-LEVEL skills, each with a rich SKILL.md and a references/ directory for session-specific detail. Not a long flat list of narrow one-session-one-skill entries. This shapes HOW you update, not WHETHER you update.
 
@@ -56,7 +56,7 @@ export const COMBINED_REVIEW_PROMPT = `Review the conversation above and update 
 
 **Memory**: who the user is. Did the user reveal persona, desires, preferences, personal details, or expectations about how you should behave? Save facts about the user and durable preferences with the memory tool.
 
-**Skills**: how to do this class of task. Be ACTIVE — most sessions produce at least one skill update. A pass that does nothing is a missed learning opportunity, not a neutral outcome.
+**Skills**: how to do this class of task. Be conservative — only update when a durable, generalizable lesson exists; many sessions legitimately end with no skill change.
 
 Target shape of the skill library: CLASS-LEVEL skills with a rich SKILL.md and a references/ directory for session-specific detail. Not a long flat list of narrow one-session-one-skill entries.
 

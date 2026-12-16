@@ -39,11 +39,11 @@ import type { ChannelMessage } from "@evoclaw/gateway";
 import { TaskOrchestrator, AgentPoolManager, ActorSystem, AgentModelExecutor, TaskPlanner, BootstrapManager, CompactionManager, AgentLifecycleManager, QueueManager, SessionManager, ContextEngine, AgentRouter, SubagentRegistry, DelegateEngine, drainPendingResults, AutoReplyEngine, CommitmentManager, EventLedger, ExecutionCheckpointStore, HumanApprovalManager, TokenUsageTracker, RoomManager, getClarifyGateway } from "@evoclaw/agent";
 import { DurableTaskRunner, getDurableTaskRunner, resetDurableTaskRunner, ModelFailoverManager } from "@evoclaw/agent";
 import type { DurableTask } from "@evoclaw/agent";
-import { GitOperations, CodeIntelligence, VisionAnalyzer, BrowserVault, runBackgroundReview, DEFAULT_REVIEW_CONFIG } from "@evoclaw/agent";
+import { GitOperations, CodeIntelligence, VisionAnalyzer, BrowserVault, runBackgroundReview, shouldRunBackgroundReview, DEFAULT_REVIEW_CONFIG } from "@evoclaw/agent";
 import type { VisionChatFn, BatchToolExecutorFn, DLQRetryHandler, ReviewChatFn, ReviewMessage, BackgroundReviewConfig } from "@evoclaw/agent";
 import { KanbanBoard, MoaEngine, ToolSearchEngine, toolQualityManager } from "@evoclaw/agent";
 import type { MoaConfig, ModelRef } from "@evoclaw/agent";
-import { SkillManager, AutoSkillManager, SkillDispatcher, SkillCurator, SkillCircuitBreaker, SkillCapabilityEvaluator, LineageStore, probeSqlitePersistence } from "@evoclaw/skills";
+import { SkillManager, AutoSkillManager, SkillDispatcher, SkillCurator, SkillLearner, SkillCircuitBreaker, SkillCapabilityEvaluator, LineageStore, probeSqlitePersistence } from "@evoclaw/skills";
 import { EvolutionEngine, EvolutionTriggers, ExecutionAnalyzer, SkillQualityStore, SkillEvolver, EvolutionCoordinator, type SkillMetrics } from "@evoclaw/evolution";
 import { MemoryHub, SemanticMemoryStore, MemoryHost } from "@evoclaw/memory";
 import { SecurityGovernor, AuditCenter, TenantManager, SelfHealingManager, PermissionManager, ErrorRecoveryManager, ToolPolicyManager, DMPairingManager, PermissionRelay, TranscriptRedactor, MCPToolPoisoningScanner, ApprovalTimeoutManager, DevicePairingManager, setActiveSecurityLevel } from "@evoclaw/security";
@@ -87,6 +87,7 @@ import {
   registerDiscordTools,
   registerXSearchTools,
 } from "./tools";
+import { withReviewOrigin } from "./review-origin";
 import { computerUseDoctor, ensureClosedCodeFences, type ComputerUseDoctorReport } from "@evoclaw/core";
 import { NativeComputerBackend, RobotJsComputerBackend, NutJsComputerBackend, registerComputerUseTools } from "./tools";
 import type { ComputerBackend } from "./tools";
@@ -116,6 +117,8 @@ export class EvoClawServer {
   private evolutionEngine: EvolutionEngine;
   private evolutionTriggers: EvolutionTriggers | null = null;
   private evolutionMonitorTimer: ReturnType<typeof setInterval> | null = null;
+  /** 后台复盘轮次计数（仅计数已产生有效回复的直接会话轮） */
+  private reviewTurnCounters = new Map<string, number>();
   private skillQualityStore: SkillQualityStore | null = null;
   private executionAnalyzer: ExecutionAnalyzer | null = null;
   private skillEvolver: SkillEvolver | null = null;
@@ -806,6 +809,9 @@ export class EvoClawServer {
       try {
         const triggers = this.evolutionTriggers;
         if (!triggers) return;
+        // A/B 闭环：消费到期的回滚判定并发 EVOLUTION_ROLLBACK
+        // （放在 startTask 前，不占用触发器的迭代/防循环预算）。
+        await this.evolutionEngine.consumeABRollbacks();
         // 后台周期监控不是新任务：不得清空 addressed/迭代上限，否则防循环失效。
         triggers.startTask(`monitor:${Date.now()}`, {
           resetAddressed: false,
@@ -1383,43 +1389,51 @@ export class EvoClawServer {
         }
 
         // ── Background Review: turn 后自我反思 fork（fire-and-forget）──
-        // 对标 Hermes background_review.py：每轮对话后启动后台子 Agent
-        // 重放对话快照并问自己"是否应保存/更新 skill 或 memory"。
-        // 默认 enabled=false（DEFAULT_REVIEW_CONFIG），需通过 feature flag
-        // "backgroundReview" 显式开启。写入直接落到 memory + skill 存储，
-        // 主对话与 prompt cache 完全不受影响。
-        if (this.featureFlagStore.isEnabled("backgroundReview") && msg.isDirect) {
-          try {
-            const historyMap = (this.agentModelExecutor as unknown as {
-              conversationHistory: Map<string, Array<{ role: string; content: string | null }>>;
-            }).conversationHistory;
-            const conversationMessages = historyMap.get(sessionId) || [];
+        // 对标 Hermes background_review.py：后台子 Agent 重放对话快照并问自己
+        // "是否应保存/更新 skill 或 memory"。默认 enabled=false（显式 feature flag）。
+        // R38 对齐：使用 shouldRunBackgroundReview 的 intervalTurns 节流，避免每轮
+        // 都 fork 产生无界成本；只统计有有效回复的直接会话轮。
+        if (result?.reply && this.featureFlagStore.isEnabled("backgroundReview") && msg.isDirect) {
+          const turnIndex = (this.reviewTurnCounters.get(sessionId) ?? 0) + 1;
+          this.reviewTurnCounters.set(sessionId, turnIndex);
+          const reviewConfig: BackgroundReviewConfig = {
+            ...DEFAULT_REVIEW_CONFIG,
+            enabled: true,
+          };
+          const shouldReview = shouldRunBackgroundReview(turnIndex, reviewConfig);
+          if (shouldReview) {
+            try {
+              const historyMap = (this.agentModelExecutor as unknown as {
+                conversationHistory: Map<string, Array<{ role: string; content: string | null }>>;
+              }).conversationHistory;
+              const conversationMessages = historyMap.get(sessionId) || [];
 
-            if (conversationMessages.length > 0) {
-              const providers = (this.agentModelExecutor as unknown as {
-                providers: Array<{ provider?: string; model: string }>;
-              }).providers;
-              const parentProvider = providers[0]?.provider ?? null;
-              const parentModel = providers[0]?.model ?? null;
+              if (conversationMessages.length > 0) {
+                const providers = (this.agentModelExecutor as unknown as {
+                  providers: Array<{ provider?: string; model: string }>;
+                }).providers;
+                const parentProvider = providers[0]?.provider ?? null;
+                const parentModel = providers[0]?.model ?? null;
 
-              void runBackgroundReview({
-                parentProvider,
-                parentModel,
-                messagesSnapshot: conversationMessages as unknown as ReviewMessage[],
-                chatFn: this.createReviewChatFn(),
-                config: { enabled: true },
-                onComplete: (actions) => {
-                  if (actions.length > 0) {
-                    this.logger.info("channel", `Background review completed: ${actions.length} actions taken for session ${sessionId}`);
-                  }
-                },
-                onError: (err) => {
-                  this.logger.warn("channel", `Background review failed for session ${sessionId}: ${err}`);
-                },
-              }).catch(() => { /* fire-and-forget — never block the main conversation */ });
+                void runBackgroundReview({
+                  parentProvider,
+                  parentModel,
+                  messagesSnapshot: conversationMessages as unknown as ReviewMessage[],
+                  chatFn: this.createReviewChatFn(),
+                  config: reviewConfig,
+                  onComplete: (actions) => {
+                    if (actions.length > 0) {
+                      this.logger.info("channel", `Background review completed: ${actions.length} actions taken for session ${sessionId}`);
+                    }
+                  },
+                  onError: (err) => {
+                    this.logger.warn("channel", `Background review failed for session ${sessionId}: ${err}`);
+                  },
+                }).catch(() => { /* fire-and-forget — never block the main conversation */ });
+              }
+            } catch {
+              // best-effort — background review must never break the main flow
             }
-          } catch {
-            // best-effort — background review must never break the main flow
           }
         }
       } catch (err) {
@@ -1508,6 +1522,9 @@ export class EvoClawServer {
     } catch (err) {
       this.logger.error("server", `Startup skill scan failed for "${skillsDir}": ${err}`);
     }
+    // /learn 命令（Hermes R38 对齐）：SkillLearner 此前从未实例化 → 命令恒报"未注册"。
+    // 用户主动触发的目录/URL/对话学习，走正式技能目录 + 已有质量门控，不碰被否决的自动提取路径。
+    this.agentModelExecutor.setSkillLearner(new SkillLearner(skillsDir));
     const bundledSkillsDir = path.resolve(__dirname, "..", "..", "..", "packages", "skills", "bundled");
     if (fs.existsSync(bundledSkillsDir)) {
       try {
@@ -1856,6 +1873,15 @@ export class EvoClawServer {
       clearTimeout(this.skillTranslateTimer);
       this.skillTranslateTimer = null;
     }
+    // 自进化子系统关停（Hermes R38 对齐）：清理 10min 触发器定时器，
+    // 显式停引擎（取消 EventBus 订阅 + 落盘）与技能 curator（清归档定时器）。
+    // 之前两者都只在进程退出时靠 unref 兜底，重启会丢在飞 A/B 判定。
+    if (this.evolutionMonitorTimer) {
+      clearInterval(this.evolutionMonitorTimer);
+      this.evolutionMonitorTimer = null;
+    }
+    try { this.evolutionEngine.stop(); } catch { /* ignore */ }
+    try { this.registry.resolveService<{ stop(): void }>("skillCurator")?.stop(); } catch { /* ignore */ }
     this.selfHealing.stop();
     this.scheduleManager.stop();
     // P2-2 WebhookManager：取消 EventBus 桥接订阅 + 清理重试定时器
@@ -3025,6 +3051,10 @@ export class EvoClawServer {
       const providers = executor.providers;
       const registeredTools = executor.registeredTools;
       const callLLMOnce = executor.callLLMOnce;
+      const toolWhitelist = new Set(opts.toolWhitelist ?? []);
+      // R38 对齐 Hermes dispatch-side whitelist：白名单不只是「给模型看的菜单」，
+      // 还是执行闸门。模型伪造/幻觉出的工具名即使已注册也必须拒绝。
+      const isWhitelisted = (name: string): boolean => toolWhitelist.has(name);
 
       if (!providers || providers.length === 0) return opts.messages;
 
@@ -3082,6 +3112,15 @@ export class EvoClawServer {
           let args: Record<string, unknown> = {};
           try { args = JSON.parse(tc.function.arguments || "{}"); } catch { /* ignore */ }
 
+          // R38 闸门：仅 white-listed 工具可执行（读/写均在此收口）
+          if (!isWhitelisted(toolName)) {
+            allMessages.push({
+              role: "tool",
+              tool_call_id: tc.id,
+              content: JSON.stringify({ error: `Tool ${toolName} is not allowed in background review` }),
+            });
+            continue;
+          }
           const toolEntry = registeredTools.get(toolName);
           if (!toolEntry) {
             allMessages.push({
@@ -3093,7 +3132,7 @@ export class EvoClawServer {
           }
 
           try {
-            const toolResult = await toolEntry.handler(args);
+            const toolResult = await withReviewOrigin("background_review", () => toolEntry.handler(args));
             allMessages.push({
               role: "tool",
               tool_call_id: tc.id,

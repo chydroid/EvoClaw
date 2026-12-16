@@ -3,6 +3,7 @@ import type { AgentModelExecutor } from "@evoclaw/agent";
 import type { AutoSkillManager, SkillManager } from "@evoclaw/skills";
 import type { ServiceRegistry } from "@evoclaw/core";
 import type { SkillOrchestrator } from "@evoclaw/intelligence";
+import { guardReviewSkillAction } from "../review-origin";
 
 /**
  * 判断任务描述是否已被**内置工具**覆盖。
@@ -536,6 +537,8 @@ export function registerAutoSkillTools(
     },
     async (params: Record<string, unknown>) => {
       const action = String(params.action || "create");
+      const reviewDeny = guardReviewSkillAction(action);
+      if (reviewDeny) return { success: false, error: reviewDeny };
       if (action === "create") return await handleCreate(params);
       if (action === "install") return await handleInstall(params);
       if (action === "uninstall") return await handleUninstall(params);

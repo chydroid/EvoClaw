@@ -32,6 +32,7 @@ import { EvolutionThreshold, type EvolutionThresholdConfig } from "./evolution-t
 import { SandboxExecutor } from "./sandbox-executor";
 import { GeneticEvolutionEngine, type FitnessScore } from "./genetic-engine";
 import { ExperienceDistiller } from "./experience-distiller";
+import { EvolutionABTest } from "./evolution-ab-test";
 import { EvolutionApplier } from "./evolution-applier";
 import type { ExperienceAnalysis } from "./experience-analyzer";
 import type { SkillExecutionResult } from "@evoclaw/core";
@@ -53,7 +54,7 @@ export class EvolutionEngine {
   private geneticEngine: GeneticEvolutionEngine;
   private experienceDistiller: ExperienceDistiller;
   private applier: EvolutionApplier;
-  private evolutionABTest: import("./evolution-ab-test").EvolutionABTest | null = null;
+  private evolutionABTest: EvolutionABTest | null = null;
 
   private cycles = new Map<string, EvolutionCycle>();
   private feedbackStore: ReinforcementFeedback[] = [];
@@ -91,12 +92,7 @@ export class EvolutionEngine {
     this.experienceDistiller = new ExperienceDistiller(registry, eventBus);
     this.applier = new EvolutionApplier(registry, eventBus, this.storeDir);
 
-    try {
-      const { EvolutionABTest } = require("./evolution-ab-test");
-      this.evolutionABTest = new EvolutionABTest();
-    } catch (err) {
-      process.stderr.write(`[EvolutionEngine] Failed to load EvolutionABTest: ${err}\n`);
-    }
+    this.evolutionABTest = new EvolutionABTest();
 
     registry.registerService("evolutionEngine", this);
     this.loadFromDisk();
@@ -114,6 +110,7 @@ export class EvolutionEngine {
       const state = {
         cycles: Array.from(this.cycles.values()).slice(-500),
         feedback: this.feedbackStore.slice(-500),
+        abTests: this.evolutionABTest?.toJSON() ?? [],
         savedAt: new Date().toISOString(),
       };
       const statePath = path.join(this.storeDir, "state.json");
@@ -149,9 +146,18 @@ export class EvolutionEngine {
             collectedAt: toDate(f.collectedAt) ?? new Date(),
           }));
       }
+      // A/B 测试跨重启恢复：否则 startTest 后进程重启，所有观测样本和回滚决定全丢。
+      if (Array.isArray(data.abTests)) {
+        this.evolutionABTest?.loadFrom(data.abTests);
+      }
     } catch (err) {
       process.stderr.write(`[EvolutionEngine] Failed to load from disk: ${err}\n`);
     }
+  }
+
+  /** IService 三件套（start/stop/healthCheck）：让 registry.stopAll() 能自动收尾。 */
+  async start(): Promise<void> {
+    this.stopped = false;
   }
 
   stop(): void {
@@ -160,12 +166,12 @@ export class EvolutionEngine {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
     }
+    this.persistToDisk();
     // 取消所有 EventBus 订阅，避免停止后仍接收事件
     for (const id of this.subscriptionIds) {
       this.eventBus.unsubscribe(id);
     }
     this.subscriptionIds = [];
-    this.persistToDisk();
     this.learningJournal.stop();
   }
 
@@ -737,7 +743,8 @@ export class EvolutionEngine {
               const testId = this.evolutionABTest.startTest(
                 cycle.id,
                 "original",
-                "evolved"
+                "evolved",
+                cycle.targetSkill || undefined,
               );
               process.stdout.write(`[EvolutionEngine] A/B test started: ${testId} for evolution ${cycle.id}\n`);
             } catch (err) {
@@ -822,7 +829,8 @@ export class EvolutionEngine {
                     const testId = this.evolutionABTest.startTest(
                       cycle.id,
                       "original",
-                      "evolved"
+                      "evolved",
+                      cycle.targetSkill || undefined,
                     );
                     process.stdout.write(`[EvolutionEngine] A/B test started (genetic): ${testId} for evolution ${cycle.id}\n`);
                   } catch (err) {
@@ -864,6 +872,13 @@ export class EvolutionEngine {
     };
     this.feedbackStore.push(fullFeedback);
     this.schedulePersist();
+
+    // Hermes R38 对齐：A/B 测试真实回收——把每次技能执行结果归到 B 组，
+    // 让 shouldRollback 真正有输入（此前 startTest 后 recordResult 全仓无调用）。
+    if (this.evolutionABTest && fullFeedback.skillId && fullFeedback.skillId !== "unknown") {
+      const success = fullFeedback.errorRate <= 0.3 && fullFeedback.successRate >= 0.7;
+      this.evolutionABTest.recordSkillResult(fullFeedback.skillId, success);
+    }
 
     if (this.feedbackStore.length > this.maxFeedbackStoreEntries) {
       this.feedbackStore = this.feedbackStore.slice(-this.maxFeedbackStoreEntries);
@@ -1084,6 +1099,29 @@ export class EvolutionEngine {
       { cycleId, adopted, comment },
       "evolution-engine"
     );
+  }
+
+  /**
+   * 轮询 A/B 回滚决定并发事件（供服务器定时器/网关手动触发）。
+   * 只有 B 组样本 ≥5 且成功率显著低于 A 时才返回；每决定只发布一次。
+   */
+  async consumeABRollbacks(): Promise<number> {
+    if (!this.evolutionABTest) return 0;
+    const due = this.evolutionABTest.consumeDueRollbacks();
+    for (const item of due) {
+      await this.eventBus.publish(
+        SystemEvents.EVOLUTION_ROLLBACK,
+        {
+          candidateId: item.cycleId,
+          skillId: item.skillId,
+          reason: `A/B 自动回滚: B 成功率 ${(item.rateB * 100).toFixed(0)}% < A ${(item.rateA * 100).toFixed(0)}% (${item.testId})`,
+        },
+        "evolution-engine",
+      );
+      process.stdout.write(`[EvolutionEngine] A/B rollback emitted: ${item.testId} for ${item.skillId ?? item.cycleId}\n`);
+    }
+    if (due.length > 0) this.schedulePersist();
+    return due.length;
   }
 
   getEvolutionStats() {

@@ -1,6 +1,7 @@
 import type { AgentModelExecutor } from "@evoclaw/agent";
 import type { MemoryEntry } from "@evoclaw/core";
 import { findUniqueMemoryMatch, countOccurrences } from "@evoclaw/memory";
+import { getReviewOrigin } from "../review-origin";
 
 /**
  * Memory Tools — 记忆系统复合工具
@@ -146,6 +147,13 @@ export function registerMemoryTools(executor: AgentModelExecutor): void {
   //   - old_string 在目标条目内必须恰好出现一次；
   //   - 原地更新（MemoryHub.updateMemoryContent），不新建 id、不丢 ttl。
   const handlePatch = async (params: Record<string, unknown>) => {
+    // Hermes R38 对齐：无人值守 review 只能追加记忆，不得 patch/remove 既有条目。
+    if (getReviewOrigin() === "background_review") {
+      return {
+        success: false,
+        error: "background review 不允许 patch 记忆（仅允许 add/search/stats）",
+      };
+    }
     const id = String(params.id || "").trim();
     const oldString = String(params.old_string || "");
     const newString = String(params.new_string || "");
@@ -222,6 +230,12 @@ export function registerMemoryTools(executor: AgentModelExecutor): void {
   // 对标 Hermes memory_tool_store.py：删除必须命中唯一目标，不存在返回 not_found，
   // 不再对不存在的 id 静默成功。
   const handleRemove = async (params: Record<string, unknown>) => {
+    if (getReviewOrigin() === "background_review") {
+      return {
+        success: false,
+        error: "background review 不允许 remove 记忆（仅允许 add/search/stats）",
+      };
+    }
     const id = String(params.id || "").trim();
     const oldString = String(params.old_string || "").trim();
     if (!id && !oldString) {
