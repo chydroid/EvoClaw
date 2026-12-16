@@ -58,16 +58,24 @@ interface MockSkillManager {
   installSkill: (p: string, force?: boolean) => Promise<Skill>;
   getSkill: (id: string) => Promise<Skill | undefined>;
   listSkills: () => Promise<Skill[]>;
+  reloadSkillFromDisk?: (idOrPath: string) => Promise<Skill | undefined>;
   installed: string[];
+  reloaded: string[];
   skills: Map<string, Skill>;
 }
 
 function makeSkillManager(skillsDir: string): MockSkillManager {
   const installed: string[] = [];
+  const reloaded: string[] = [];
   const skills = new Map<string, Skill>();
   return {
     installed,
+    reloaded,
     skills,
+    async reloadSkillFromDisk(idOrPath: string) {
+      reloaded.push(idOrPath);
+      return skills.get(idOrPath);
+    },
     async installSkill(p: string) {
       installed.push(p);
       const name = path.basename(path.dirname(p));
@@ -168,6 +176,8 @@ describe("EvolutionApplier", () => {
 
     expect(result.applied).toBe(true);
     expect(result.mode).toBe("skill_updated");
+    // R39：补丁落地必须刷新内存实例，否则索引/正文要等重启才可见。
+    expect(mgr.reloaded).toContain(skill.id);
 
     const updated = fs.readFileSync(skillMd, "utf-8");
     expect(updated).toContain(`evolution-patch:${candidate.id}`);
@@ -285,6 +295,8 @@ describe("EvolutionApplier", () => {
     const restored = fs.readFileSync(skillMd, "utf-8");
     expect(restored).not.toContain("Evolution Patch");
     expect(restored).toContain("# my-skill");
+    // R39：回滚后也要热刷新，否则下次对话仍执行失败的补丁版本。
+    expect(mgr.reloaded).toContain(skill.id);
   });
 
   it("hotreload install: 路径存在时调用 installSkill", async () => {

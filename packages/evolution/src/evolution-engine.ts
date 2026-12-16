@@ -32,7 +32,7 @@ import { EvolutionThreshold, type EvolutionThresholdConfig } from "./evolution-t
 import { SandboxExecutor } from "./sandbox-executor";
 import { GeneticEvolutionEngine, type FitnessScore } from "./genetic-engine";
 import { ExperienceDistiller } from "./experience-distiller";
-import { EvolutionABTest } from "./evolution-ab-test";
+import { EvolutionABTest, type TestStatus } from "./evolution-ab-test";
 import { EvolutionApplier } from "./evolution-applier";
 import type { ExperienceAnalysis } from "./experience-analyzer";
 import type { SkillExecutionResult } from "@evoclaw/core";
@@ -747,6 +747,7 @@ export class EvolutionEngine {
                 cycle.targetSkill || undefined,
               );
               process.stdout.write(`[EvolutionEngine] A/B test started: ${testId} for evolution ${cycle.id}\n`);
+              this.seedABaseline(cycle.targetSkill || undefined, testId);
             } catch (err) {
               process.stderr.write(`[EvolutionEngine] A/B test start failed: ${err}\n`);
             }
@@ -833,6 +834,7 @@ export class EvolutionEngine {
                       cycle.targetSkill || undefined,
                     );
                     process.stdout.write(`[EvolutionEngine] A/B test started (genetic): ${testId} for evolution ${cycle.id}\n`);
+                  this.seedABaseline(cycle.targetSkill || undefined, testId);
                   } catch (err) {
                     process.stderr.write(`[EvolutionEngine] A/B test start failed (genetic): ${err}\n`);
                   }
@@ -1102,6 +1104,33 @@ export class EvolutionEngine {
   }
 
   /**
+   * 播种 A 组样本（R39 对齐）：A/B 回滚要求 A、B 各 ≥5 样本。
+   * B 组来自发布后的真实反馈；A 组必须在发布前从技能历史质量快照冻结，
+   * 否则回滚判定永远无法触发（此前 A 组全仓无 recordResult 调用）。
+   */
+  private seedABaseline(skillId: string | undefined, testId: string): void {
+    if (!this.evolutionABTest || !skillId || skillId === "unknown") return;
+    try {
+      const quality = this.registry.resolveService<{
+        get(idOrName: string): {
+          totalSelections?: number;
+          totalCompleted?: number;
+          totalApplied?: number;
+          totalFailures?: number;
+        } | null;
+      }>("skillQualityStore");
+      const entry = quality?.get(skillId);
+      if (!entry) return;
+      const successes = Math.max(0, Math.min(1000, Math.round(entry.totalCompleted ?? 0)));
+      const failures = Math.max(0, Math.min(1000, Math.round(entry.totalFailures ?? 0)));
+      for (let i = 0; i < successes; i++) this.evolutionABTest.recordResult(testId, "A", true);
+      for (let i = 0; i < failures; i++) this.evolutionABTest.recordResult(testId, "A", false);
+    } catch {
+      // 基线是不可用时的可选增强，绝不能阻断发布。
+    }
+  }
+
+  /**
    * 轮询 A/B 回滚决定并发事件（供服务器定时器/网关手动触发）。
    * 只有 B 组样本 ≥5 且成功率显著低于 A 时才返回；每决定只发布一次。
    */
@@ -1112,8 +1141,12 @@ export class EvolutionEngine {
       await this.eventBus.publish(
         SystemEvents.EVOLUTION_ROLLBACK,
         {
-          candidateId: item.cycleId,
+          // HotReloadEvent 契约（packages/core/src/types/evolution.ts）：
+          // 缺 action 会让 Applier 的 switch 落入空分支，回滚静默失效。
+          action: "rollback" as const,
           skillId: item.skillId,
+          strategy: "ab_test" as const,
+          candidateId: item.cycleId,
           reason: `A/B 自动回滚: B 成功率 ${(item.rateB * 100).toFixed(0)}% < A ${(item.rateA * 100).toFixed(0)}% (${item.testId})`,
         },
         "evolution-engine",
@@ -1156,6 +1189,16 @@ export class EvolutionEngine {
 
   getLearningStats() {
     return this.learningJournal.getStats();
+  }
+
+  /** A/B 测试快照（供 /api/evolution/ab 与效果实测） */
+  getABStatus(): Array<TestStatus> {
+    return this.evolutionABTest?.getAllStatuses() ?? [];
+  }
+
+  /** 手动消费到期回滚（供实测/网关手动触发；正常由 10 分钟定时器驱动） */
+  async checkABRollbacks(): Promise<number> {
+    return this.consumeABRollbacks();
   }
 
   getLearningEntries(filter?: Parameters<LearningJournal["getEntries"]>[0]) {

@@ -9,7 +9,7 @@
  *
  * Hermes R38 对齐：A/B 测试从「只 startTest 从不回收」变成真闭环——
  *   - toJSON()/loadFrom() 跨重启持久化（与 EvolutionEngine state.json 同源）；
- *   - skillId/cycleByTest 把测试关联到具体技能，recordSkillResult 直接按技能名记录；
+ *   - skillId 把测试关联到具体技能，recordSkillResult 直接按技能名记录；
  *   - consumeDueRollbacks() 供引擎/网关轮询，shouldRollback 命中即发出回滚事件。
  */
 
@@ -180,6 +180,12 @@ export class EvolutionABTest {
         rollbackEmitted: Boolean(t.rollbackEmitted),
       });
     }
+  }
+
+  /** 所有测试的快照（用于状态观测与效果实测） */
+  getAllStatuses(): TestStatus[] {
+    this.expireOldTests();
+    return [...this.tests.keys()].map((id) => this.getTestStatus(id));
   }
 
   /**

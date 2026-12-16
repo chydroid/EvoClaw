@@ -5008,6 +5008,37 @@ export class ProtocolAdapter {
       }
     });
 
+    // ── A/B 进化闭环观测与手动回收（R39）──
+    app.get("/api/evolution/ab", async (_req: Request, res: Response) => {
+      try {
+        const engine = this.registry.resolveService<{
+          getABStatus(): Array<Record<string, unknown>>;
+        }>("evolutionEngine");
+        if (!engine) {
+          res.status(503).json({ error: "Evolution engine not available" });
+          return;
+        }
+        res.json({ tests: engine.getABStatus() });
+      } catch (err) {
+        res.status(500).json({ error: String(err) });
+      }
+    });
+
+    app.post("/api/evolution/ab/check", async (_req: Request, res: Response) => {
+      try {
+        const engine = this.registry.resolveService<{
+          checkABRollbacks(): Promise<number>;
+        }>("evolutionEngine");
+        if (!engine) {
+          res.status(503).json({ error: "Evolution engine not available" });
+          return;
+        }
+        res.json({ rollbacks: await engine.checkABRollbacks() });
+      } catch (err) {
+        res.status(500).json({ error: String(err) });
+      }
+    });
+
     app.get("/api/evolution/stats", async (_req: Request, res: Response) => {
       try {
         const evolutionEngine = this.registry.resolveService<{

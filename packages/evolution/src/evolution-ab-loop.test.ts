@@ -45,7 +45,7 @@ describe("EvolutionABTest 闭环", () => {
 });
 
 describe("EvolutionEngine A/B 回收", () => {
-  it("consumeABRollbacks 发布 EVOLUTION_ROLLBACK 事件", async () => {
+  it("consumeABRollbacks 发布符合 HotReloadEvent 契约的回滚事件", async () => {
     const registry = new ServiceRegistry();
     const bus = new EventBus();
     registry.registerService("eventBus", bus);
@@ -62,7 +62,37 @@ describe("EvolutionEngine A/B 回收", () => {
       }
       expect(await engine.consumeABRollbacks()).toBe(1);
       expect(events).toHaveLength(1);
+      const payload = events[0] as Record<string, unknown>;
+      // HotReloadEvent 契约：action/strategy 缺失 → Applier switch 静默忽略。
+      expect(payload.action).toBe("rollback");
+      expect(payload.strategy).toBe("ab_test");
+      expect(payload.skillId).toBe("skill-d");
       expect(await engine.consumeABRollbacks()).toBe(0);
+      engine.stop();
+    } finally {
+      fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("EvolutionEngine A/B 基线播种", () => {
+  it("发布前用质量库历史冻结 A 组，使回滚判定在真实数据下可达", () => {
+    const registry = new ServiceRegistry();
+    const bus = new EventBus();
+    registry.registerService("eventBus", bus);
+    registry.registerService("skillQualityStore", {
+      get: () => ({ totalSelections: 10, totalApplied: 10, totalCompleted: 8, totalFailures: 2 }),
+    });
+    const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), "evo-ab-baseline-"));
+    try {
+      const engine = new EvolutionEngine(registry, bus, { storeDir });
+      const ab = (engine as unknown as { evolutionABTest: EvolutionABTest }).evolutionABTest;
+      const testId = ab.startTest("cycle-baseline", "orig", "evolved", "skill-baseline");
+      (engine as unknown as {
+        seedABaseline(skillId: string, testId: string): void;
+      }).seedABaseline("skill-baseline", testId);
+      expect(ab.getTestStatus(testId).variantA.successes).toBe(8);
+      expect(ab.getTestStatus(testId).variantA.failures).toBe(2);
       engine.stop();
     } finally {
       fs.rmSync(storeDir, { recursive: true, force: true });

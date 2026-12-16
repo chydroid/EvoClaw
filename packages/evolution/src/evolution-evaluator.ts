@@ -36,15 +36,23 @@ export class EvolutionEvaluator {
     const securityAudit = this.runSecurityAudit(candidate);
     const performanceImpact = this.assessPerformanceImpact(candidate);
 
-    const score = this.calculateOverallScore(testResults, securityAudit, performanceImpact);
-    const passed = score >= 0.6;
+    // Hermes Darwinian evolver 把 is_viable 与 score 分开：空的/解析失败的
+    // candidate 即使跑不出错误也必须先淘汰。此前无测试产物会补一条假通过，
+    // 空候选可拿满分 1.0 直接发布，是「进化在跑但什么也没学」的根源。
+    const viable = this.isViable(candidate);
+    const score = viable
+      ? this.calculateOverallScore(testResults, securityAudit, performanceImpact)
+      : 0;
+    const passed = viable && score >= 0.6;
 
-    const recommendation = this.generateRecommendation(
-      passed,
-      testResults,
-      securityAudit,
-      performanceImpact
-    );
+    const recommendation = !viable
+      ? "Candidate is not viable: no description, code artifact, code change, or config change; rejected before scoring"
+      : this.generateRecommendation(
+        passed,
+        testResults,
+        securityAudit,
+        performanceImpact
+      );
 
     const evaluation: EvolutionEvaluation = {
       candidateId: candidate.id,
@@ -276,6 +284,17 @@ export class EvolutionEvaluator {
     }
 
     return "Candidate passed evaluation, ready for staged deployment with monitoring";
+  }
+
+  /**
+   * 候选必须携带至少一种可验证产物：代码/测试产物、代码变更、配置变更、
+   * 或非空方案描述（技能级文本补丁）。全部为空说明生成器只回了空壳。
+   */
+  private isViable(candidate: EvolutionCandidate): boolean {
+    if (candidate.codeArtifacts.some((a) => Boolean(a.source?.trim() || a.tests?.trim()))) return true;
+    if (candidate.proposedChanges?.codeChanges?.some((c) => Boolean(c.diff?.trim()))) return true;
+    if (candidate.proposedChanges?.configChanges && Object.keys(candidate.proposedChanges.configChanges).length > 0) return true;
+    return Boolean(candidate.proposedChanges?.description?.trim());
   }
 
   private countTests(testCode: string): number {

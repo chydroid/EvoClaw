@@ -32,4 +32,14 @@ describe("AgentModelExecutor R19E（live-lease 守卫 + 会话清理钩子）", 
   it("未注册钩子时 clearChatHistory 零副作用（不抛错）", () => {
     expect(() => executor.clearChatHistory("s2")).not.toThrow();
   });
+
+  it("invalidateTailMemoryCache 清空会话粘性缓存（R39 记忆写入即时可见）", () => {
+    const cache = (executor as unknown as {
+      _tailMemoryCache: Map<string, unknown>;
+    })._tailMemoryCache;
+    cache.set("s1", { memory: "old", persona: "", refreshEvery: 4, turn: 0 });
+    expect(cache.size).toBe(1);
+    executor.invalidateTailMemoryCache();
+    expect(cache.size).toBe(0);
+  });
 });

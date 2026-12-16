@@ -307,6 +307,16 @@ export class AgentModelExecutor {
   // 现在：检索结果按会话缓存，每 refreshEvery 轮（EVOCLAW_TAIL_MEMORY_REFRESH_EVERY，
   // 默认 4）才刷新一次；1 = 旧行为（每轮刷新）。clearChatHistory 时清空。
   private _tailMemoryCache = new Map<string, { memory: string; persona: string; refreshEvery: number; turn: number }>();
+
+  /**
+   * 记忆写入后让所有会话的 tail 检索缓存失效（R39 对齐）。
+   * 自进化（后台 review / curateFromTurn）刚写入的记忆必须在下一轮可被检索，
+   * 而默认 4 轮粘性缓存会让新记忆最多滞后 4 轮。只在写入时失效，
+   * 无写入时仍保持逐字节稳定，不破坏 prompt cache。
+   */
+  invalidateTailMemoryCache(): void {
+    this._tailMemoryCache.clear();
+  }
   private pluginManager: import("@evoclaw/core").PluginManager | null = null;
   // ChannelManager integration — avoids cross-package import using any
   private channelManager: { getDMPolicy?: (...args: unknown[]) => unknown; getAllStatuses?: () => Array<unknown> } | null = null;

@@ -1491,6 +1491,16 @@ export class EvoClawServer {
       } catch { /* non-critical */ }
     });
 
+    // R39：原地更新（SkillEvolver FIX / EvolutionApplier 补丁）也必须刷新索引；
+    // 此前只有 INSTALLED/UNINSTALLED 有订阅，SKILL_UPDATED 全仓无人消费，
+    // 演化的 SKILL.md 对 skill_view / skill_list retrieve 要等重启才可见。
+    this.eventBus.subscribe(SystemEvents.SKILL_UPDATED, async (event: any) => {
+      try {
+        const skill = event?.data;
+        if (skill?.id) this.skillIndex.indexSkill(skill);
+      } catch { /* non-critical */ }
+    });
+
     this.eventBus.subscribe(SystemEvents.SKILL_UNINSTALLED, async (event: any) => {
       try {
         const skill = event?.data;
@@ -1755,6 +1765,9 @@ export class EvoClawServer {
 
     this.eventBus.subscribe(SystemEvents.MEMORY_STORED, async () => {
       try {
+        // R39：新记忆（含后台 review 沉淀）立即进入下一轮检索，
+        // 不再等默认的 4 轮 tail 粘性窗口；无写入时缓存仍逐轮稳定。
+        this.agentModelExecutor.invalidateTailMemoryCache();
         this.memoryHub.freezeMemorySnapshot();
         if (this.contextEngine) {
           this.contextEngine.invalidateFrozen();

@@ -245,6 +245,16 @@ export class EvolutionApplier {
       `${cycle.source}:${candidate.id}: ${candidate.proposedChanges?.description || ""}`,
     );
 
+    // R39：补丁写盘后必须热刷新内存技能实例 + 发 SKILL_UPDATED 让 SkillIndex
+    // 重建 level0/1/2 与关键词。此前只落盘，下一次 chat 仍用旧正文，要等重启。
+    try {
+      await skillManager?.reloadSkillFromDisk?.(skillId);
+    } catch (err) {
+      process.stderr.write(
+        `[EvolutionApplier] reload after patch failed: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    }
+
     this.emitApplied(cycle, candidate, "skill_updated", skillMd, `技能 ${skillId} 已应用补丁（v${currentVersion} → v${newVersion}）`);
     return {
       applied: true,
@@ -359,6 +369,16 @@ export class EvolutionApplier {
     atomicWriteFileSync(skillMd, fs.readFileSync(path.join(backupDir, latest), "utf-8"));
     process.stdout.write(`[EvolutionApplier] rollback skill "${skillId}" → restored ${latest}\n`);
 
+    // R39：A/B 回滚同样必须刷新内存实例与索引，否则磁盘已恢复旧版，
+    // 下一次对话仍按失败版本执行，回滚等于没发生。
+    try {
+      await skillManager?.reloadSkillFromDisk?.(skillId);
+    } catch (err) {
+      process.stderr.write(
+        `[EvolutionApplier] reload after rollback failed: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    }
+
     this.eventBus.publish(
       "evolution.applied",
       { cycleId: "rollback", candidateId: skillId, mode: "rollback", target: skillMd },
@@ -420,10 +440,12 @@ export class EvolutionApplier {
   private resolveSkillManager(): {
     getSkill(id: string): Promise<Skill | undefined>;
     installSkill(skillPath: string, force?: boolean): Promise<Skill>;
+    reloadSkillFromDisk?(idOrPath: string): Promise<Skill | undefined>;
   } | null {
     return this.registry.resolveService<{
       getSkill(id: string): Promise<Skill | undefined>;
       installSkill(skillPath: string, force?: boolean): Promise<Skill>;
+      reloadSkillFromDisk?(idOrPath: string): Promise<Skill | undefined>;
     }>("skillManager") || null;
   }
 
