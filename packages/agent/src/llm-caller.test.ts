@@ -1218,6 +1218,81 @@ describe("llm-caller > parseStreamingResponse 流式 usage 捕获（P1-1）", ()
     expect(result!.tokensUsed).toBe(42); // 取流末块 usage.total_tokens，而非 ceil(len/4) 估算
     expect(result!.usageDetails).toMatchObject({ prompt_tokens_details: { cached_tokens: 1000, cache_write_tokens: 50 } });
   });
+
+  // ── R37（hermes f4af35f90d1 / 5cbbade24c8）：零事件流不得伪装成功 ──
+  function emptyEventStream(events: string[]): ReadableStream<Uint8Array> {
+    const encoder = new TextEncoder();
+    return new ReadableStream<Uint8Array>({
+      start(c) { events.forEach((e) => c.enqueue(encoder.encode(e))); c.close(); },
+    });
+  }
+  function fakeParseDeps() {
+    const recordProviderFailure = vi.fn();
+    const recordProviderSuccess = vi.fn();
+    return { deps: { registry: undefined, recordProviderFailure, recordProviderSuccess } as unknown as LLMCallerDeps, recordProviderFailure, recordProviderSuccess };
+  }
+  const streamProvider = {
+    name: "empty-stream-provider", model: "gpt-4o", baseURL: "https://api.openai.com/v1",
+    provider: "openai", id: "p-empty-stream",
+  } as unknown as Parameters<typeof parseStreamingResponse>[1];
+  function fakeResponse(stream: ReadableStream<Uint8Array>) {
+    return { ok: true, status: 200, statusText: "OK", body: stream, text: async () => "", json: async () => ({}) } as unknown as Parameters<typeof parseStreamingResponse>[0];
+  }
+
+  it("零 chunk 的 SSE 流视为瞬时失败并记账，不返回成功空回复", async () => {
+    const { deps, recordProviderFailure } = fakeParseDeps();
+    const result = await parseStreamingResponse(fakeResponse(emptyEventStream([])), streamProvider, Date.now(), vi.fn(), deps);
+    expect(result).toBeNull();
+    expect(recordProviderFailure).toHaveBeenCalledWith(streamProvider.id, expect.stringContaining("empty stream"), "empty_response");
+  });
+
+  it("只有 [DONE] 而无任何事件的流同样视为瞬时失败", async () => {
+    const { deps, recordProviderFailure } = fakeParseDeps();
+    const result = await parseStreamingResponse(
+      fakeResponse(emptyEventStream([sse({ choices: [] }), "data: [DONE]\n\n"])),
+      streamProvider, Date.now(), vi.fn(), deps,
+    );
+    // usage-only 事件算合法事件但无完成原因/内容 —— 仍属零可用载荷
+    expect(result).toBeNull();
+    expect(recordProviderFailure).toHaveBeenCalledWith(streamProvider.id, expect.stringContaining("empty stream"), "empty_response");
+  });
+
+  it("合法空完成（finish_reason=stop）不受零事件守卫影响", async () => {
+    const { deps, recordProviderFailure } = fakeParseDeps();
+    const result = await parseStreamingResponse(
+      fakeResponse(emptyEventStream([sse({ choices: [{ delta: {}, finish_reason: "stop" }] })])),
+      streamProvider, Date.now(), vi.fn(), deps,
+    );
+    expect(result).not.toBeNull();
+    expect(recordProviderFailure).not.toHaveBeenCalled();
+  });
+
+  it("Anthropic 无事件流（无 message_start/stop_reason）同样视为瞬时失败", async () => {
+    const { deps, recordProviderFailure } = fakeParseDeps();
+    const result = await parseStreamingResponse(fakeResponse(emptyEventStream([])), {
+      ...streamProvider, provider: "anthropic",
+    } as unknown as Parameters<typeof parseStreamingResponse>[1], Date.now(), vi.fn(), deps);
+    expect(result).toBeNull();
+    expect(recordProviderFailure).toHaveBeenCalled();
+  });
+
+  it("空流不得先把 provider 记成成功（熔断计数不被成功记录冲抵）", async () => {
+    const { deps, recordProviderFailure, recordProviderSuccess } = fakeParseDeps();
+    await parseStreamingResponse(fakeResponse(emptyEventStream([])), streamProvider, Date.now(), vi.fn(), deps);
+    expect(recordProviderSuccess).not.toHaveBeenCalled();
+    expect(recordProviderFailure).toHaveBeenCalled();
+  });
+
+  it("仅推理内容（无正文、无 finish_reason）不算空流——推理晋升为正文", async () => {
+    const { deps, recordProviderFailure } = fakeParseDeps();
+    const result = await parseStreamingResponse(
+      fakeResponse(emptyEventStream([sse({ choices: [{ delta: { reasoning_content: "推理里的答案" } }] })])),
+      streamProvider, Date.now(), vi.fn(), deps,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.message.content).toContain("推理里的答案");
+    expect(recordProviderFailure).not.toHaveBeenCalled();
+  });
 });
 
 // ═══════════════════════════════════════════════════════════

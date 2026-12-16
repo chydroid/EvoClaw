@@ -4024,6 +4024,10 @@ export async function parseStreamingResponse(
   // 灵感来自 hermes-agent StreamingThinkScrubber（有状态跨 chunk 处理）。
   const tagScrubber = new StreamingTagScrubber();
   const toolCallsMap = new Map<number, { id: string; name: string; arguments: string }>();
+  // Zero-chunk guard 的完成原因标记（hermes EmptyStreamError / 5cbbade24c8
+  // Anthropic parity）：合法空回复也会携带 finish_reason，与「零可用载荷的
+  // 上游故障」区分开；判定点在本函数末尾、provider 成功记账之前。
+  let hasFinishReason = false;
   let totalTokens = 0;
   let promptTokens = 0;
   // 原始 usage 对象（provider 最后/带 usage 的 chunk）——透传给 record()
@@ -4320,6 +4324,7 @@ export async function parseStreamingResponse(
                   // finish-reason.ts）——Anthropic 的 max_tokens → "length"
                   // 语义由别名表覆盖，其余 stop_reason 原样透传（行为不变）。
                   finishReason = String(normalizeFinishReason(stopReason));
+                  hasFinishReason = true;
                 }
                 break;
               }
@@ -4363,6 +4368,7 @@ export async function parseStreamingResponse(
           // normalize_finish_reason 同款契约，单一所有者在本收口点）。
           if (choice?.finish_reason) {
             finishReason = String(normalizeFinishReason(choice.finish_reason));
+            hasFinishReason = true;
           }
 
           if (!choice?.delta) continue;
@@ -4538,16 +4544,6 @@ export async function parseStreamingResponse(
   }
 
   const latency = Date.now() - startTime;
-  const obs = deps.registry?.resolveService<any>("observability");
-  if (obs) {
-    try {
-      obs.counterIncrement("evoclaw_llm_calls_total", [{ key: "provider", value: provider.provider || "unknown" }, { key: "model", value: provider.model || "unknown" }, { key: "status", value: "success" }], 1);
-      obs.histogramObserve("evoclaw_llm_latency_ms", latency, [{ key: "provider", value: provider.provider || "unknown" }, { key: "model", value: provider.model || "unknown" }, { key: "status", value: "success" }]);
-    } catch { /* observability is best-effort */ }
-  }
-
-  const streamResponseMs = Date.now() - startTime;
-  deps.recordProviderSuccess(provider.id, latency);
 
   const toolCalls = toolCallsMap.size > 0
     ? Array.from(toolCallsMap.entries()).map(([, tc]) => ({
@@ -4570,6 +4566,30 @@ export async function parseStreamingResponse(
   if (!toolCalls && !content.trim() && reasoningAccum.trim()) {
     content = reasoningAccum;
   }
+
+  // ── Zero-chunk guard（hermes EmptyStreamError + Anthropic parity）──
+  // 流被提供方打开却没给出任何可用载荷（无正文/推理/工具调用/完成原因），
+  // 属于上游故障或畸形 SSE，不是合法空回复。计失败让 tryCallLLM 走
+  // transient failover；合法空完成（携带 finish_reason 或任何内容）不受影响。
+  // 必须**先于** recordProviderSuccess 判定：否则空流会先把 provider 记成
+  // 健康（成功）再记失败，熔断计数被成功记录冲抵。
+  if (!hasFinishReason && !content.trim() && !reasoningAccum.trim() && toolCallsMap.size === 0) {
+    const msg = "Provider returned an empty stream with no usable events (possible upstream error or malformed SSE response)";
+    process.stderr.write(`[LLMCaller] ${msg} for "${provider.name}"\n`);
+    deps.recordProviderFailure?.(provider.id, msg, "empty_response");
+    return null;
+  }
+
+  const obs = deps.registry?.resolveService<any>("observability");
+  if (obs) {
+    try {
+      obs.counterIncrement("evoclaw_llm_calls_total", [{ key: "provider", value: provider.provider || "unknown" }, { key: "model", value: provider.model || "unknown" }, { key: "status", value: "success" }], 1);
+      obs.histogramObserve("evoclaw_llm_latency_ms", latency, [{ key: "provider", value: provider.provider || "unknown" }, { key: "model", value: provider.model || "unknown" }, { key: "status", value: "success" }]);
+    } catch { /* observability is best-effort */ }
+  }
+
+  const streamResponseMs = Date.now() - startTime;
+  deps.recordProviderSuccess(provider.id, latency);
 
   return {
     message: {
