@@ -39,6 +39,11 @@
   - **Bootstrap/控制脚本**：`setup.sh` + `setup.ps1`（Node>=20 检查 / pnpm→corepack→npm fallback 引导 / frozen lockfile fallback / `.env` 密钥生成 / build / hooks），`evoclaw.sh` + `evoclaw.ps1`（start/stop/restart/status/logs/tui/cli/update/remove，bash 版用 lsof/fuser/ss 端口检测防 launcher 孤儿）。README 双语改为脚本化 quick start。PowerShell 脚本本地无 pwsh 未做语法校验。
   - 验证：build→typecheck→test 全绿（9183 passed / 14 skipped / 476 files）。**未提交**。注意：全量 runner 曾出现 `TEST_EXIT=0` 但输出含 `1 failed`（process-tools），必须 grep `Failed Tests`/`FAIL` 文本，不能只看退出码。
 
+- **Hermes 对齐 R37（2026-12-16，零事件流/邮件密钥）**：
+  - 零事件流不得伪装成功：`parseStreamingResponse` 在 flush + 推理晋升后、provider 成功记账前判 `!finishReason && !content && !reasoning && !toolCalls` → 计 `empty_response` 失败 + 返回 null 走既有一层 failover（对标 hermes EmptyStreamError f4af35f90d1 / Anthropic parity 5cbbade24c8）。**要点**：守卫必须先于 `recordProviderSuccess`，否则熔断计数被成功记录冲抵（v35 同类教训）；重试预算归 `tryCallLLM` 单点所有，解析层不再加循环避免双重试。
+  - 邮件密钥：待提交改动曾把 hex 派生改成 UTF-8，两个分支恒等且与注释矛盾；本机 `.env` 的 `EvoClaw_EMAIL_KEY` 恰为 64 位 hex，会让所有已落盘凭据 `bad decrypt`。已抽 `deriveEmailEncryptionKey()`（hex 按字节解码）单点真相 + 3 例回归。
+  - 验证：build/typecheck/test 全绿（9274 passed，14 skipped）；commit fe6ad51 已 push；服务已重启（127.0.0.1:27789，health 200）。
+
 ## 经验教训
 - **缺陷归族方法论（2026-11-29，v33–v36 四轮压测复盘沉淀，最高优先级）**：新缺陷出现时**先归族、再取启发式**，不要从零推理。四轮压测的全部根因收敛为**七族**，每族有已验证的治本公式，命中族别即套用：
   - **F1 表漂移**：同一分类/措辞/规则表存在多份拷贝，必然内容漂移、双路径判不一致。治本＝**唯一真相表 + 其余站点派生 + 跨模块同判门禁测试**（逐条断言两条路径同判，防再次漂移）+ 能用类型系统强制时强制（`Record<Reason,string>` 漏文案即 typecheck 失败）。语义确实不同的表**不合并**，但必须注释 + 正反用例钉死边界。
