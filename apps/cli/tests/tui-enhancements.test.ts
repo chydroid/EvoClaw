@@ -101,6 +101,15 @@ describe("TuiRenderer 第二轮", () => {
     r.toolResult("again", true);
     expect(text).toBe("");
   });
+
+  it("jumpToLatest 在回卷缓冲打印最新输出定位标记", () => {
+    const out = new PassThrough();
+    let text = "";
+    out.on("data", (c) => { text += c.toString(); });
+    const r = new TuiRenderer({ output: out, color: false });
+    r.jumpToLatest();
+    expect(text).toContain("↓ 最新输出");
+  });
 });
 
 describe("大段粘贴", () => {

@@ -57,6 +57,7 @@ const SLASH_COMMANDS: SlashCommand[] = [
   { name: "help", aliases: ["h", "?"], usage: "/help", summary: "显示帮助（含快捷键）" },
   { name: "quit", aliases: ["exit", "q"], usage: "/quit", summary: "退出" },
   { name: "clear", aliases: ["cls"], usage: "/clear", summary: "清屏" },
+  { name: "bottom", aliases: ["latest"], usage: "/bottom", summary: "跳到最新输出位置（Ctrl+End）" },
   { name: "history", usage: "/history [N]", summary: "查看当前会话历史（最近 N 条）" },
   { name: "sessions", aliases: ["switch"], usage: "/sessions", summary: "列出并切换会话" },
   { name: "new", aliases: ["reset"], usage: "/new", summary: "新建会话" },
@@ -131,6 +132,7 @@ export class TuiRepl {
   /** 忙时斜杠命令直发（hermes should_bypass_active_session），普通消息仍排队 */
   private static readonly BYPASS_BUSY = new Set([
     "help", "h", "?", "quit", "exit", "q", "clear", "cls", "status", "ctx", "context",
+    "bottom", "latest",
     "model", "stash", "approvals", "queue", "q", "bell", "reasoning", "process", "trace", "expand", "usage", "tools",
     "agents", "tasks", "compactions", "yolo", "copy", "paste", "history",
     "verbose", "v", "timestamps", "ts", "title", "focus", "palette", "p",
@@ -223,7 +225,7 @@ export class TuiRepl {
     this.renderer.sessionHeader({ sessionId: this.sessionId ?? "(none)", agentId: this.agentId, model: this.model, title: this.sessionTitle });
     this.renderer.write(c("gray", "  输入消息发送；!cmd 本地执行；Tab 补全；Ctrl+S 暂存/取回；Ctrl+G 编辑；Ctrl+L 清屏；Ctrl+D 空行退出；Ctrl+K 发送下一条排队消息。\n"));
     this.renderer.write(c("gray", "  Shift+Enter/Ctrl+J 或 \\ 续行；双击 ESC 丢弃草稿；Ctrl+C：清草稿/中断/双击强退；忙时斜杠命令立即执行，普通消息排队。\n"));
-    this.renderer.write(c("gray", "  Ctrl+P 命令面板；/title 命名会话；/verbose 工具进度档位；/process 展开上一轮过程。/help 查看全部命令。\n\n"));
+    this.renderer.write(c("gray", "  Ctrl+P 命令面板；/title 命名会话；/verbose 工具进度档位；/process 展开上一轮过程。Ctrl+End 或 /bottom 跳到最新输出。/help 查看全部命令。\n\n"));
 
     this.rl.on("line", (line) => { void this.onLine(line); });
     this.rl.on("SIGINT", () => { void this.handleInterrupt(); });
@@ -277,6 +279,12 @@ export class TuiRepl {
           this.rl.prompt();
         } else if (text) void this.submit(text);
         else this.rl.prompt();
+      }
+      // Ctrl+End：跳到最新输出位置（行式 TUI 用分隔线在回卷缓冲里标记实时区）
+      if (key?.ctrl && (key.name === "end" || key.name === "down")) {
+        this.renderer.jumpToLatest();
+        this.rl.prompt();
+        return;
       }
       // Ctrl+L：清屏（hermes /clear / Ctrl+L）
       if (key?.ctrl && key.name === "l") {
@@ -678,7 +686,7 @@ export class TuiRepl {
       case "h":
       case "?":
         for (const c of SLASH_COMMANDS) this.renderer.write(`  ${c.usage.padEnd(34)} ${c.summary}\n`);
-        this.renderer.write(c("gray", "\n  快捷键：Tab 补全 · Ctrl+S 暂存/取回 · Ctrl+G 编辑器 · Ctrl+L 清屏 · Ctrl+D 退出 · Ctrl+K 发队列 · Esc×2 丢草稿 · Ctrl+C 清草稿/中断/强退\n"));
+        this.renderer.write(c("gray", "\n  快捷键：Tab 补全 · Ctrl+S 暂存/取回 · Ctrl+G 编辑器 · Ctrl+L 清屏 · Ctrl+D 退出 · Ctrl+K 发队列 · Ctrl+End 跳到最新 · Esc×2 丢草稿 · Ctrl+C 清草稿/中断/强退\n"));
         this.renderer.write(c("gray", "  本地命令：!cmd 执行 · \\ 或 Ctrl+O 续行 · 忙时斜杠命令立即执行\n"));
         break;
       case "quit":
@@ -691,6 +699,11 @@ export class TuiRepl {
         return;
       case "clear":
         this.renderer.write("\x1b[2J\x1b[H");
+        break;
+      case "bottom":
+      case "latest":
+        this.renderer.jumpToLatest();
+        this.rl.prompt();
         break;
       case "history": {
         if (!this.sessionId) { this.renderer.notice("无活动会话", "warn"); break; }

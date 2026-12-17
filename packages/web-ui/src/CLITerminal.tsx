@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { useTranslation } from "./i18n";
+import { isPinnedToBottom, shouldFollowOutput } from "./chat-scroll";
 
 declare const __APP_VERSION__: string;
 
@@ -212,6 +213,9 @@ export const CLITerminal: React.FC = () => {
 
   const entryIdRef = useRef(4);
   const outputRef = useRef<HTMLDivElement>(null);
+  /** 跟随旗标：用户上滚即释放，新输出不再抢滚动条（与 WebChat 同款）。 */
+  const stickyBottomRef = useRef(true);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const historyRef = useRef<string[]>(loadHistory());
   const historyNavRef = useRef(-1);
@@ -223,11 +227,37 @@ export const CLITerminal: React.FC = () => {
     inputRef.current?.focus();
   }, []);
 
+  const jumpToLatest = useCallback(() => {
+    stickyBottomRef.current = true;
+    setShowJumpToLatest(false);
+    if (outputRef.current) outputRef.current.scrollTop = outputRef.current.scrollHeight;
+    inputRef.current?.focus();
+  }, []);
+
+  const handleOutputScroll = useCallback(() => {
+    const el = outputRef.current;
+    if (!el) return;
+    const pinned = isPinnedToBottom(el);
+    stickyBottomRef.current = pinned;
+    setShowJumpToLatest(!pinned);
+  }, []);
+
   useEffect(() => {
-    if (outputRef.current) {
+    if (shouldFollowOutput(stickyBottomRef.current) && outputRef.current) {
       outputRef.current.scrollTop = outputRef.current.scrollHeight;
     }
   }, [entries]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "End" && (e.ctrlKey || e.metaKey) && stickyBottomRef.current === false) {
+        e.preventDefault();
+        jumpToLatest();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [jumpToLatest]);
 
   useEffect(() => {
     const handleGlobalClick = (e: MouseEvent) => {
@@ -429,6 +459,7 @@ export const CLITerminal: React.FC = () => {
       display: "flex",
       flexDirection: "column",
       height: "100%",
+      position: "relative" as const,
       backgroundColor: "var(--bg-primary)",
       color: "var(--text-primary)",
       fontFamily: "'Cascadia Code', 'Fira Code', 'JetBrains Mono', 'Consolas', 'Courier New', monospace",
@@ -469,6 +500,20 @@ export const CLITerminal: React.FC = () => {
       overflowY: "auto",
       padding: "8px 12px",
       backgroundColor: "var(--bg-primary)",
+    },
+    jumpToLatest: {
+      position: "absolute" as const,
+      right: "14px",
+      bottom: "78px",
+      zIndex: 20,
+      padding: "5px 12px",
+      borderRadius: "16px",
+      border: "1px solid var(--border)",
+      background: "var(--bg-secondary)",
+      color: "var(--accent, #58a6ff)",
+      cursor: "pointer",
+      fontSize: "12px",
+      boxShadow: "0 2px 10px rgba(0,0,0,0.4)",
     },
     entry: {
       whiteSpace: "pre-wrap",
@@ -620,7 +665,9 @@ export const CLITerminal: React.FC = () => {
         ref={outputRef}
         className="cli-scroll"
         style={styles.output}
+        onScroll={handleOutputScroll}
         onClick={() => inputRef.current?.focus()}
+        data-testid="cli-terminal-output"
       >
         {entries.map((entry) => (
           <div key={entry.id} style={styles.entry}>
@@ -650,6 +697,13 @@ export const CLITerminal: React.FC = () => {
           </div>
         ))}
       </div>
+
+      {showJumpToLatest && (
+        <button type="button" style={styles.jumpToLatest} onClick={jumpToLatest}
+          title={t("chat.jump_to_latest_hint", "Ctrl+End / ⌘↓")} data-testid="cli-jump-to-latest">
+          ↓ {t("chat.jump_to_latest", "跳到最新")} <span style={{ opacity: 0.65, marginLeft: 4, fontSize: 11 }}>Ctrl+End</span>
+        </button>
+      )}
 
       {showCompletions && showCompletions.list.length > 0 && (
         <div style={styles.completionsDropdown}>

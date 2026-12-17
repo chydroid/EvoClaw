@@ -20,6 +20,7 @@ import { mapSessionTurnsToMessages } from "./thinking-trace-mapping";
 import { buildFinalSummary } from "./final-summary";
 import { applyRoundContent } from "./message-bubbles";
 import { mergeLiveReasoning, isNoiseProgressStep, tailText, pickThinkingSummary } from "./live-reasoning";
+import { isPinnedToBottom, shouldFollowOutput } from "./chat-scroll";
 
 const estimateTokens = (text: string): number => {
   const cjkChars = (text.match(/[\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff\uac00-\ud7af]/g) || []).length;
@@ -284,12 +285,30 @@ const chatAreaStyle: CSSProperties = {
   display: "flex",
   flexDirection: "column",
   overflow: "hidden",
+  position: "relative",
 };
 
 const messagesContainerStyle: CSSProperties = {
   flex: 1,
   overflowY: "auto",
   padding: "16px 20px",
+  position: "relative",
+};
+
+/** 「跳到最新」浮层按钮：仅在用户上滚离开底部时出现（右下角）。 */
+const jumpToLatestStyle: CSSProperties = {
+  position: "absolute",
+  right: "20px",
+  bottom: "76px", // 输入框上方，避免在滚动区内被内容带走
+  zIndex: 5,
+  padding: "6px 14px",
+  borderRadius: "16px",
+  border: "1px solid var(--border, #30363d)",
+  background: "var(--bg-tertiary, #21262d)",
+  color: "var(--accent, #58a6ff)",
+  cursor: "pointer",
+  fontSize: "12px",
+  boxShadow: "0 2px 10px rgba(0,0,0,0.35)",
 };
 
 const messageRowStyle = (role: string): CSSProperties => ({
@@ -931,6 +950,10 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
   const [showPermissionModal, setShowPermissionModal] = useState(false);
   
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
+  /** 跟随旗标：用户上滚离开底部时释放，回到最新时恢复（Hermes stick-to-bottom 口径）。 */
+  const stickyBottomRef = useRef(true);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const isComposingRef = useRef(false);
 
@@ -1080,9 +1103,52 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
     })();
   }, [initialSessionId]);
 
+  /** 用户手动滚到最新：恢复跟随并立刻贴底。 */
+  const jumpToLatest = useCallback(() => {
+    stickyBottomRef.current = true;
+    setShowJumpToLatest(false);
+    const end = messagesEndRef.current;
+    if (!end) return;
+    const container = messagesContainerRef.current;
+    if (container) container.scrollTop = container.scrollHeight;
+    else end.scrollIntoView({ behavior: "instant" });
+    inputRef.current?.focus();
+  }, []);
+
+  /** 用户上滚即释放跟随旗标；新内容到达时不再抢滚动条（Hermes #59591 同款）。 */
+  const handleMessagesScroll = useCallback(() => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    const pinned = isPinnedToBottom(el);
+    stickyBottomRef.current = pinned;
+    setShowJumpToLatest(!pinned);
+  }, []);
+
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "instant" });
+    // 只有仍贴在底部（或首次加载）时才跟随输出；用户上滚看历史时不打断。
+    if (shouldFollowOutput(stickyBottomRef.current)) {
+      messagesEndRef.current?.scrollIntoView({ behavior: "instant" });
+    }
   }, [messages]);
+
+  // 切换会话时总是从最新消息开始，重置跟随状态。
+  useEffect(() => {
+    stickyBottomRef.current = true;
+    setShowJumpToLatest(false);
+    messagesEndRef.current?.scrollIntoView({ behavior: "instant" });
+  }, [initialSessionId]);
+
+  // 全局快捷键 Ctrl+End / ⌘↓：无论焦点在消息区还是输入框都能跳到最新。
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "End" && (e.ctrlKey || e.metaKey) && stickyBottomRef.current === false) {
+        e.preventDefault();
+        jumpToLatest();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [jumpToLatest]);
 
   useEffect(() => {
     currentMessagesRef.current = messages;
@@ -1197,6 +1263,9 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
   const handleSend = async (queuedText?: string) => {
     voice.stopListening();
     userAbortedRef.current = false;
+    // 用户主动发送（或重试）意味着要回到对话前沿：恢复跟随，避免新消息发在屏幕外。
+    stickyBottomRef.current = true;
+    setShowJumpToLatest(false);
     const text = (queuedText || input).trim();
     const readyFiles = queuedText ? [] : attachedFiles.filter(f => f.status === "done");
     const hasContent = text.length > 0 || readyFiles.length > 0;
@@ -2156,6 +2225,8 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (isComposingRef.current || e.nativeEvent.isComposing) return;
 
+    // Ctrl+End（macOS ⌘↓）：跳到最新并恢复输出跟随；仅在上滚离开底部时生效。
+
     if (showCommandPanel) {
       const filtered = SLASH_COMMANDS.filter(cmd =>
         cmd.name.toLowerCase().includes("/" + commandFilter) ||
@@ -2659,7 +2730,12 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
       )}
       {/* Chat Area */}
       <div style={chatAreaStyle}>
-        <div style={messagesContainerStyle}>
+        <div
+          ref={messagesContainerRef}
+          style={messagesContainerStyle}
+          onScroll={handleMessagesScroll}
+          data-testid="chat-messages"
+        >
           {messages.length === 0 && (
             <div style={emptyStateStyle}>
               <img src="/assets/images/evoclaw-400-100.png" alt="EvoClaw" style={{ height: "48px", marginBottom: "12px" }} />
@@ -3305,6 +3381,13 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
           })}
           <div ref={messagesEndRef} />
         </div>
+        {showJumpToLatest && (
+          <button type="button" style={jumpToLatestStyle} onClick={jumpToLatest}
+            title={t("chat.jump_to_latest_hint", "Ctrl+End / ⌘↓")}
+            data-testid="jump-to-latest">
+            ↓ {t("chat.jump_to_latest", "跳到最新")} <span style={{ opacity: 0.65, marginLeft: 4, fontSize: 11 }}>Ctrl+End</span>
+          </button>
+        )}
 
         {/* Input */}
         <div style={{ padding: "8px 16px", borderTop: "1px solid var(--border, #30363d)", background: "var(--bg-secondary, #161b22)" }}>

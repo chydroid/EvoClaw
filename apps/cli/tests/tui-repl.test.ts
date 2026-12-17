@@ -336,6 +336,17 @@ describe("TuiRepl", () => {
     } finally { await h.close(); }
   });
 
+  it("Ctrl+End 与 /bottom 跳到最新输出位置", async () => {
+    const h = await harness();
+    try {
+      const input = (h.repl["rl"] as unknown as { input: NodeJS.ReadableStream & { emit: (e: string, ...a: unknown[]) => void } }).input;
+      input.emit("keypress", "", { ctrl: true, name: "end" });
+      await h.waitFor(() => h.output.includes("↓ 最新输出"));
+      h.send("/bottom");
+      await h.waitFor(() => h.output.split("↓ 最新输出").length - 1 >= 2);
+    } finally { await h.close(); }
+  });
+
   it("状态事件与正文分区：正文开始后状态不再插进回答", async () => {
     const h = await harness();
     try {

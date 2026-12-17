@@ -251,6 +251,16 @@ export class TuiRenderer {
 
   clearLiveStatus(): void { this.write("\r" + " ".repeat(78) + "\r"); }
 
+  /**
+   * 「跳到最新」标记（行式 TUI 没有 DOM 滚动条，终端回卷由模拟器管理）。
+   * 用户上滚阅读历史后，敲 Ctrl+End 或 /bottom 打印这条分隔线，
+   * 即可在回卷缓冲区里一眼定位到当前实时输出位置。
+   */
+  jumpToLatest(): void {
+    this.clearLiveStatus();
+    this.write(c("cyan", "  ── ↓ 最新输出（以下为实时区）──") + "\n");
+  }
+
   notice(text: string, level: "info" | "warn" | "error" = "info"): void {
     const color: CliColor = level === "error" ? "red" : level === "warn" ? "yellow" : "blue";
     this.write(c(color, `  ${text}`) + "\n");
