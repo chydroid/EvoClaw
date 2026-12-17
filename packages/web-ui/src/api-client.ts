@@ -893,6 +893,45 @@ export interface FailoverStatus {
   providers?: FailoverProviderHealth[];
 }
 
+export const updateApi = {
+  /** R40：只读状态（不联网） */
+  status: () => getSafe<UpdateStatus>("/api/update/status", { installKind: "unknown", channel: "stable", branch: "main", dirty: false, ahead: 0, behind: 0, upToDate: true, updateAvailable: false, version: "unknown" }),
+  /** 显式检查远端（联网 fetch） */
+  check: () => post<UpdateStatus>("/api/update/check", {}),
+  /** 最近一次更新回执 */
+  receipt: () => getSafe<{ receipt: UpdateReceipt | null }>("/api/update/receipt", { receipt: null }),
+  /** 应用更新：必须显式确认；不会在服务端进程内重启 */
+  apply: () => post<UpdateReceipt>("/api/update/apply", { confirm: true }, 120_000),
+};
+
+export interface UpdateReceipt {
+  attemptId: string;
+  channel: string;
+  branch: string;
+  status: "running" | "ok" | "failed" | "rolled_back";
+  startedAt: string;
+  finishedAt?: string;
+  error?: string;
+  stages: Array<{ stage: string; ok: boolean; detail?: string }>;
+}
+
+export interface UpdateStatus {
+  installKind: "git" | "unknown";
+  channel: string;
+  branch: string;
+  currentSha?: string;
+  currentTag?: string;
+  remoteSha?: string;
+  dirty: boolean;
+  ahead: number;
+  behind: number;
+  upToDate: boolean;
+  updateAvailable: boolean;
+  version: string;
+  error?: string;
+  lastReceipt?: UpdateReceipt;
+}
+
 export const systemApi = {
   /** 获取审计中心统计与告警 */
   audit: () => getSafe<AuditResponse>("/api/system/audit", { stats: {}, alerts: [] }),

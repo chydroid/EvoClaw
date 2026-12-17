@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "./i18n";
-import { heartbeatApi, type HeartbeatStatus } from "./api-client";
+import { heartbeatApi, updateApi, type HeartbeatStatus, type UpdateStatus } from "./api-client";
 
 interface SystemStatus {
   online: boolean;
@@ -103,19 +103,23 @@ export function StatusPage() {
   const [services, setServices] = useState<ServiceInfo[]>([]);
   const [heartbeat, setHeartbeat] = useState<HeartbeatStatus | null>(null);
   const [heartbeatBusy, setHeartbeatBusy] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const abortControllerRef = useRef<AbortController | null>(null);
 
   const loadData = useCallback(async (signal?: AbortSignal) => {
     try {
-      const [statusRes, svcRes] = await Promise.all([
+      const [statusRes, svcRes, updateState] = await Promise.all([
         fetch("/api/status", { signal }),
         fetch("/api/system/services", { signal }),
+        updateApi.status(),
       ]);
       if (signal?.aborted) return;
       if (statusRes.ok) setStatus(await statusRes.json());
       if (svcRes.ok) setServices(await svcRes.json());
+      setUpdateStatus(updateState);
       setError("");
       // Heartbeat — best-effort, don't fail the whole load
       const hb = await heartbeatApi.status();
@@ -138,6 +142,17 @@ export function StatusPage() {
       controller.abort();
     };
   }, [loadData]);
+
+  const handleCheckUpdate = useCallback(async () => {
+    setUpdateBusy(true);
+    try {
+      setUpdateStatus(await updateApi.check());
+    } catch (err) {
+      console.error("[StatusPage] Update check failed:", err);
+    } finally {
+      setUpdateBusy(false);
+    }
+  }, []);
 
   const handleToggleHeartbeat = useCallback(async () => {
     if (!heartbeat) return;
@@ -208,6 +223,35 @@ export function StatusPage() {
           <div style={s.cardValue}>{services.length}</div>
           <div style={s.cardSub}>
             {services.filter(s => s.status === "running").length} {t("status.running_suffix")}
+          </div>
+        </div>
+      </div>
+
+      {/* R40 更新状态（只读展示；应用更新走 CLI 或显式确认的 API） */}
+      <div style={s.section}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
+          <div style={s.sectionTitle}>{t("status.update_title", "版本更新")}</div>
+          <button onClick={handleCheckUpdate} disabled={updateBusy} style={{ padding: "4px 14px", borderRadius: "6px", border: "1px solid var(--border-light)", background: "transparent", color: "var(--text-secondary)", cursor: updateBusy ? "default" : "pointer" }}>
+            {updateBusy ? "…" : t("status.update_check", "检查更新")}
+          </button>
+        </div>
+        <div style={s.statusRow}>
+          <div style={s.statusText}>
+            <div style={s.statusSession}>
+              v{updateStatus?.version || "?"} · {updateStatus?.channel || "stable"} ({updateStatus?.branch || "main"})
+            </div>
+            <div style={s.statusMeta}>
+              {updateStatus?.error
+                ? updateStatus.error
+                : updateStatus?.updateAvailable
+                  ? `落后 ${updateStatus.behind} 个提交；请运行 evoclaw update --yes 更新`
+                  : updateStatus?.installKind === "git"
+                    ? t("status.update_current", "已是最新")
+                    : t("status.update_not_git", "非 git 部署，无法自动更新")}
+            </div>
+            {updateStatus?.lastReceipt && (
+              <div style={s.statusMeta}>上次尝试：{updateStatus.lastReceipt.status} · {updateStatus.lastReceipt.attemptId}</div>
+            )}
           </div>
         </div>
       </div>

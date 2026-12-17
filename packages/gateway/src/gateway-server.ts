@@ -4,7 +4,7 @@ import crypto from "crypto";
 import http from "http";
 import path from "path";
 import { ServiceRegistry, EventBus } from "@evoclaw/core";
-import type { Observability } from "@evoclaw/infrastructure";
+import type { Observability, SourceUpdater } from "@evoclaw/infrastructure";
 import { TTSPlaybackRegistry, createDefaultTTSProvider } from "@evoclaw/infrastructure";
 import type { VoiceStreamProvider } from "@evoclaw/infrastructure";
 import type { TokenUsageTracker } from "@evoclaw/agent";
@@ -864,6 +864,7 @@ export class GatewayServer {
     this.setupTranscriptRedactorRoutes();
     this.setupMCPScannerRoutes();
     this.setupWebhookRoutes();
+    this.setupUpdateRoutes();
 
     // ── Agent Capabilities API (v0.19.0+) ──
 
@@ -2957,6 +2958,58 @@ export class GatewayServer {
   }
 
   // ── MCP Scanner endpoints ─────────────────────────────────────────
+  /**
+   * R40 更新端点。状态/回执只读；应用与回滚需要鉴权（默认中间件）且显式 confirm。
+   * 所有逻辑委托 SourceUpdater（ServiceRegistry），Gateway 不重新实现 git 操作。
+   */
+  private setupUpdateRoutes(): void {
+    const resolveUpdater = (): SourceUpdater | null =>
+      (this.registry.resolveService("sourceUpdater") as SourceUpdater | null) ?? null;
+
+    // GET /api/update/status — 只看已缓存的远端引用，不主动联网（避免每次 UI 刷新都打 GitHub）
+    this.app.get("/api/update/status", (_req: Request, res: Response) => {
+      const updater = resolveUpdater();
+      if (!updater) { res.status(503).json({ error: "Update service unavailable" }); return; }
+      void updater.getStatus(false).then((status) => res.json(status)).catch((err: unknown) => this.handleError(res, err));
+    });
+
+    // POST /api/update/check — 显式检查远端（联网 fetch）
+    this.app.post("/api/update/check", (_req: Request, res: Response) => {
+      const updater = resolveUpdater();
+      if (!updater) { res.status(503).json({ error: "Update service unavailable" }); return; }
+      void updater.check().then((status) => res.json(status)).catch((err: unknown) => this.handleError(res, err));
+    });
+
+    // GET /api/update/receipt — 最近一次回执
+    this.app.get("/api/update/receipt", (_req: Request, res: Response) => {
+      const updater = resolveUpdater();
+      if (!updater) { res.status(503).json({ error: "Update service unavailable" }); return; }
+      res.json({ receipt: updater.readLastReceipt() ?? null });
+    });
+
+    // POST /api/update/apply — 必须 confirm:true；返回回执，不在此进程内重启
+    this.app.post("/api/update/apply", (req: Request, res: Response) => {
+      if ((req.body as { confirm?: boolean } | undefined)?.confirm !== true) {
+        res.status(400).json({ error: "confirm:true required to apply an update" });
+        return;
+      }
+      const updater = resolveUpdater();
+      if (!updater) { res.status(503).json({ error: "Update service unavailable" }); return; }
+      void updater.apply({ initiatedBy: "api" }).then((receipt) => res.json(receipt)).catch((err: unknown) => this.handleError(res, err));
+    });
+
+    // POST /api/update/rollback — 必须 confirm:true
+    this.app.post("/api/update/rollback", (req: Request, res: Response) => {
+      if ((req.body as { confirm?: boolean } | undefined)?.confirm !== true) {
+        res.status(400).json({ error: "confirm:true required to roll back" });
+        return;
+      }
+      const updater = resolveUpdater();
+      if (!updater) { res.status(503).json({ error: "Update service unavailable" }); return; }
+      void updater.rollback().then((receipt) => res.json(receipt)).catch((err: unknown) => this.handleError(res, err));
+    });
+  }
+
   private setupMCPScannerRoutes(): void {
     // GET /api/mcp-scanner/tools — return all MCP tools with risk assessment
     this.app.get("/api/mcp-scanner/tools", (_req: Request, res: Response) => {

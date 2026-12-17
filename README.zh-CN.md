@@ -135,6 +135,24 @@ CLI 会从环境变量或 `.env` 自动读取 `WEB_UI_TOKEN`。
 > 底层 `start`/`cli` 仍走 `scripts/launch.mjs`，所以 `pnpm start` /
 > `pnpm cli tui` 也照常可用。脚本只是补上了自动发现、后台进程管理与基于端口的健康检查。
 
+#### 从 GitHub 更新（R40）
+
+源码部署可用 CLI 完成「检查 → 应用 → 回滚」闭环（对标 Hermes / OpenClaw，检测到新版本**只提示不静默安装**）：
+
+```bash
+./evoclaw.sh cli update status            # 当前版本 / 分支 / dirty / ahead / behind
+./evoclaw.sh cli update --check           # 显式 fetch 远端并检查
+./evoclaw.sh cli update --yes             # 应用：ff-only → pnpm install → pnpm build
+./evoclaw.sh cli update rollback --yes    # 回退到上一次成功更新的起点（需确认）
+./evoclaw.sh restart                      # 更新后重启服务
+```
+
+通道：`stable`（main，默认）、`beta`、`dev`，用 `--channel <name>` 或环境变量 `EVOCLAW_UPDATE_CHANNEL` 指定。
+安全门：工作区 dirty 或本地领先远端时拒绝更新，绝不覆盖本地提交；`.env`、`data/` 不进入更新事务。
+每次尝试写入 `data/updates/receipt-*.json` 与 `latest.json`；Web UI「状态」页展示版本与最近回执，也可通过
+`GET /api/update/status`、`POST /api/update/check|apply|rollback`（apply/rollback 需 `confirm:true` 且需鉴权）访问。
+`./evoclaw.sh update` 已封装为同一 CLI 流程。
+
 ### 4. 配置第一个模型
 
 Web UI → **LLM** 选项卡：启用一个提供商，填入 **API Key**，选择 **Model**，点击 **Save All**。

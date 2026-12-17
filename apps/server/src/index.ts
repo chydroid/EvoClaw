@@ -47,7 +47,7 @@ import { SkillManager, AutoSkillManager, SkillDispatcher, SkillCurator, SkillLea
 import { EvolutionEngine, EvolutionTriggers, ExecutionAnalyzer, SkillQualityStore, SkillEvolver, EvolutionCoordinator, type SkillMetrics } from "@evoclaw/evolution";
 import { MemoryHub, SemanticMemoryStore, MemoryHost } from "@evoclaw/memory";
 import { SecurityGovernor, AuditCenter, TenantManager, SelfHealingManager, PermissionManager, ErrorRecoveryManager, ToolPolicyManager, DMPairingManager, PermissionRelay, TranscriptRedactor, MCPToolPoisoningScanner, ApprovalTimeoutManager, DevicePairingManager, setActiveSecurityLevel } from "@evoclaw/security";
-import { MessageQueue, ProcessManager, FileSystemManager, BrowserController, PlaywrightBrowser, Logger, Crestodian, Observability, SandboxManager, CodeKernelRegistry, ShutdownForensics, createDefaultTTSProvider, TTSPlaybackRegistry, createTTSRegistry, createSttRegistry, processRegistry, ProcessCheckpointStore } from "@evoclaw/infrastructure";
+import { MessageQueue, ProcessManager, FileSystemManager, BrowserController, PlaywrightBrowser, Logger, Crestodian, Observability, SandboxManager, CodeKernelRegistry, ShutdownForensics, createDefaultTTSProvider, TTSPlaybackRegistry, createTTSRegistry, createSttRegistry, processRegistry, ProcessCheckpointStore, SourceUpdater } from "@evoclaw/infrastructure";
 import { EmailClient } from "@evoclaw/email";
 import { ScheduleManager, CronSuggestionManager, CronScheduler, RunLogStore, SchedulerExecutionStore, listBlueprints, getBlueprint, fillBlueprint, type SqliteDatabaseLike } from "@evoclaw/scheduler";
 import { ReportGenerator } from "@evoclaw/reporting";
@@ -221,6 +221,12 @@ export class EvoClawServer {
     this.registry.registerService("spanCollector", spanCollector);
     // 注册 packageJson 供 /api/version 等端点读取版本号
     this.registry.registerService("packageJson", { version: SERVER_VERSION, name: "evoclaw" });
+    // R40：源码更新器（git + pnpm）。只在 registry 中暴露；Server 本身不执行更新/重启。
+    const sourceUpdater = new SourceUpdater({
+      rootDir: process.cwd(),
+      channel: (process.env.EVOCLAW_UPDATE_CHANNEL as "stable" | "beta" | "dev") || "stable",
+    });
+    this.registry.registerService("sourceUpdater", sourceUpdater);
     this.configManager = new ConfigManager();
     this.configManager.loadFromEnv();
 

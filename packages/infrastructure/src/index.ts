@@ -58,6 +58,16 @@ export { DaemonManager } from "./daemon-manager";
 export type { DaemonConfig, DaemonStatus } from "./daemon-manager";
 export { UpdateManager } from "./update-manager";
 export type { UpdateConfig, ReleaseInfo, UpdateCheckResult, UpdateProgress } from "./update-manager";
+export { SourceUpdater, channelToBranch } from "./source-updater";
+export type {
+  UpdateChannel,
+  UpdateStage,
+  UpdateStageRecord,
+  UpdateReceipt,
+  SourceUpdateStatus,
+  ApplyOptions,
+  SourceUpdaterConfig,
+} from "./source-updater";
 export { Observability } from "./observability";
 export type { MetricDef, MetricLabel, MetricValue, MetricType, TraceSpan, HealthReport, ObservabilityConfig } from "./observability";
 export { TracingService } from "./tracing";

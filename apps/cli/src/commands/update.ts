@@ -1,189 +1,140 @@
+/**
+ * evoclaw update — 基于 Hermes / OpenClaw 的 source-update 闭环。
+ *
+ * 所有状态判定与写盘集中在 @evoclaw/infrastructure 的 SourceUpdater；
+ * 本文件只负责 CLI 呈现与交互闸门。检测到更新只提示，绝不静默安装。
+ */
 import { Command } from "commander";
-import * as child_process from "child_process";
-import * as path from "path";
-import * as fs from "fs";
+import * as path from "node:path";
+import { SourceUpdater, channelToBranch } from "@evoclaw/infrastructure";
+import type { SourceUpdateStatus, UpdateChannel, UpdateReceipt } from "@evoclaw/infrastructure";
 import { c, ICONS, section } from "../utils/colors";
-import { VERSION, checkServer, apiRequest, DEFAULT_PORT } from "../utils/api";
+import { VERSION } from "../utils/api";
 
-function findProjectRoot(): string {
-  let dir = process.cwd();
-  for (let i = 0; i < 10; i++) {
-    if (fs.existsSync(path.join(dir, ".git"))) return dir;
-    if (fs.existsSync(path.join(dir, "package.json")) && fs.existsSync(path.join(dir, "pnpm-workspace.yaml"))) return dir;
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return path.resolve(__dirname, "..", "..", "..", "..");
+const CHANNELS: UpdateChannel[] = ["stable", "beta", "dev"];
+
+function resolveRoot(): string {
+  // apps/cli/dist/commands/update.js → 仓库根（与 utils/api.ts 的 VERSION 查找一致）
+  const fromDist = path.resolve(__dirname, "../../../..");
+  return process.env.EVOCLAW_ROOT || fromDist;
 }
 
-function execGit(args: string[], cwd: string): { stdout: string; stderr: string; code: number } {
-  try {
-    const result = child_process.spawnSync("git", args, { cwd, encoding: "utf-8", timeout: 30000 });
-    return { stdout: (result.stdout || "").trim(), stderr: (result.stderr || "").trim(), code: result.status || 0 };
-  } catch (err) {
-    return { stdout: "", stderr: err instanceof Error ? err.message : String(err), code: 1 };
-  }
+function makeUpdater(channel: UpdateChannel): SourceUpdater {
+  return new SourceUpdater({ rootDir: resolveRoot(), channel });
 }
 
-const CHANNEL_BRANCHES: Record<string, string> = {
-  stable: "main",
-  beta: "beta",
-  dev: "dev",
-};
+function statusLine(status: SourceUpdateStatus): string[] {
+  const lines: string[] = [];
+  lines.push(`  ${ICONS.arrow()} Channel:       ${c("cyan", status.channel)} (branch: ${status.branch})`);
+  lines.push(`  ${ICONS.arrow()} Current:       v${VERSION}`);
+  if (status.currentSha) lines.push(`  ${ICONS.arrow()} HEAD:          ${status.currentSha.slice(0, 8)}${status.currentTag ? ` (${status.currentTag})` : ""}`);
+  if (status.remoteSha) lines.push(`  ${ICONS.arrow()} Remote:        ${status.remoteSha.slice(0, 8)}`);
+  lines.push(`  ${ICONS.arrow()} Worktree:      ${status.dirty ? c("yellow", "dirty（有未提交改动）") : c("green", "clean")}`);
+  if (status.ahead) lines.push(`  ${ICONS.arrow()} Ahead:         ${c("yellow", String(status.ahead))}`);
+  if (status.behind) lines.push(`  ${ICONS.arrow()} Behind:        ${c("yellow", String(status.behind))}`);
+  if (status.error) {
+    lines.push(`  ${ICONS.warn()} ${status.error}`);
+    return lines;
+  }
+  if (status.dirty) {
+    lines.push(`  ${ICONS.warn()} 工作区不干净：更新被拒绝，请先提交或 stash`);
+  } else if (status.ahead > 0) {
+    lines.push(`  ${ICONS.warn()} 本地领先远端：请先 git push；不会覆盖本地提交`);
+  } else if (status.updateAvailable) {
+    lines.push(`  ${ICONS.warn()} ${c("yellow", "有新版本可用")} — 运行 evoclaw update --yes 应用`);
+  } else {
+    lines.push(`  ${ICONS.ok()} ${c("green", "已是最新")}`);
+  }
+  return lines;
+}
+
+function printReceipt(receipt: UpdateReceipt): void {
+  console.log(section("Update Receipt"));
+  console.log(`  ${ICONS.arrow()} Attempt:  ${receipt.attemptId}`);
+  console.log(`  ${ICONS.arrow()} Status:   ${receipt.status}`);
+  if (receipt.fromSha && receipt.toSha) {
+    console.log(`  ${ICONS.arrow()} Commit:   ${receipt.fromSha.slice(0, 8)} → ${receipt.toSha.slice(0, 8)}`);
+  }
+  for (const s of receipt.stages) {
+    const mark = s.ok ? ICONS.ok() : ICONS.error();
+    const color = s.ok ? "green" : "yellow";
+    console.log(c(color, `  ${mark} ${s.stage}${s.detail ? `: ${s.detail}` : ""}`));
+  }
+  if (receipt.error) console.log(c("red", `  ${ICONS.error()} ${receipt.error}`));
+}
 
 export function register(program: Command, _shared: (c: Command) => Command, _apply: (o: Record<string, unknown>) => void): void {
   program
     .command("update [action]")
-    .description("Check for and apply updates")
+    .description("Check for and apply updates (git source checkout)")
     .option("--check", "Only check for updates, do not apply")
     .option("--channel <name>", "Update channel (stable, beta, dev)", "stable")
-    .option("--force", "Force update even if up to date")
     .option("--yes", "Skip confirmation prompts")
+    .option("--no-restart", "Do not print restart instructions after update")
+    .option("--json", "Print machine-readable JSON result")
+    .option("--force", "Allow re-running install/build even when already up to date")
     .action(async (action: string | undefined, opts: Record<string, unknown>) => {
-      const channel = String(opts.channel || "stable");
-      const rootDir = findProjectRoot();
+      const channel = (CHANNELS.includes(String(opts.channel) as UpdateChannel)
+        ? String(opts.channel)
+        : "stable") as UpdateChannel;
+      const updater = makeUpdater(channel);
 
-      if (action === "status") {
-        console.log(section("Update Status"));
-        console.log(`  ${ICONS.arrow()} Channel:       ${c("cyan", channel)}`);
-        console.log(`  ${ICONS.arrow()} Current:       v${VERSION}`);
-        const branch = CHANNEL_BRANCHES[channel] || "main";
-        const fetchResult = execGit(["fetch", "origin", branch], rootDir);
-        if (fetchResult.code !== 0) {
-          console.log(`  ${ICONS.warn()} Could not fetch remote: ${fetchResult.stderr}`);
-          return;
-        }
-        const localResult = execGit(["rev-parse", "HEAD"], rootDir);
-        const remoteResult = execGit(["rev-parse", `origin/${branch}`], rootDir);
-        if (localResult.code !== 0 || remoteResult.code !== 0) {
-          console.log(`  ${ICONS.warn()} Could not determine commit hashes`);
-          return;
-        }
-        const localHash = localResult.stdout;
-        const remoteHash = remoteResult.stdout;
-        if (localHash === remoteHash) {
-          console.log(`  ${ICONS.ok()} Status:        ${c("green", "up to date")}`);
-        } else {
-          console.log(`  ${ICONS.warn()} Status:        ${c("yellow", "update available")}`);
-          console.log(`  ${ICONS.arrow()} Local:         ${localHash.slice(0, 8)}`);
-          console.log(`  ${ICONS.arrow()} Remote:        ${remoteHash.slice(0, 8)}`);
-          const logResult = execGit(["log", "--oneline", `${localHash}..${remoteHash}`, "--max-count=10"], rootDir);
-          if (logResult.stdout) {
-            console.log(`  ${ICONS.arrow()} New commits:`);
-            for (const line of logResult.stdout.split("\n")) {
-              if (line) console.log(c("gray", `    ${line}`));
-            }
-          }
-        }
+      if (action && !["status", "receipt", "rollback"].includes(action)) {
+        console.log(c("red", `未知 update 子命令：${action}（status / receipt / rollback）`));
         return;
       }
 
-      if (action === "wizard") {
-        console.log(section("Update Wizard"));
-        console.log(`  Current version: v${VERSION}`);
-        console.log(`  Channel: ${channel}`);
-        const branch = CHANNEL_BRANCHES[channel] || "main";
-        const fetchResult = execGit(["fetch", "origin", branch], rootDir);
-        if (fetchResult.code !== 0) {
-          console.log(c("red", `  ${ICONS.error()} Failed to fetch: ${fetchResult.stderr}`));
+      if (action === "receipt") {
+        const last = updater.readLastReceipt();
+        if (!last) { console.log(c("yellow", "暂无更新回执")); return; }
+        if (opts.json) { console.log(JSON.stringify(last, null, 2)); return; }
+        printReceipt(last);
+        return;
+      }
+
+      if (action === "rollback") {
+        if (!opts.yes) {
+          console.log(c("yellow", "回滚会把源码恢复到上一次成功更新的起点；请显式加 --yes 确认"));
           return;
         }
-        const localResult = execGit(["rev-parse", "HEAD"], rootDir);
-        const remoteResult = execGit(["rev-parse", `origin/${branch}`], rootDir);
-        if (localResult.code === 0 && remoteResult.code === 0) {
-          if (localResult.stdout === remoteResult.stdout) {
-            console.log(c("green", `  ${ICONS.ok()} Already up to date`));
-          } else {
-            console.log(c("yellow", `  ${ICONS.warn()} Update available: ${localResult.stdout.slice(0, 8)} → ${remoteResult.stdout.slice(0, 8)}`));
-          }
+        const result = await updater.rollback();
+        if (opts.json) { console.log(JSON.stringify(result, null, 2)); return; }
+        printReceipt(result);
+        if (result.status === "rolled_back") console.log(c("cyan", "源码已回滚；请重启服务后验证"));
+        return;
+      }
+
+      if (action === "status" || opts.check) {
+        const status = await updater.check();
+        if (opts.json) { console.log(JSON.stringify(status, null, 2)); return; }
+        console.log(section("Update Status"));
+        for (const line of statusLine(status)) console.log(line);
+        if (status.lastReceipt) {
+          console.log(`  ${ICONS.arrow()} Last attempt: ${status.lastReceipt.status} (${status.lastReceipt.attemptId})`);
         }
         return;
       }
 
       console.log(section("EvoClaw Update"));
-      const branch = CHANNEL_BRANCHES[channel] || "main";
-      console.log(`  Channel: ${c("cyan", channel)} (branch: ${branch})`);
-      console.log(`  Current: v${VERSION}`);
-
-      const isGitRepo = fs.existsSync(path.join(rootDir, ".git"));
-      if (!isGitRepo) {
-        console.log(c("yellow", `  ${ICONS.warn()} Not a git repository. Cannot check for updates automatically.`));
-        console.log(c("gray", "  Download updates from: https://github.com/chydroid/EvoClaw"));
-        return;
-      }
-
-      console.log(c("cyan", "  Fetching remote..."));
-      const fetchResult = execGit(["fetch", "origin", branch], rootDir);
-      if (fetchResult.code !== 0) {
-        console.log(c("red", `  ${ICONS.error()} Fetch failed: ${fetchResult.stderr}`));
-        return;
-      }
-
-      const localResult = execGit(["rev-parse", "HEAD"], rootDir);
-      const remoteResult = execGit(["rev-parse", `origin/${branch}`], rootDir);
-      if (localResult.code !== 0 || remoteResult.code !== 0) {
-        console.log(c("red", `  ${ICONS.error()} Could not resolve commits`));
-        return;
-      }
-
-      const localHash = localResult.stdout;
-      const remoteHash = remoteResult.stdout;
-
-      if (localHash === remoteHash && !opts.force) {
-        console.log(c("green", `  ${ICONS.ok()} Already up to date (v${VERSION})`));
-        return;
-      }
-
-      if (localHash !== remoteHash) {
-        const logResult = execGit(["log", "--oneline", `${localHash}..${remoteHash}`, "--max-count=10"], rootDir);
-        const commitCount = logResult.stdout ? logResult.stdout.split("\n").filter(Boolean).length : 0;
-        console.log(c("yellow", `  ${ICONS.warn()} ${commitCount} new commit(s) available`));
-        if (logResult.stdout) {
-          for (const line of logResult.stdout.split("\n")) {
-            if (line) console.log(c("gray", `    ${line}`));
-          }
-        }
-      }
-
-      if (opts.check) {
-        console.log(c("cyan", "  Check only — not applying update"));
-        return;
-      }
+      const status = await updater.check();
+      for (const line of statusLine(status)) console.log(line);
+      if (status.error || status.dirty || status.ahead > 0) return;
 
       if (!opts.yes && !opts.force) {
-        console.log(c("yellow", "  Use --yes to apply the update, or --check to preview only"));
+        console.log(c("yellow", "  --check 仅预览；应用更新请加 --yes（不静默安装）"));
         return;
       }
 
-      console.log(c("cyan", "  Applying update..."));
-      const pullResult = execGit(["pull", "origin", branch], rootDir);
-      if (pullResult.code !== 0) {
-        console.log(c("red", `  ${ICONS.error()} Pull failed: ${pullResult.stderr}`));
-        return;
-      }
-      console.log(c("green", `  ${ICONS.ok()} Updated successfully`));
-
-      const rebuildResult = execGit(["submodule", "update", "--init", "--recursive"], rootDir);
-      if (rebuildResult.code !== 0) {
-        console.log(c("yellow", `  ${ICONS.warn()} Submodule update had issues (non-critical)`));
-      }
-
-      console.log(c("cyan", "  Installing dependencies..."));
-      const installResult = child_process.spawnSync("pnpm", ["install"], { cwd: rootDir, stdio: "inherit", shell: true });
-      if (installResult.status !== 0) {
-        console.log(c("yellow", `  ${ICONS.warn()} pnpm install failed (exit ${installResult.status})`));
-      } else {
-        console.log(c("cyan", "  Building..."));
-        const buildResult = child_process.spawnSync("pnpm", ["build"], { cwd: rootDir, stdio: "inherit", shell: true });
-        if (buildResult.status !== 0) {
-          console.log(c("yellow", `  ${ICONS.warn()} pnpm build failed (exit ${buildResult.status})`));
-        }
-      }
-
-      const serverAlive = await checkServer();
-      if (serverAlive) {
-        console.log(c("cyan", "  Gateway is running — consider restarting: EvoClaw gateway restart"));
+      const receipt = await updater.apply({
+        initiatedBy: "cli",
+        skipBuild: false,
+        force: Boolean(opts.force),
+      });
+      if (opts.json) { console.log(JSON.stringify(receipt, null, 2)); return; }
+      printReceipt(receipt);
+      if (receipt.status === "ok") {
+        if (opts.restart === false) console.log(c("cyan", "  已跳过重启提示（--no-restart）"));
+        else console.log(c("cyan", `  更新完成。请重启服务：evoclaw.sh restart 或 ./evoclaw.sh restart（通道 ${channel} → ${channelToBranch(channel)}）`));
       }
     });
 }

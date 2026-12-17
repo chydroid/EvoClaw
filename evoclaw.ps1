@@ -128,16 +128,11 @@ switch ($Command) {
   "tui"     { & node scripts/launch.mjs cli tui @Rest }
   "cli"     { & node scripts/launch.mjs cli @Rest }
   "update"  {
-    $pm = Get-PnpmCommand
-    if (-not $pm) { Write-Err "未找到可用的 pnpm"; exit 1 }
-    if (Test-Path .git) {
-      Write-Info "拉取最新代码..."
-      & git pull --ff-only
-    }
-    Write-Info "安装依赖并重新构建..."
-    & $pm[0] @($pm[1..($pm.Length - 1)]) install --frozen-lockfile
-    if ($LASTEXITCODE -ne 0) { & $pm[0] @($pm[1..($pm.Length - 1)]) install }
-    & $pm[0] @($pm[1..($pm.Length - 1)]) build
+    # R40：统一走 CLI 的 SourceUpdater（preflight + ff-only + receipt），与 bash 脚本同口径。
+    $channel = if ($env:EVOCLAW_UPDATE_CHANNEL) { $env:EVOCLAW_UPDATE_CHANNEL } else { "stable" }
+    Write-Info "检查并应用更新（通道 $channel）..."
+    & node scripts/launch.mjs cli update --channel $channel --yes
+    if ($LASTEXITCODE -ne 0) { Write-Err "更新失败（回执见 data\updates\latest.json）"; exit 1 }
     Write-Ok "更新完成。如需重启：.\evoclaw.ps1 restart"
   }
   "remove"  {

@@ -167,15 +167,11 @@ cmd_cli() {
 
 cmd_update() {
   detect_pnpm || die "未找到可用的 pnpm"
-  if [ -d .git ]; then
-    info "拉取最新代码..."
-    git pull --ff-only
-  else
-    warn "当前目录不是 git 仓库，跳过拉取"
-  fi
-  info "安装依赖并重新构建..."
-  $PM_CMD install --frozen-lockfile || $PM_CMD install
-  $PM_CMD build
+  # R40：统一走 CLI 的 SourceUpdater（显式 refspec fetch + ff-only + preflight + receipt），
+  # 避免 shell 脚本与 CLI 各有一套更新逻辑漂移。CLI 负责 install/build，脚本负责重启。
+  local channel="${EVOCLAW_UPDATE_CHANNEL:-stable}"
+  info "检查并应用更新（通道 ${channel}）..."
+  node scripts/launch.mjs cli update --channel "$channel" --yes || die "更新失败（回执见 data/updates/latest.json）"
   ok "更新完成。如需重启：./evoclaw.sh restart"
 }
 
