@@ -214,6 +214,9 @@ export interface ChatSessionListItem {
   updatedAt: string;
   customName?: string;
   preview?: string;
+  /** 服务端派生的会话标题（derived < llm < user）。 */
+  title?: string;
+  titleSource?: "derived" | "llm" | "user";
 }
 
 /** /api/sessions 返回的完整响应 */
@@ -440,6 +443,7 @@ export interface ChatResponse {
 
 export interface ChatSession {
   sessionId: string; agentId?: string; label?: string; preview?: string;
+  title?: string; titleSource?: string; customName?: string;
   createdAt?: string; updatedAt?: string;
   turnCount?: number; status?: string;
 }

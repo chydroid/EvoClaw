@@ -50,6 +50,11 @@ export interface ToolExecutionStats {
   successful: number;
   /** 失败执行的工具调用数 */
   failed: number;
+  /**
+   * 其中**实质影响交付**的失败数（安全拦截/只读探索失败不计）。
+   * 缺省时等同 failed，保持旧调用方语义。
+   */
+  materialFailed?: number;
   /** 本轮创建的文件路径 */
   createdFiles: string[];
   /** 本轮修改的文件路径 */
@@ -477,8 +482,11 @@ function buildCompletionStatusBlock(toolStats: ToolExecutionStats, replyText: st
     parts.push("- **验证**：本轮未记录可核验的验证命令，结果请以实际输出为准");
   }
 
-  if (toolStats.failed > 0) {
-    parts.push(`- **需留意**：${toolStats.failed} 次工具调用失败，相关变更可能未生效`);
+  // ★ 2026-12-17：只有当失败**实质影响交付**时才提示。安全拦截/只读探索
+  //   失败很常见且多数已被模型用替代路径恢复，一律提示会制造无谓恐慌。
+  const materialFailed = toolStats.materialFailed ?? toolStats.failed;
+  if (materialFailed > 0) {
+    parts.push(`- **需留意**：${materialFailed} 次工具调用失败，相关变更可能未生效`);
   }
 
   if (replyEndsInPendingIntent(replyText)) {

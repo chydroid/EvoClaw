@@ -12,7 +12,14 @@ import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
-import { reconcileCompletionTruthfulness, extractToolFailure, extractEmptyResult, buildUserFacingCorrection } from "./completion-truthfulness";
+import {
+  reconcileCompletionTruthfulness,
+  extractToolFailure,
+  extractEmptyResult,
+  buildUserFacingCorrection,
+  isMaterialToolFailure,
+  extractToolTarget,
+} from "./completion-truthfulness";
 import { shouldTriggerVerificationGate, buildVerifyOnStopNudge, buildVerifyOnStopNudgeWithHooks, extractChangedPaths, filterVerifiablePaths } from "./verification-stop";
 // R11 GAP-8：延迟语法裁决（此前完整实现仅 barrel 导出零调用死码）。挂点 = 停止门：
 // syntaxBroken 只探回执/声称的交付物；lsp-verdicts 探本回合全部被编辑文件
@@ -5595,7 +5602,7 @@ export async function tryCallLLM(
     //   tool_calls，这里记录**已拒绝执行**的轮数，用于限制「拒绝后续跑」的
     //   次数（防个别网关每轮都调工具烧掉迭代预算）。
     let toolCallsNoneRefusals = 0;
-    const failedTools: Array<{ name: string; error: string }> = [];
+    const failedTools: Array<{ name: string; error: string; target?: string }> = [];
 
     // ── R20B（hermes turn_tool_tally / scheduler_turn_verdict 同判语义）：
     //   本 provider 的工具调用台账——「正向拒绝证据」绑定到尝试发生的这一轮：
@@ -9008,7 +9015,7 @@ if (deps.contextPruningManager && !prunerNoop) {
               const failure = extractToolFailure(toolName, rawResult);
               const semanticallyFailed = failure !== null && failure !== undefined;
               if (semanticallyFailed) {
-                failedTools.push({ name: toolName, error: failure });
+                failedTools.push({ name: toolName, error: failure, target: extractToolTarget(toolName, args) });
                 asyncLog(
                   `[AgentModelExecutor] Tool "${toolName}" returned failure: ${failure}\n`,
                 );
@@ -9031,12 +9038,20 @@ if (deps.contextPruningManager && !prunerNoop) {
               } else {
                 asyncLog(`[AgentModelExecutor] Tool "${toolName}" executed successfully\n`);
                 successfulToolCalls++;
-                // ── 后成功取代前失败（2026-10-14 评测修复）──
+                // ── 后成功取代前失败（2026-10-14 评测修复 + 2026-12-17 跨工具扩展）──
                 // 同名工具本轮先失败后成功时，清掉早前的 failedTools 记录：
                 // 对账以**最新状态**为准。否则模型重试成功后的诚实完成声明
                 // 仍会被 failedTools.length > 0 判成"任务未完成"，追加过期否定。
+                // ★ 会话实证：apply_patch 因工作区越界失败 → 模型改用 shell_exec
+                //   sed -i 成功改同一文件；旧逻辑按工具名匹配清不掉跨工具的陈旧失败，
+                //   于是「任务最终完成」仍被追加「⚠️ 任务未完成」。现在按**目标路径**
+                //   也清一次（只有两边都提取到同一路径时才清，避免误清无关失败）。
+                const successTarget = extractToolTarget(toolName, args);
                 for (let i = failedTools.length - 1; i >= 0; i--) {
-                  if (failedTools[i].name === toolName) failedTools.splice(i, 1);
+                  const f = failedTools[i];
+                  if (f.name === toolName || (successTarget && f.target === successTarget)) {
+                    failedTools.splice(i, 1);
+                  }
                 }
                 // 只有搜索类工具**真的成功**了，后面才值得提示「别再搜了」
                 if (SEARCH_TOOLS_HINT.has(toolName)) actualSearchExecuted = true;
@@ -9273,7 +9288,7 @@ if (deps.contextPruningManager && !prunerNoop) {
               // ★ 2026-10-11：硬失败（抛异常）此前**既不进 failedTools 也不进轨迹**，
               //   导致轨迹里只有「决定调用 X」却没有任何结果（断裂），
               //   完成声明对账也漏掉这类失败（"失败被当成成功"的另一道缝）。
-              failedTools.push({ name: toolName, error: errMsg });
+              failedTools.push({ name: toolName, error: errMsg, target: extractToolTarget(toolName, args) });
               trace.addToolResult(toolName, toolResult, { round: round + 1, ok: false });
               // ★ 失败也是「执行过」：anyToolExecuted 用于兜底回复的静默停止
               // 显式说明——工具调用被真正发起过（即使失败），就不该用
@@ -10292,6 +10307,7 @@ if (deps.contextPruningManager && !prunerNoop) {
           const toolStats: ToolExecutionStats = {
             successful: successfulToolCalls,
             failed: failedTools.length,
+            materialFailed: failedTools.filter((f) => isMaterialToolFailure(f.name, f.error)).length,
             createdFiles: createdFiles.map((f) => f.path),
             modifiedFiles: writeOps()
               .filter((w) => w.name !== "shell_exec")

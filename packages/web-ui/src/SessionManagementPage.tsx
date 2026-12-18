@@ -4,6 +4,7 @@ import {
   PrimaryButton, SecondaryButton, Toggle, StatsGrid, showToast,
 } from "./shared";
 import { retentionApi, chatApi, type RetentionPolicy, type RetentionStats, type ChatSession } from "./api-client";
+import { sessionDisplayName } from "./session-display-name";
 import { useTranslation } from "./i18n";
 
 const s = {
@@ -253,7 +254,7 @@ export default function SessionManagementPage() {
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
       result = result.filter(s =>
-        (s.label || s.preview || s.sessionId).toLowerCase().includes(q) ||
+        (s.customName || s.title || s.label || s.preview || s.sessionId).toLowerCase().includes(q) ||
         s.sessionId.toLowerCase().includes(q)
       );
     }
@@ -271,7 +272,8 @@ export default function SessionManagementPage() {
       let cmp = 0;
       switch (sortField) {
         case "name":
-          cmp = (a.label || a.preview || a.sessionId).localeCompare(b.label || b.preview || b.sessionId);
+          cmp = (a.customName || a.title || a.label || a.preview || a.sessionId)
+            .localeCompare(b.customName || b.title || b.label || b.preview || b.sessionId);
           break;
         case "updatedAt":
           cmp = new Date(a.updatedAt || 0).getTime() - new Date(b.updatedAt || 0).getTime();
@@ -521,8 +523,8 @@ export default function SessionManagementPage() {
                           onChange={() => toggleSelect(sess.sessionId)}
                         />
                       </td>
-                      <td style={s.td} title={sess.label || sess.preview || sess.sessionId}>
-                        {sess.label || sess.preview || sess.sessionId.slice(0, 12) + "..."}
+                      <td style={s.td} title={sessionDisplayName({ ...sess, customName: sess.customName || sess.label })}>
+                        {sessionDisplayName({ ...sess, customName: sess.customName || sess.label })}
                       </td>
                       <td style={s.td}>
                         <span style={s.statusBadge(sess.status === "active" ? "active" : "inactive")}>

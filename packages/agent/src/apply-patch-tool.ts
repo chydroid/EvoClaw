@@ -403,7 +403,12 @@ export async function applyPatch(
     if (!isPathSafe(workspaceRoot, absPath)) {
       errors.push({
         path: hunk.relativePath,
-        reason: `Path escape detected: ${hunk.relativePath} resolves outside workspace`,
+        reason:
+          `Path escape detected: ${hunk.relativePath} resolves outside workspace (root: ${workspaceRoot}). ` +
+          "恢复方式：① 先调用工作区切换工具把工作区切到该文件所在目录，再用相对路径重试；" +
+          "② 若文件确实在工作区内，改用相对工作区根的路径；" +
+          "③ 若只是想读它，用 file_read 读取允许的绝对路径（只读不受写入沙箱限制）。" +
+          "不要反复用同一个越界路径重试。",
       });
       failedHunks++;
       continue;

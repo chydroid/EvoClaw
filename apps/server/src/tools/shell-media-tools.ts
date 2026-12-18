@@ -10,7 +10,12 @@ import { LocalSandboxBackend, generateVideoDownloadScript, generateMusicDownload
 import type { KernelCellResult, KernelExecuteOptions } from "@evoclaw/infrastructure";
 import { assessShellCommand, getActiveSecurityPolicy, decideShellCommand, shellBlockGuidance } from "@evoclaw/security";
 import type { SandboxPolicy } from "@evoclaw/core";
-import { interpretSignalName, shellResultAnnotations } from "./shell-result-hints";
+import {
+  annotatePipelineFailure,
+  detectPkillSelfMatch,
+  interpretSignalName,
+  shellResultAnnotations,
+} from "./shell-result-hints";
 
 /**
  * 命令输出准确保留上限（字符）。
@@ -560,6 +565,15 @@ export function registerShellMediaTools(
         };
       }
 
+      // ★ pkill -f 自杀守卫：pattern 字面出现在命令行自身时 pkill -f 会杀掉
+      // 执行该命令的 shell，得到 exitCode:null/SIGTERM 这种无从判断的结果。
+      // 会话实证连续 5 次（中医养生时钟任务）。提前返回明确错误 + 安全替代写法，
+      // 而不是执行后给一条模糊的 SIGTERM 注解。
+      const selfKillHint = detectPkillSelfMatch(command);
+      if (selfKillHint) {
+        return { success: false, error: selfKillHint, hint: selfKillHint, command, cwd: getWorkspaceDir(), output: "" };
+      }
+
       const workspaceDir = getWorkspaceDir();
       // Ensure cwd exists - spawn fails with ENOENT if cwd directory doesn't exist。
       // ★ R12：显式 cwd 不存在 → 拒绝执行（exitCode 126），不静默回退。
@@ -1053,9 +1067,119 @@ export function registerShellMediaTools(
 
         // 超时计时器
         let resolved = false;
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
+
+        // ★ 后台进程持有 stdout/stderr 导致 close 永不触发（会话实证）：
+        //   `nohup foo & echo STARTED; sleep 3; pgrep...` 的前台 shell 在几秒内
+        //   exit(0)，但若后台进程未重定向输出，它继承的管道一直打开，Node 的
+        //   `close` 要等所有管道关闭才触发 → 工具白等满 timeout（120s），
+        //   partialOutput 显示命令其实早已完成。exit 事件在 shell 退出时立即
+        //   触发，这里用它兜底：给 250ms 排空残尾，若 close 还没来就按 exit 的
+        //   退出码收尾，并把后台进程仍持有管道的事实告知模型（避免重复启动）。
+        const finalizeFromExit = (code: number | null, signal: NodeJS.Signals | null) => {
+          if (!resolved) {
+            resolved = true;
+            clearTimeout(timer);
+            if (drainTimer) clearTimeout(drainTimer);
+            resolveResult(code, signal, true);
+          }
+        };
+
+        const resolveResult = (code: number | null, signal: NodeJS.Signals | null, backgroundPipeHeld = false) => {
+          // R32：flush 跨 chunk 残留的不完整 UTF-8 序列。
+          const outTail = stdoutDecoder.end();
+          if (outTail) stdout += outTail;
+          const errTail = stderrDecoder.end();
+          if (errTail) stderr += errTail;
+          // ── 解析 PIPESTATUS 标记行（POSIX 包装路径才有）并从输出中剥除 ──
+          // 模型不该看到 __EVO_PS__ 行——它是账本侧的元数据，不是命令输出。
+          let displayStdout = stdout;
+          if (process.platform !== "win32") {
+            const m = /__EVO_PS__<([0-9,\s]*)>/.exec(stdout);
+            if (m) {
+              pipelineStatusCapture = m[1]
+                .split(/[\s,]+/)
+                .filter((s) => s.length > 0)
+                .map((s) => parseInt(s, 10))
+                .filter((n) => Number.isFinite(n));
+              displayStdout = stdout.replace(/__EVO_PS__<[0-9,\s]*>\n?/, "");
+            }
+          }
+          const output = displayStdout.trim();
+          const errorOutput = stderr.trim();
+          console.log(`[shell_exec] Exit code ${code}, output: ${output.length} chars${pipelineStatusCapture ? `, pipestatus: [${pipelineStatusCapture.join(",")}]` : ""}`);
+          // ★ 2026-11-26（对标 hermes terminal_tool_result.py / terminal_hints.py）：
+          //   grep/diff/test 的 1、git 的「常常正常」、137=OOM、command not found、
+          //   掩盖成功这类信号此前一律只给裸数字，模型要自己猜，常常白烧一轮。
+          //   这里追加 exit_code_meaning / hint 两个**可选**字段（绝不改退出码），
+          //   并把 bareCdHint 合并进去（原先 `hint` 键会与之互斥，二者都要给时
+          //   后者覆盖前者）。注意 exit_code_meaning 只是「给模型看的语义」，
+          //   不等于「不是错误」——只有 grep/diff/test 这类才打 non_error_exit。
+          //   close 回调的 code 可能为 null（被信号终止且无退出码）——按 -1 归因，
+          //   与下方 exitCode 字段的既有语义一致；但信号名本身必须透传，
+          //   否则「被 SIGKILL 杀死」这条唯一事实会丢（v34 T4 实证：模型
+          //   `pkill -f` 误杀自己的 shell，只收到 exitCode:null 无从判断）。
+          const annotations = shellResultAnnotations(
+            command,
+            code ?? -1,
+            [output, errorOutput].filter(Boolean).join("\n"),
+            signal,
+          );
+          const pipeNote = backgroundPipeHeld
+            ? "前台命令已结束，但有后台进程继承了 stdout/stderr 管道未关闭（通常是 `cmd &` 未重定向输出）。" +
+              "后台进程仍在运行——不要仅凭本结果重启它；用 process_manage 或 pgrep 确认状态。"
+            : undefined;
+          // 合并顺序：注解 hint → bareCdHint → 管道上游失败 → pipeNote，后者覆盖前者（后者更关键）。
+          const hints: Record<string, unknown> = { ...annotations };
+          if (bareCdHint) hints.hint = bareCdHint;
+          // ★ 会话实证：`apt-get install ... | tail` 顶层 exitCode 0（tail 成功），
+          //   pipelineStatus=[100,0] 才是 apt 的真实失败。不显式告警，模型会把
+          //   success:true 读成「安装成功」并反复换 sudo/pip 变体重试。
+          const pipelineHint = annotatePipelineFailure(pipelineStatusCapture, code ?? -1);
+          if (pipelineHint) hints.hint = pipelineHint;
+          if (pipeNote) hints.hint = pipeNote;
+          if (code === 0) {
+            resolve({
+              success: true,
+              // 显式带 exitCode，避免调用方用 `?? 0` 猜测成功——证据账本要读真值。
+              exitCode: 0,
+              // ★ 2026-11-19（hermes PIPESTATUS 移植）：管道各段退出码，
+              // 供证据账本做管道首段归因（`pnpm test | tail` 全红不再被
+              // tail 的 0 掩盖）。仅 POSIX 包装路径非空。
+              pipelineStatus: pipelineStatusCapture ?? undefined,
+              output: withEbusyHint(output.slice(0, MAX_CAPTURE_CHARS)),
+              stderr: errorOutput.slice(0, 5000) || undefined,
+              command,
+              cwd,
+              backgroundPipeHeld: backgroundPipeHeld || undefined,
+              ...hints,
+            });
+          } else {
+            resolve({
+              success: false,
+              exitCode: code,
+              pipelineStatus: pipelineStatusCapture ?? undefined,
+              error: withEbusyHint((errorOutput.slice(0, 10000) || output.slice(0, 10000))),
+              output: withEbusyHint(output.slice(0, MAX_CAPTURE_CHARS)),
+              command,
+              cwd,
+              backgroundPipeHeld: backgroundPipeHeld || undefined,
+              ...hints,
+            });
+          }
+        };
+
+        // exit 早于 close：shell 退出即触发，即使后台进程仍持有管道。
+        child.on("exit", (code, signal) => {
+          // 给 stdout/stderr 250ms 排空残尾；正常情况下 close 会先到并接手。
+          drainTimer = setTimeout(() => finalizeFromExit(code, signal), 250);
+          drainTimer.unref?.();
+        });
+
         const timer = setTimeout(() => {
           if (!resolved) {
             resolved = true;
+            if (drainTimer) clearTimeout(drainTimer);
             // SIGTERM → 5s 后 SIGKILL + 幸存者复查，全在 killChildProcessTree 内部
             killDescendants(child, "shell_exec");
             const partial = stdout.slice(-2000);
@@ -1078,76 +1202,8 @@ export function registerShellMediaTools(
           if (!resolved) {
             resolved = true;
             clearTimeout(timer);
-            // R32：flush 跨 chunk 残留的不完整 UTF-8 序列。
-            const outTail = stdoutDecoder.end();
-            if (outTail) stdout += outTail;
-            const errTail = stderrDecoder.end();
-            if (errTail) stderr += errTail;
-            // ── 解析 PIPESTATUS 标记行（POSIX 包装路径才有）并从输出中剥除 ──
-            // 模型不该看到 __EVO_PS__ 行——它是账本侧的元数据，不是命令输出。
-            let displayStdout = stdout;
-            if (process.platform !== "win32") {
-              const m = /__EVO_PS__<([0-9,\s]*)>/.exec(stdout);
-              if (m) {
-                pipelineStatusCapture = m[1]
-                  .split(/[\s,]+/)
-                  .filter((s) => s.length > 0)
-                  .map((s) => parseInt(s, 10))
-                  .filter((n) => Number.isFinite(n));
-                displayStdout = stdout.replace(/__EVO_PS__<[0-9,\s]*>\n?/, "");
-              }
-            }
-            const output = displayStdout.trim();
-            const errorOutput = stderr.trim();
-            console.log(`[shell_exec] Exit code ${code}, output: ${output.length} chars${pipelineStatusCapture ? `, pipestatus: [${pipelineStatusCapture.join(",")}]` : ""}`);
-            // ★ 2026-11-26（对标 hermes terminal_tool_result.py / terminal_hints.py）：
-            //   grep/diff/test 的 1、git 的「常常正常」、137=OOM、command not found、
-            //   掩盖成功这类信号此前一律只给裸数字，模型要自己猜，常常白烧一轮。
-            //   这里追加 exit_code_meaning / hint 两个**可选**字段（绝不改退出码），
-            //   并把 bareCdHint 合并进去（原先 `hint` 键会与之互斥，二者都要给时
-            //   后者覆盖前者）。注意 exit_code_meaning 只是「给模型看的语义」，
-            //   不等于「不是错误」——只有 grep/diff/test 这类才打 non_error_exit。
-            //   close 回调的 code 可能为 null（被信号终止且无退出码）——按 -1 归因，
-            //   与下方 exitCode 字段的既有语义一致；但信号名本身必须透传，
-            //   否则「被 SIGKILL 杀死」这条唯一事实会丢（v34 T4 实证：模型
-            //   `pkill -f` 误杀自己的 shell，只收到 exitCode:null 无从判断）。
-            const annotations = shellResultAnnotations(
-              command,
-              code ?? -1,
-              [output, errorOutput].filter(Boolean).join("\n"),
-              signal,
-            );
-            const hints = {
-              ...annotations,
-              ...(bareCdHint ? { hint: bareCdHint } : {}),
-            };
-            if (code === 0) {
-              resolve({
-                success: true,
-                // 显式带 exitCode，避免调用方用 `?? 0` 猜测成功——证据账本要读真值。
-                exitCode: 0,
-                // ★ 2026-11-19（hermes PIPESTATUS 移植）：管道各段退出码，
-                // 供证据账本做管道首段归因（`pnpm test | tail` 全红不再被
-                // tail 的 0 掩盖）。仅 POSIX 包装路径非空。
-                pipelineStatus: pipelineStatusCapture ?? undefined,
-                output: withEbusyHint(output.slice(0, MAX_CAPTURE_CHARS)),
-                stderr: errorOutput.slice(0, 5000) || undefined,
-                command,
-                cwd,
-                ...hints,
-              });
-            } else {
-              resolve({
-                success: false,
-                exitCode: code,
-                pipelineStatus: pipelineStatusCapture ?? undefined,
-                error: withEbusyHint((errorOutput.slice(0, 10000) || output.slice(0, 10000))),
-                output: withEbusyHint(output.slice(0, MAX_CAPTURE_CHARS)),
-                command,
-                cwd,
-                ...hints,
-              });
-            }
+            if (drainTimer) clearTimeout(drainTimer);
+            resolveResult(code, signal, false);
           }
         });
 

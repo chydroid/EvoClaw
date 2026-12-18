@@ -32,6 +32,7 @@ import { THEMES, getStoredThemeId, storeThemeId, getThemeById, applyThemeToDocum
 import { ToastContainer, showToast } from "./shared";
 import { useApiCall } from "./useApiCall";
 import { sessionsApi } from "./api-client";
+import { sessionDisplayName } from "./session-display-name";
 import { ICON_MAP, IconNewChat, IconChevronDown, IconChevronRight, IconChevronLeft, IconMenu, IconSearch, IconTranslate, IconPlus } from "./icons";
 import { useTranslation, type Lang } from "./i18n";
 import { onConnectivityChange } from "./pwa.ts";
@@ -241,6 +242,8 @@ interface SessionSummary {
   status?: string;
   preview?: string;
   customName?: string;
+  title?: string;
+  titleSource?: string;
   tokenEstimate?: number;
 }
 
@@ -443,6 +446,8 @@ export default function App() {
         status: s.status,
         preview: s.preview || "",
         customName: s.customName || "",
+        title: s.title || "",
+        titleSource: s.titleSource || "",
         tokenEstimate: estimateTokens(s.preview || "", s.turnCount || 0),
       }));
       list.sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime());
@@ -696,7 +701,13 @@ export default function App() {
     // Pass sessionId to WebChatPage with unique key for remount
     if (activeTab === "chat") {
       const chatKey = "webchat-main";
-      return <ErrorBoundary>{React.createElement(WebChatPage as any, { key: chatKey, sessionId: activeSessionId, avatars, onSessionCreated: (sid: string) => { setActiveSession(sid); fetchSessions(); } })}</ErrorBoundary>;
+      return <ErrorBoundary>{React.createElement(WebChatPage as any, {
+        key: chatKey,
+        sessionId: activeSessionId,
+        avatars,
+        onSessionCreated: (sid: string) => { setActiveSession(sid); fetchSessions(); },
+        onSessionUpdated: () => { fetchSessions(); },
+      })}</ErrorBoundary>;
     }
     switch (activeTab) {
       case "status": return <ErrorBoundary><StatusPage /></ErrorBoundary>;
@@ -949,7 +960,7 @@ export default function App() {
                           .filter(sess => {
                             if (!sessionSearch.trim()) return true;
                             const q = sessionSearch.toLowerCase();
-                            const name = (sess.customName || sess.preview || sess.sessionId).toLowerCase();
+                            const name = (sess.customName || sess.title || sess.preview || sess.sessionId).toLowerCase();
                             return name.includes(q);
                           })
                           .slice(0, sessionsVisible)
@@ -957,11 +968,7 @@ export default function App() {
                           const isActive = activeSessionId === sess.sessionId && activeTab === "chat";
                           const isRenaming = renamingSessionId === sess.sessionId;
                           const isConfirmingDelete = deleteConfirmId === sess.sessionId;
-                          const displayName = sess.customName
-                            || (sess.preview ? (() => {
-                              const cleaned = normalizeSpaces(sess.preview);
-                              return cleaned.length > 23 ? cleaned.slice(0, 23) + "..." : cleaned;
-                            })() : `Session ${sess.sessionId.slice(-8)}`);
+                          const displayName = sessionDisplayName(sess, normalizeSpaces);
                           const timeStr = relativeTime(sess.updatedAt, t);
                           const tokenStr = formatTokenCount(sess.tokenEstimate || estimateTokens(sess.preview, sess.messageCount));
 
@@ -984,7 +991,7 @@ export default function App() {
                                     style={sessionItemClickStyle}
                                     onClick={() => handleSessionClick(sess.sessionId)}
                                     onDoubleClick={() => startRename(sess.sessionId, sess.customName || displayName)}
-                                    title={sess.customName || sess.preview || sess.sessionId}
+                                    title={sess.customName || sess.title || sess.preview || sess.sessionId}
                                   >
                                     {(() => { const ChatIcon = ICON_MAP["chat"]; return ChatIcon ? <ChatIcon size={13} style={{ opacity: isActive ? 1 : 0.5, flexShrink: 0 }} /> : null; })()}
                                     <div style={css.sessionInfoWrap}>

@@ -77,6 +77,45 @@ describe("SessionManager", () => {
       expect(loaded).toBeNull();
     });
 
+    it("历史会话无 title 时，列表读取按首条消息补出可读标题", () => {
+      const session = sm.createSession("agent-1");
+      sm.appendTurn("agent-1", session.sessionId, {
+        turnIndex: 0,
+        role: "user",
+        content: "在D:\\develop\\pyprojects\\edu-cool里有一个\"中医养生时钟.py\"文件，帮我运行看看效果",
+        timestamp: new Date().toISOString(),
+      });
+      const meta = sm.loadSessionMeta("agent-1", session.sessionId)!;
+      delete meta.title;
+      delete meta.titleSource;
+      sm.updateSessionMeta(meta);
+      // 绕过缓存，模拟服务重启后读取历史 session.json
+      const fresh = new SessionManager(config);
+      const listed = fresh.listSessions("agent-1").find((s) => s.sessionId === session.sessionId)!;
+      expect(listed.title).toBe("帮我运行看看效果");
+      expect(listed.titleSource).toBe("derived");
+    });
+
+    it("首条用户消息落盘时派生 8–16 字可读标题", () => {
+      const session = sm.createSession("agent-1");
+      sm.appendTurn("agent-1", session.sessionId, {
+        turnIndex: 0,
+        role: "user",
+        content: "在D:\\develop\\pyprojects\\edu-cool里有一个\"中医养生时钟.py\"文件，帮我运行看看效果",
+        timestamp: new Date().toISOString(),
+      });
+      const loaded = sm.loadSessionMeta("agent-1", session.sessionId)!;
+      expect(loaded.title).toBe("帮我运行看看效果");
+      expect(loaded.titleSource).toBe("derived");
+      sm.appendTurn("agent-1", session.sessionId, {
+        turnIndex: 1,
+        role: "user",
+        content: "换个任务",
+        timestamp: new Date().toISOString(),
+      });
+      expect(sm.loadSessionMeta("agent-1", session.sessionId)!.title).toBe("帮我运行看看效果");
+    });
+
     it("should archive a session", () => {
       const session = sm.createSession("agent-1");
       sm.archiveSession("agent-1", session.sessionId, "Testing archive");

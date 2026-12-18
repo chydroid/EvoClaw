@@ -7,6 +7,8 @@ import {
   looksLikeDetailedReport,
   extractToolFailure,
   extractClaimedCommands,
+  isMaterialToolFailure,
+  extractToolTarget,
   type PendingPermission,
 } from "./completion-truthfulness";
 
@@ -253,6 +255,41 @@ describe("reconcileCompletionTruthfulness — 工具失败却声称完成（回�
       pendingPermissions: [{ id: "r1", operation: "file_modify", description: "d", target: "t" }],
     });
     expect(v.reason).toBe("pending_permissions");
+  });
+});
+
+describe("失败实质性与跨工具恢复（2026-12-17 用户诉求：失败不影响结果就别报警）", () => {
+  it("安全拦截与只读探索失败不算实质失败", () => {
+    expect(isMaterialToolFailure("shell_exec", "[工具安全拦截] Tool: privilege escalation (sudo/su/runas)")).toBe(false);
+    expect(isMaterialToolFailure("shell_exec", "检测到 `pkill -f 中医养生时钟`：pattern 的字面文本出现在命令行自身…安全替代写法")).toBe(false);
+    expect(isMaterialToolFailure("file_read", "ENOENT: no such file")).toBe(false);
+    expect(isMaterialToolFailure("web_fetch", "404 Not Found")).toBe(false);
+  });
+
+  it("写文件/交付工具与未知的 shell 失败仍算实质失败", () => {
+    expect(isMaterialToolFailure("file_write", "EACCES: permission denied")).toBe(true);
+    expect(isMaterialToolFailure("apply_patch", "Path escape detected")).toBe(true);
+    expect(isMaterialToolFailure("email", "SMTP connect failed")).toBe(true);
+    expect(isMaterialToolFailure("shell_exec", "npm ERR! build failed")).toBe(true);
+  });
+
+  it("只读探索 shell 失败不推翻完成声明；写工具失败仍推翻", () => {
+    // 避免 write_claimed_not_executed 分支干扰：回复明确完成但无「已修改」措辞。
+    const base = { finalReply: "✅ 任务已完成", toolsExecuted: true, lastUserMessage: "查看状态" };
+    expect(reconcileCompletionTruthfulness({
+      ...base,
+      failedTools: [{ name: "shell_exec", error: "find /: 命令执行超时 (10秒)" }],
+    }).needsCorrection).toBe(false);
+    expect(reconcileCompletionTruthfulness({
+      ...base,
+      failedTools: [{ name: "apply_patch", error: "Path escape detected" }],
+    }).reason).toBe("tool_failed");
+  });
+
+  it("extractToolTarget 覆盖 apply_patch / 直接 path / shell sed", () => {
+    expect(extractToolTarget("apply_patch", { patch: "*** Update File: /mnt/d/x.py\n@@..." })).toBe("/mnt/d/x.py");
+    expect(extractToolTarget("file_write", { path: "/tmp/a.txt" })).toBe("/tmp/a.txt");
+    expect(extractToolTarget("shell_exec", { command: "sed -i 's/a/b/' \"/mnt/d/x.py\" && grep -n b \"/mnt/d/x.py\"" })).toBe("/mnt/d/x.py");
   });
 });
 

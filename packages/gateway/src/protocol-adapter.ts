@@ -6120,7 +6120,7 @@ export class ProtocolAdapter {
       try {
         const sessionManager = this.registry.resolveService("sessionManager") as {
           listAgents(): string[];
-          listSessions(agentId: string): Array<{ sessionId: string; agentId: string; status: string; turnCount: number; createdAt: string; updatedAt: string }>;
+          listSessions(agentId: string): Array<{ sessionId: string; agentId: string; status: string; turnCount: number; createdAt: string; updatedAt: string; customName?: string; title?: string; titleSource?: string }>;
         } | undefined;
 
         if (!sessionManager) {

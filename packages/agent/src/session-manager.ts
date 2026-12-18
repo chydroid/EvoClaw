@@ -15,7 +15,7 @@ import * as crypto from "crypto";
 import { atomicWriteFileSync } from "@evoclaw/core";
 import { redactSessionTurn } from "./transcript-redactor";
 import type { ThinkingStep } from "./thinking-trace";
-import { applyDerivedTitle } from "./session-title";
+import { applyDerivedTitle, deriveTitle, isTitleableUserMessage } from "./session-title";
 import { deleteFlatSessionTranscript } from "./session-persistence";
 
 // ★ R29（A7）：树形 transcript 与扁平 <sid>.jsonl 共享同一 sessionsDir；
@@ -833,6 +833,19 @@ export class SessionManager {
           const preview = this.getFirstMessagePreview(agentId, entry.name);
           if (preview) {
             session.preview = preview;
+          }
+          // 兼容历史会话：标题机制上线前创建的会话没有 title 字段；
+          // 列表读取时按同一派生规则补出可读标题，但仍尊重 customName/llm 标题。
+          if (!session.title && !session.customName) {
+            // preview 已被截到 23 字，不能当派生输入（会在句中硬切）；
+            // 从 transcript 取完整首条用户消息，走和实时落盘同一条规则。
+            const firstUser = this.loadTranscript(agentId, entry.name)
+              .find((t) => t.role === "user" && typeof t.content === "string" && isTitleableUserMessage(t.content!));
+            const derived = firstUser?.content ? deriveTitle(firstUser.content) : null;
+            if (derived) {
+              session.title = derived;
+              session.titleSource = "derived";
+            }
           }
           sessions.push(session);
         }

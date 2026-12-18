@@ -33,6 +33,33 @@ export interface FailedTool {
   name: string;
   /** 从工具返回值中提取出的错误摘要 */
   error: string;
+  /** 失败调用的目标路径（若有）——用于跨工具「换条路成功」时清除陈旧失败 */
+  target?: string;
+}
+
+/**
+ * 从工具参数里提取目标文件路径，用于跨工具恢复判定。
+ * 覆盖 apply_patch（*** Update File: path）、file_write（path）、
+ * shell_exec（sed -i '...' "path" / echo > path）。
+ */
+export function extractToolTarget(toolName: string, args: unknown): string | undefined {
+  if (!args || typeof args !== "object") return undefined;
+  const a = args as Record<string, unknown>;
+  const direct = a.path ?? a.filePath ?? a.file_path ?? a.target;
+  if (typeof direct === "string" && direct.length > 0) return direct;
+  if (toolName === "apply_patch") {
+    const patch = typeof a.patch === "string" ? a.patch : "";
+    const m = /(?:Update|Add|Delete) File:\s*(\S+)/.exec(patch);
+    if (m) return m[1];
+  }
+  if (toolName === "shell_exec" || toolName === "bash") {
+    const cmd = typeof a.command === "string" ? a.command : "";
+    // sed -i '...' "path" / cat > path / tee path
+    const m = /(?:sed\s+-i[^\s]*\s+(?:'[^']*'|"[^"]*")\s+)([^\s;|&]+)/.exec(cmd)
+      || /(?:>\s*)([^\s;|&]+)$/m.exec(cmd);
+    if (m) return m[1].replace(/^["']|["']$/g, "");
+  }
+  return undefined;
 }
 
 /**
@@ -113,6 +140,42 @@ export function buildUserFacingCorrection(v: ReconcileResult): string {
     default:
       return suffix + "之前的「已完成」结论不成立，请以实际执行结果为准。";
   }
+}
+
+/**
+ * 失败是否**实质影响**交付结果（2026-12-17 用户诉求：大多数工具失败不影响结果，
+ * 只有影响最终执行时才提示「任务未完成」）。
+ *
+ * 归为「非实质」的两大类：
+ *   1. 预防性安全拦截（pkill 自杀守卫、权限/越界硬拦）——工具**没有执行**危险命令，
+ *      且结果里附带了可执行的替代写法；模型照做后任务照样完成。会话实证：
+ *      `pkill -f 中医养生时钟` 被拦 → 改用 process_manage → 成功关闭并重开。
+ *   2. 只读/探索类工具的失败（file_read 路径不存在、grep 无匹配、find 超时、
+ *      ps 无进程）——它们只提供信息，不产生「变更没有生效」的后果。
+ *
+ * 归为「实质」的：写文件/补丁、shell 写入与验证命令、交付物生成（email/TTS/调度）、
+ * 以及无法归类的工具异常——这些失败可能让「已完成」失真。
+ */
+export function isMaterialToolFailure(name: string, error: string): boolean {
+  // 安全拦截：工具层主动拒绝且给了替代路径，不等于交付失败。
+  if (/工具安全拦截|\bpkill -f\b|安全替代写法|检测到 .*pattern 的字面/.test(error)) return false;
+  // 只读工具：失败只是「没查到/读不到」，不改变任何已交付状态。
+  const READ_ONLY_TOOLS = new Set([
+    "file_read", "file_list", "code_search", "web_search", "web_fetch",
+    "process_manage", "browser_navigate", "browser_js_eval", "browser_screenshot",
+    "todo_list", "skill_manage", "memory", "session_manage",
+  ]);
+  if (READ_ONLY_TOOLS.has(name)) return false;
+  // 探索型 shell 命令（只读，失败即「没找到」）——按命令首词判断。
+  if (name === "shell_exec" || name === "bash" || name === "execute_code") {
+    const first = (error.match(/^\s*(?:command|cmd)\s*[:：]?\s*([a-zA-Z_-]+)/i) || [])[1]
+      || (error.match(/^\s*([a-zA-Z_-]+)\s/)?.[1] ?? "");
+    if (/^(?:find|ps|pgrep|grep|rg|ls|cat|head|tail|which|whereis|file|echo|printf|pwd|env|whoami|id)\b/.test(first)) {
+      return false;
+    }
+  }
+  // 写类/交付类工具或未识别的异常 → 视为实质失败，保持原有严格语义。
+  return true;
 }
 
 /**
@@ -427,8 +490,11 @@ export function reconcileCompletionTruthfulness(input: ReconcileInput): Reconcil
   // 情况二：声称完成，但本回合有工具**执行了却返回失败**。
   // 真实事故：调用 skill_manage("email") 返回 errors:["Skill not found"]
   // （外层 success 仍为 true，模型误读为成功），随后回复「✅ 添加邮箱完成」。
-  if (failedTools.length > 0) {
-    const list = failedTools.map((f) => `- \`${f.name}\`：${f.error}`).join("\n");
+  // ★ 2026-12-17：只有**实质失败**才推翻完成声明。安全拦截/只读探索失败
+  //   不改变交付状态，模型随后用替代路径成功完成时应保持「已完成」。
+  const materialFailures = failedTools.filter((f) => isMaterialToolFailure(f.name, f.error));
+  if (materialFailures.length > 0) {
+    const list = materialFailures.map((f) => `- \`${f.name}\`：${f.error}`).join("\n");
     const notice =
       "\n\n---\n" +
       "⚠️ **更正**：上面的「已完成」并不成立。本回合以下工具**执行了但返回失败**，该变更并未生效：\n" +
