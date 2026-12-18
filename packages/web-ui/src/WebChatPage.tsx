@@ -17,10 +17,11 @@ import { useVoice, isSpeechRecognitionSupported, type VoiceState } from "./useVo
 import { voiceApi, type VoiceApiResponse } from "./api-client";
 import { showToast } from "./shared";
 import { mapSessionTurnsToMessages } from "./thinking-trace-mapping";
-import { buildFinalSummary } from "./final-summary";
+import { buildInlineCompletionLine } from "./final-summary";
 import { applyRoundContent } from "./message-bubbles";
 import { mergeLiveReasoning, isNoiseProgressStep, tailText, pickThinkingSummary } from "./live-reasoning";
 import { isPinnedToBottom, shouldFollowOutput } from "./chat-scroll";
+import { positiveTokenCount } from "./context-usage";
 
 const estimateTokens = (text: string): number => {
   const cjkChars = (text.match(/[\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff\uac00-\ud7af]/g) || []).length;
@@ -511,8 +512,13 @@ const thinkingBadgeStyle: CSSProperties = {
   cursor: "pointer",
 };
 
+// ★ 2026-12-18 用户诉求：执行过程状态由左中右三列改为上中下三行。
+//   第一行=原中间列的步骤列表；第二行=原右侧列的动态圆点（居中）；
+//   第三行=原左侧列的「思考中/执行中」文案（居中）。
+//   保留 inline-flex 的收缩宽度行为，气泡不撑满整行。
 const loadingIndicatorStyle: CSSProperties = {
   display: "inline-flex",
+  flexDirection: "column",
   alignItems: "center",
   gap: "8px",
   padding: "12px 16px",
@@ -520,6 +526,16 @@ const loadingIndicatorStyle: CSSProperties = {
   background: "var(--bg-tertiary, #21262d)",
   color: "var(--text-secondary, #8b949e)",
   fontSize: "14px",
+  // 上限 700px：步骤行过长时在气泡内换行，不撑满整行聊天区。
+  maxWidth: "min(700px, 100%)",
+};
+
+// 第一行：步骤列表，占满气泡宽度，文字左对齐便于逐行阅读。
+const loadingStepsStyle: CSSProperties = {
+  width: "100%",
+  maxHeight: "240px",
+  overflowY: "auto",
+  textAlign: "left",
 };
 
 const dotsStyle: CSSProperties = {
@@ -848,7 +864,7 @@ async function compressImage(file: File, maxDim: number, quality: number): Promi
   });
 }
 
-export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCreated }: { sessionId?: string | null; avatars?: AvatarInfo; onSessionCreated?: (sessionId: string) => void }) {
+export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCreated, onSessionUpdated }: { sessionId?: string | null; avatars?: AvatarInfo; onSessionCreated?: (sessionId: string) => void; onSessionUpdated?: (sessionId: string) => void }) {
   const { t, lang } = useTranslation();
   const [messages, setMessages] = useState<WebChatMessage[]>([]);
   const [input, setInput] = useState("");
@@ -1617,11 +1633,18 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
                     //   跨 chunk 被丢弃时（见上方 currentEvent 修复）还会被
                     //   错判为"数字从此消失"（不正确）。
                     //   流尾 done 仍是权威源：末值与实时值不一致时以 done 收口。
-                    const promptTokens = eventData.promptTokens as number | undefined;
-                    if (typeof promptTokens === "number" && promptTokens > 0) {
+                    const promptTokens = positiveTokenCount(eventData.promptTokens);
+                    if (promptTokens !== undefined) {
                       setContextUsed(promptTokens);
                       // 该通道上报的是 provider usage 真实值，非本地估算
                       setContextEstimated(false);
+                    }
+                    // ★ 2026-12-18 用户反馈：分母「?词元」在执行过程中长期不更新。
+                    //   agent 现在随 usage 事件提前下发 contextLimit（与终态
+                    //   done 同 resolver），前端收到即写入，不再只依赖流尾 done。
+                    const usageLimit = positiveTokenCount(eventData.contextLimit);
+                    if (usageLimit !== undefined) {
+                      setContextLimit(usageLimit);
                     }
                   } else if (currentEvent === "reasoning") {
                     // ── 模型推理原文（流式）──
@@ -1900,78 +1923,44 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
           setMessages((prev) => {
             const activeId = activeBubbleIdRef.current ?? botMsgId;
             const finalReply = (finalData!.reply as string) || "";
-            // 最终回复写进当前活动气泡
-            const withFinal = prev.map((m) => {
+            // ★ 2026-12-17 用户诉求：最后总结不再单独出一个气泡，直接在
+            //   上一任务会话的最后一句里加一句「本回合共调用…次工具，任务最终完成」。
+            //   统计口径仍来自真实执行记录（thinkingTrace），但不再造第二个
+            //   assistant 气泡，也不再渲染「✅/❌ 任务完成」横幅。
+            const trace = thinkingTraceRef.current;
+            const toolCalls = trace.filter((s) => s.kind === "decision").length;
+            const summaryLine = `\n\n${buildInlineCompletionLine(toolCalls)}`;
+            return prev.map((m) => {
               if (m.id !== activeId) return m;
-              const finalContent = finalReply || m.content || t("chat.empty_response", "(empty response from server)");
+              const base = finalReply || m.content || t("chat.empty_response", "(empty response from server)");
+              const content = base.endsWith(summaryLine.trim()) ? base : base + summaryLine;
               return {
                 ...m,
-                content: finalContent,
+                content,
                 files: (finalData!.files as Array<{ path: string; size: number; downloadUrl: string }>) || [],
               };
             });
-            // ★ 最后一个气泡固定为「任务完成总结」（用户要求：明显提示 + 简洁准确）
-            // 统计口径来自本次真实执行记录，不采信模型自述。
-            const trace = thinkingTraceRef.current;
-            const toolCalls = trace.filter((s) => s.kind === "decision").length;
-            const failures = trace.filter((s) => s.kind === "error").length;
-            const reasons = trace.filter((s) => s.kind === "reasoning").length;
-            const failedHard = failures > 0;
-            const summaryId = `${botMsgId}-summary`;
-
-            // 已经存在总结气泡（例如流式重入）则不重复追加
-            if (withFinal.some((m) => m.id === summaryId)) return withFinal;
-
-            return [
-              ...withFinal,
-              {
-                id: summaryId,
-                role: "assistant" as const,
-                content: buildFinalSummary({
-                  ok: !failedHard,
-                  toolCalls,
-                  failures,
-                  reasoningCount: reasons,
-                  files: (finalData!.files as Array<{ path: string }>) || [],
-                  // 模型只回「任务已完成」五个字时，用真实执行记录补交付要点
-                  // （对标 hermes：what changed / verified / left）。
-                  // 只取成功执行的 tool_result——失败的写入不算「完成的工作」
-                  // （hermes turn_summary.record_tool 的反 over-claim 规则）。
-                  reply: finalReply,
-                  toolNames: trace
-                    .filter((s) => s.kind === "tool_result" && s.ok !== false)
-                    .map((s) => s.toolName || "")
-                    .filter(Boolean),
-                  // 此处在成功收尾路径（任务最终完成）上生成总结：过程中出过错
-                  // （failures>0）但已恢复 → 判 ✅ 并如实交代波折，不再误报
-                  // 「❌ 任务未完成」（2026-12-03 用户报告「中途显示任务失败、
-                  // 后来又消失」的根因）。真正的硬失败走 durable 失败气泡与
-                  // SSE error 路径，不会到这里。
-                  recovered: failures > 0,
-                }),
-                timestamp: new Date().toISOString(),
-                isFinalSummary: true,
-                files: (finalData!.files as Array<{ path: string; size: number; downloadUrl: string }>) || [],
-              },
-            ];
           });
 
           // Context usage numerator: prefer contextTokens (prompt_tokens reported by the
           // last LLM call). Only fall back to tokensUsed / local estimation when the
           // backend could not report it at all.
-          if (typeof finalData.contextTokens === "number" && (finalData.contextTokens as number) > 0) {
-            setContextUsed(finalData.contextTokens as number);
+          const finalContextTokens = positiveTokenCount(finalData.contextTokens);
+          const finalTokensUsed = positiveTokenCount(finalData.tokensUsed);
+          if (finalContextTokens !== undefined) {
+            setContextUsed(finalContextTokens);
             // Whether the numerator itself is an estimate (provider did not report usage)
             setContextEstimated(finalData.contextTokensEstimated === true);
-          } else if (typeof finalData.tokensUsed === "number" && (finalData.tokensUsed as number) > 0) {
-            setContextUsed(finalData.tokensUsed as number);
+          } else if (finalTokensUsed !== undefined) {
+            setContextUsed(finalTokensUsed);
             setContextEstimated(true);
           } else {
             const allText = (currentMessagesRef.current || messages).map(m => m.content).join("") + text + ((finalData.reply as string) || "");
             setContextUsed(estimateTokens(allText));
           }
-          if (typeof finalData.contextLimit === "number") {
-            setContextLimit(finalData.contextLimit as number);
+          const finalContextLimit = positiveTokenCount(finalData.contextLimit);
+          if (finalContextLimit !== undefined) {
+            setContextLimit(finalContextLimit);
           }
         }
       } else if (res.ok) {
@@ -2013,14 +2002,16 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
           startDurablePolling(data.durableTaskId);
         }
 
-        if (typeof data.tokensUsed === "number" && data.tokensUsed > 0) {
-          setContextUsed(data.tokensUsed);
+        const nonStreamTokens = positiveTokenCount(data.tokensUsed);
+        if (nonStreamTokens !== undefined) {
+          setContextUsed(nonStreamTokens);
         } else {
           const allText = (currentMessagesRef.current || messages).map(m => m.content).join("") + text + (data.reply || "");
           setContextUsed(estimateTokens(allText));
         }
-        if (typeof data.contextLimit === "number" && data.contextLimit > 0) {
-          setContextLimit(data.contextLimit);
+        const nonStreamLimit = positiveTokenCount(data.contextLimit);
+        if (nonStreamLimit !== undefined) {
+          setContextLimit(nonStreamLimit);
         }
       } else {
         const errText = await res.text().catch(() => "");
@@ -2050,7 +2041,9 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
       statusAbortControllerRef.current = null;
       setStatusMessage(null);
       setIsStreaming(false);
-    isStreamingRef.current = false;
+      isStreamingRef.current = false;
+      // 会话标题在首条用户消息落盘时派生；一轮结束后刷新列表，侧边栏立即可见。
+      if (sessionId) onSessionUpdated?.(sessionId);
       setCurrentProgress(100);
       setProgressSteps([]);
       abortControllerRef.current = null;
@@ -3261,17 +3254,17 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
                           content.startsWith("## ❌ 任务未完成") ||
                           content.startsWith("## ❌ 任务失败");
                         const aborted = content.startsWith("⏹") || content.startsWith("## ⏹️ 任务已中止");
+                        // ★ 2026-12-18 用户诉求：绿色的「✅ 任务完成」横幅不再显示
+                        //   （正文本身已是收尾结论，横幅纯属冗余）。失败/中止的
+                        //   红/黄横幅保留——它们携带末态信号，不能一并抹掉。
+                        if (!failed && !aborted) return null;
                         const tone = failed
                           ? "var(--error, #f85149)"
-                          : aborted
-                            ? "var(--warning, #d29922)"
-                            : "var(--success, #3fb950)";
+                          : "var(--warning, #d29922)";
                         const bg = failed
                           ? "rgba(248,81,73,0.12)"
-                          : aborted
-                            ? "rgba(210,153,34,0.12)"
-                            : "rgba(63,185,80,0.12)";
-                        const label = failed ? "❌ 任务失败" : aborted ? "⏹️ 任务已中止" : "✅ 任务完成";
+                          : "rgba(210,153,34,0.12)";
+                        const label = failed ? "❌ 任务失败" : "⏹️ 任务已中止";
                         return (
                           <div
                             style={{
@@ -3295,9 +3288,9 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
                       renderMessageContent(msg)
                     ) : isStreaming ? (
                       <div style={loadingIndicatorStyle}>
-                        <span>{statusMessage || t(loadingMessages[loadingMessageIndex])}</span>
+                        {/* 第一行：原中间列——步骤列表 */}
                         {progressSteps.length > 0 && (
-                          <div style={{ marginTop: "8px", width: "100%", maxHeight: "240px", overflowY: "auto" }}>
+                          <div style={loadingStepsStyle}>
                             {progressSteps.slice(-12).map((step, i) => {
                               const totalSteps = Math.min(progressSteps.length, 12);
                               const baseOpacity = 0.4 + (i / totalSteps) * 0.6;
@@ -3346,28 +3339,33 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
                             })}
                           </div>
                         )}
-                        <div style={dotsStyle}>
-                          <span style={{ ...dotStyle, animationDelay: "0s" }} />
-                          <span style={{ ...dotStyle, animationDelay: "0.2s" }} />
-                          <span style={{ ...dotStyle, animationDelay: "0.4s" }} />
-                        </div>
-                        {currentProgress > 0 && (
-                          <div style={{ 
-                            width: "60px", 
-                            height: "4px", 
-                            background: "var(--bg-secondary)", 
-                            borderRadius: "2px",
-                            overflow: "hidden"
-                          }}>
-                            <div style={{ 
-                              width: `${currentProgress}%`, 
-                              height: "100%", 
-                              background: "var(--accent)",
-                              borderRadius: "2px",
-                              transition: "width 0.5s ease"
-                            }} />
+                        {/* 第二行：原右侧列——动态圆点进度指示器（居中） */}
+                        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                          <div style={dotsStyle}>
+                            <span style={{ ...dotStyle, animationDelay: "0s" }} />
+                            <span style={{ ...dotStyle, animationDelay: "0.2s" }} />
+                            <span style={{ ...dotStyle, animationDelay: "0.4s" }} />
                           </div>
-                        )}
+                          {currentProgress > 0 && (
+                            <div style={{
+                              width: "60px",
+                              height: "4px",
+                              background: "var(--bg-secondary)",
+                              borderRadius: "2px",
+                              overflow: "hidden"
+                            }}>
+                              <div style={{
+                                width: `${currentProgress}%`,
+                                height: "100%",
+                                background: "var(--accent)",
+                                borderRadius: "2px",
+                                transition: "width 0.5s ease"
+                              }} />
+                            </div>
+                          )}
+                        </div>
+                        {/* 第三行：原左侧列——「思考中/执行中」文案（居中） */}
+                        <span style={{ textAlign: "center" }}>{statusMessage || t(loadingMessages[loadingMessageIndex])}</span>
                       </div>
                     ) : (
                       <span />

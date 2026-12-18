@@ -32,19 +32,28 @@ describe("stripControlWrappers", () => {
 });
 
 describe("deriveTitle", () => {
-  it("取首个有意义行", () => {
-    expect(deriveTitle("\n\n  修复 Postgres 连接池耗尽  \n更多内容")).toBe("修复 Postgres 连接池耗尽");
+  it("取首个有意义行，压到 16 字以内", () => {
+    expect(deriveTitle("\n\n  修复 Postgres 连接池耗尽  \n更多内容")).toBe("修复 Postgres…");
   });
 
-  it("未超上限原样", () => {
-    expect(deriveTitle("Fix login button on mobile")).toBe("Fix login button on mobile");
+  it("未超上限原样，保留行为前缀", () => {
+    expect(deriveTitle("帮我分析这段日志")).toBe("帮我分析这段日志");
   });
 
   it("超上限按词边界裁 + 省略号", () => {
     const long = "Investigate and fix the issue where the login button does not respond on mobile devices";
     const t = deriveTitle(long)!;
-    expect(t.length).toBeLessThanOrEqual(MAX_DERIVED_TITLE_CHARS + 1);
+    expect(t.length).toBeLessThanOrEqual(MAX_DERIVED_TITLE_CHARS);
     expect(t.endsWith("…")).toBe(true);
+  });
+
+  it("剥 Windows 路径和「有一个文件」背景噪声，取可读意图句", () => {
+    const title = deriveTitle(
+      '在D:\\develop\\pyprojects\\edu-cool里有一个"中医养生时钟.py"文件，帮我运行看看效果',
+    );
+    expect(title).toBe("帮我运行看看效果");
+    expect(title).not.toContain("D:");
+    expect(title).not.toContain("edu-cool");
   });
 
   it("不可派生返回 null", () => {

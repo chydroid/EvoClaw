@@ -7,7 +7,16 @@
  * 只有真失败（ok=false 且未 recovered）才判 ❌。
  */
 import { describe, it, expect } from "vitest";
-import { buildFinalSummary } from "./final-summary";
+import { buildFinalSummary, buildInlineCompletionLine } from "./final-summary";
+
+describe("buildInlineCompletionLine — 内联收尾句（不再单独气泡）", () => {
+  it("一句话给出调用数与最终完成，不含失败警报/标题", () => {
+    const line = buildInlineCompletionLine(17);
+    expect(line).toBe("本回合共调用 17 次工具，任务最终完成。");
+    expect(line).not.toContain("失败");
+    expect(line).not.toContain("##");
+  });
+});
 
 describe("buildFinalSummary — 成败判定", () => {
   it("全部成功：✅ 且写明全部执行成功", () => {

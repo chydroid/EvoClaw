@@ -159,6 +159,12 @@ export interface AgentProgressEvent {
    * provider usage 回报。仅 `type: "usage"` 事件携带。
    */
   promptTokens?: number;
+  /**
+   * 当前模型的上下文窗口（分母）。随 `type: "usage"` 事件提前下发，
+   * 让前端在长任务执行过程中就能显示真实分母，而不必等到终态 done。
+   * 与 done 里的 contextLimit 取自同一 resolver，数值一致。
+   */
+  contextLimit?: number;
   duration?: number;
   subtaskIndex?: number;
   subtaskTotal?: number;

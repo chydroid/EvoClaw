@@ -3,8 +3,8 @@
  *
  * 只移植「确定性即时标题 + provenance」不变量，不搬 Hermes 的后台小模型升级管线
  * （那需要 auxiliary client / 线程编排；如需可单独立项）：
- *   - 即时标题：取用户开场消息首个有意义的行，按词边界裁到 ≤48 字符，**永不失败**、
- *     永不调模型、不阻塞主路径。
+ *   - 即时标题：从用户开场消息里挑最像意图的分句，压成 8–16 字可读摘要，**永不失败**、
+ *     永不调模型、不阻塞主路径、不碰 prompt cache。
  *   - Provenance 权威序：`derived < llm < user`。derived 标题只能被 llm/用户标题替换，
  *     **用户手输的标题永不被覆盖**（`SessionInfo.customName` 视为 user 级）。
  *   - 机器生成的 opener（压缩交接 / 恢复会话 / 模型切换标记）不派生标题。
@@ -17,8 +17,8 @@
  *   - 不做 mojibake 修复（Hermes 为模型输出准备；确定性派生输入是用户原文）。
  */
 
-/** 即时标题上限（对齐 hermes MAX_DERIVED_TITLE_CHARS）。 */
-export const MAX_DERIVED_TITLE_CHARS = 48;
+/** 即时标题目标上限（可读摘要；对齐用户诉求的 8–16 字）。 */
+export const MAX_DERIVED_TITLE_CHARS = 16;
 
 /** 标题来源权威等级（越大越权威）。derived < llm < user。 */
 export type TitleSource = "derived" | "llm" | "user";
@@ -41,6 +41,10 @@ const MACHINE_PREFIXES: ReadonlyArray<string> = [
 
 /** @file/@folder 引用（附件-only opener 判定用）。 */
 const ATTACHMENT_REF_RE = /@(?:file|folder):[^\s]+/g;
+
+/** 路径/URL/长标识符片段（标题里只有噪声，直接剔除）。 */
+const PATH_NOISE_RE =
+  /[A-Za-z]:\\[^\s"'，。；！？、]+|\/(?:[^\s"'，。；！？、]+\/)+[^\s"'，。；！？、]*|https?:\/\/\S+|@(?:file|folder):\S+/giu;
 
 /** 控制标签包裹的机器内容（titling 前剥掉，保留其余）。 */
 const CONTROL_WRAPPERS: ReadonlyArray<[string, string]> = [
@@ -89,19 +93,46 @@ export function isTitleableUserMessage(message: string): boolean {
   return stripControlWrappers(trimmed).trim().length > 0;
 }
 
+/** 剥掉背景从句（「在…里有一个…文件」）与路径/URL 噪声；行为前缀保留。 */
+function cleanTitleLine(line: string): string {
+  return line
+    .replace(
+      /^(?:在|从).{0,80}?(?:里|中|下)(?:有一个|有份|有|的)[^，。；：,;:]{0,60}?(?:文件|目录|文件夹)/u,
+      "",
+    )
+    .replace(PATH_NOISE_RE, " ")
+    .replace(/^(?:因为|由于|刚才|现在|目前|最近|之前)[，,]?/u, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** 按意图标点取核心分句；取到的分句太短则放弃，回退整句。 */
+function pickIntentClause(line: string): string {
+  const clauses = line
+    .split(/[，,。；;：:！!？?\n]+/u)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const first = clauses[0] || "";
+  if (first.length >= 4) return first;
+  return clauses.find((s) => s.length >= 4) || line;
+}
+
 /**
- * 确定性即时标题：首个有意义行，按词边界裁到 MAX_DERIVED_TITLE_CHARS。
- * 不可派生时返回 null。永不 throw。
+ * 确定性即时标题：首个有意义行 → 剥路径噪声 → 取核心意图分句 → 压到 ≤16 字。
+ * 永不调模型、永不 throw；不可派生时返回 null。
  */
 export function deriveTitle(message: string): string | null {
   if (!isTitleableUserMessage(message)) return null;
-  const line = firstLine(stripControlWrappers(message)).replace(/\s+/g, " ");
+  const rawLine = firstLine(stripControlWrappers(message)).replace(/\s+/g, " ");
+  if (!rawLine) return null;
+  const line = pickIntentClause(cleanTitleLine(rawLine)).trim();
   if (!line) return null;
   if (line.length <= MAX_DERIVED_TITLE_CHARS) return line;
-  const cut = line.slice(0, MAX_DERIVED_TITLE_CHARS);
+  // 中文没有空格，按字符裁；英文/混合文本尽量停在最后一个词边界。
+  const cut = line.slice(0, MAX_DERIVED_TITLE_CHARS - 1);
   const space = cut.lastIndexOf(" ");
   const head = space > MAX_DERIVED_TITLE_CHARS / 2 ? cut.slice(0, space) : cut;
-  return head.replace(/[ ,.;:—–-]+$/, "") + "…";
+  return head.replace(/[ ,.;:—–-]+$/u, "") + "…";
 }
 
 /**

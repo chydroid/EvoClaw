@@ -11,6 +11,15 @@
  * 3. 简洁：最多几行，不复述过程细节（过程在上面的气泡与思考轨迹里）。
  */
 
+/**
+ * 内联收尾句（2026-12-17 用户诉求）：不再单独输出一个「任务完成总结」气泡，
+ * 直接把这一句追加在上一任务会话的最后。失败但不影响最终结果时也不报警——
+ * 失败是否实质影响交付由后端对账判定，前端只报事实与最终完成。
+ */
+export function buildInlineCompletionLine(toolCalls: number): string {
+  return `本回合共调用 ${toolCalls} 次工具，任务最终完成。`;
+}
+
 export interface FinalSummaryInput {
   /** 本回合是否有工具执行失败 */
   ok: boolean;

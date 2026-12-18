@@ -107,6 +107,11 @@ describe("apply_patch × 路径契约（相对=工作区基准，绝对原样直
     })) as Record<string, unknown>;
     expect(r.success).toBe(false);
     expect(fs.readFileSync(outsideFile, "utf-8")).toBe("module.exports = 1;\n"); // 未被改写
+    // ★ 会话实证：旧错误只有裸 "resolves outside workspace"，模型反复用同一
+    //   越界路径重试。现在给出可执行恢复路径（工作区切换 / 相对路径 / 只读）。
+    const text = JSON.stringify(r);
+    expect(text).toContain("工作区切换");
+    expect(text).toContain("file_read");
   });
 
   it("运行时工作区切换后 → apply_patch 基准随动（setWorkspaceDir 生效）", async () => {

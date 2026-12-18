@@ -19,6 +19,9 @@ import {
   annotateMaskedSuccess,
   shellResultAnnotations,
   isInformationalExit,
+  detectPkillSelfMatch,
+  annotatePipelineFailure,
+  annotateCurlHttpError,
 } from "../src/tools/shell-result-hints";
 import { extractWriteTargets, ensureWriteTargetParents } from "../src/tools/shell-media-tools";
 
@@ -108,6 +111,20 @@ describe("interpretExitCode — 按命令的非零但正常", () => {
 
   it("跳过 VAR=val 前缀与路径", () => {
     expect(interpretExitCode("LC_ALL=C /usr/bin/grep foo f", 1)).toContain("没有匹配");
+  });
+
+  it("引号内的管道符不当作命令分隔（grep -E \"tk|lunar\"）", () => {
+    // 会话实证：`pip3 list | grep -i -E "tk|lunar"` 退出 1 来自 grep 无匹配。
+    // 旧实现 split(/[|;]/) 把引号里的 | 切开 → base command 变成 lunar"，
+    // 丢掉「没有匹配」语义与 non_error_exit 豁免。
+    const cmd = 'pip3 list 2>/dev/null | grep -i -E "tk|lunar"';
+    expect(interpretExitCode(cmd, 1)).toContain("没有匹配");
+    expect(isInformationalExit(cmd, 1)).toBe(true);
+    expect(shellResultAnnotations(cmd, 1, "").non_error_exit).toBe(true);
+  });
+
+  it("分号/引号组合仍取最后一段的 base command", () => {
+    expect(interpretExitCode('echo "a;b"; grep foo f', 1)).toContain("没有匹配");
   });
 
   it("curl 退出码语义", () => {
@@ -235,6 +252,64 @@ describe("isInformationalExit / non_error_exit（失败分类器豁免）", () =
 
   it("真失败不带 non_error_exit", () => {
     expect(shellResultAnnotations("python x.py", 127, "not found").non_error_exit).toBeUndefined();
+  });
+});
+
+describe("annotateCurlHttpError — curl 错误页伪装成成功", () => {
+  it("curl 输出含 404 HTML 错误页 → 提示用 -f 重下并校验文件", () => {
+    const html = '<!DOCTYPE HTML...><title>404 Not Found</title><h1>Not Found</h1>';
+    expect(annotateCurlHttpError('cat /tmp/x.deb; curl -sL "http://x/y.deb" | grep -o "deb"', html)).toContain("curl -fL");
+    expect(shellResultAnnotations("curl -sL http://x -o /tmp/x.deb", 0, html).hint).toContain("HTTP 错误页");
+  });
+
+  it("非 curl 命令 / 普通 HTML 不误报", () => {
+    expect(annotateCurlHttpError("cat /tmp/x.deb", "<title>404 Not Found</title>")).toBeNull();
+    expect(annotateCurlHttpError("curl -sL http://example.com", "<title>我的主页</title>")).toBeNull();
+  });
+});
+
+describe("annotatePipelineFailure — 管道上游失败告警", () => {
+  it("顶层退出码 0 但上游非零 → 显式告警（apt-get | tail 实证）", () => {
+    const hint = annotatePipelineFailure([100, 0], 0);
+    expect(hint).not.toBeNull();
+    expect(hint).toContain("pipelineStatus=[100,0]");
+    expect(hint).toContain("失败");
+    expect(hint).toContain("success:true");
+  });
+
+  it("全绿管道 / 单命令不告警", () => {
+    expect(annotatePipelineFailure([0, 0], 0)).toBeNull();
+    expect(annotatePipelineFailure([0], 0)).toBeNull();
+    expect(annotatePipelineFailure(null, 0)).toBeNull();
+    expect(annotatePipelineFailure(undefined, 0)).toBeNull();
+  });
+
+  it("顶层已失败时不重复告警（常规失败路径已处理）", () => {
+    expect(annotatePipelineFailure([0, 1], 1)).toBeNull();
+    expect(annotatePipelineFailure([100, 1], 1)).toBeNull();
+  });
+});
+
+describe("detectPkillSelfMatch — pkill -f 自杀守卫", () => {
+  it("pattern 字面出现在命令行本身 → 给出安全替代写法", () => {
+    // 会话实证连续 5 次：`pkill -f 中医养生时钟` 连自己的 shell 一起杀掉。
+    for (const cmd of [
+      "pkill -f 中医养生时钟 2>/dev/null; sleep 1; pgrep -f 中医养生时钟 || echo KILLED",
+      'pkill -f "python.*中医养生时钟" > /tmp/pids.txt; cat /tmp/pids.txt',
+      "pkill -9 -f foo; sleep 1",
+    ]) {
+      const hint = detectPkillSelfMatch(cmd);
+      expect(hint).not.toBeNull();
+      expect(hint).toContain("pkill -f");
+      expect(hint).toContain("process_manage");
+    }
+  });
+
+  it("按进程名匹配 / pgrep / 模式不回显时不误报", () => {
+    expect(detectPkillSelfMatch("pkill -x python3")).toBeNull();
+    expect(detectPkillSelfMatch('pgrep -f "中医养生时钟" | xargs -r kill')).toBeNull();
+    expect(detectPkillSelfMatch("kill 1234")).toBeNull();
+    expect(detectPkillSelfMatch("ps aux | grep -v pkill")).toBeNull();
   });
 });
 

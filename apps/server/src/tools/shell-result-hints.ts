@@ -139,9 +139,60 @@ const EXIT_CODE_SEMANTICS: Record<string, Record<number, string>> = {
   git: { 1: "非零退出（常常正常——如 'git diff' 有差异时返回 1）" },
 };
 
+/**
+ * 按 shell 的分隔符切分命令，但忽略引号内的分隔符。
+ *
+ * ★ 会话实证：`pip3 list 2>/dev/null | grep -i -E "tk|lunar"` 的退出码 1
+ * 来自 grep（无匹配），但旧实现直接 `split(/[|;]/)` 把引号里的 `|` 也切开，
+ * 最后一段变成 `lunar"`，base command 认不出 grep → 丢掉
+ * `exit_code_meaning` / `non_error_exit` → 模型看到裸 success:false 后
+ * 白白多跑几轮。这里用一个小型状态机按引号状态扫描，只在引号外切分。
+ */
+function splitCommandSegments(command: string): string[] {
+  const segments: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | "`" | null = null;
+  let escaped = false;
+  const s = String(command || "");
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    // 管道 / 逻辑与 / 逻辑或 / 分号（引号外才是控制符）
+    if (ch === "|" || ch === ";" || ch === "&") {
+      segments.push(current);
+      current = "";
+      // `||` / `&&` 两个字符只切一次
+      if ((ch === "|" || ch === "&") && s[i + 1] === ch) i++;
+      continue;
+    }
+    current += ch;
+  }
+  segments.push(current);
+  return segments;
+}
+
 /** 取最后一段命令的首个「非 VAR=val」词作为 base command。 */
 function baseCommandOf(command: string): string {
-  const segments = String(command || "").split(/\s*(?:\|\||&&|[|;])\s*/);
+  const segments = splitCommandSegments(command);
   const last = (segments[segments.length - 1] || "").trim();
   for (const word of last.split(/\s+/)) {
     if (!word) continue;
@@ -373,6 +424,85 @@ export function annotateMaskedSuccess(command: string, output: string): string |
 }
 
 /**
+ * 管道上游失败告警：顶层 exitCode 0 只代表管道**最后一段**成功，
+ * `pipelineStatus` 里前面的非零码才是上游真实结果。
+ *
+ * ★ 会话实证（2026-12-17 中医养生时钟任务）：
+ *   `apt-get install -y python3-tk 2>&1 | tail -20` → exitCode 0，
+ *   pipelineStatus=[100,0]，输出 `E: Could not open lock file ... Permission denied`。
+ *   模型把 success:true 读成「装成功了」，又换 pip/sudo/pkexec 反复试错十几轮。
+ *   顶层退出码语义不能改（tail 确实是 0），但必须把上游失败显式告知模型。
+ *
+ * 只对「最终码 0 + 上游非零」告警；信息性上游（grep 无匹配的 1）不在这里
+ * 处理——那种情况最终码通常本身就是 1，走 interpretExitCode 的常规语义。
+ */
+export function annotatePipelineFailure(
+  pipelineStatus: number[] | null | undefined,
+  finalExitCode: number,
+): string | null {
+  if (finalExitCode !== 0 || !pipelineStatus || pipelineStatus.length < 2) return null;
+  const upstream = pipelineStatus.slice(0, -1).filter((code) => code !== 0);
+  if (upstream.length === 0) return null;
+  return (
+    `管道的退出码 0 只代表最后一段成功；上游有失败（pipelineStatus=${JSON.stringify(pipelineStatus)}，` +
+    `非零段：${upstream.join(", ")}）。在证实之前按**失败**处理：去掉管道裸跑上游命令拿真实退出码，` +
+    `不要仅凭 success:true 认定命令成功。`
+  );
+}
+
+/**
+ * `curl -sL URL -o file` 不带 `-f` 时，HTTP 404/500 的错误页会以 exit 0 保存成
+ * 目标文件（会话实证：280 字节的 404 HTML 存成 python3-tk.deb，模型据此继续
+ * dpkg-deb，白烧十几轮）。curl 的退出码 22 只在 `-f/--fail` 时才给出。
+ *
+ * 只在「命令含 curl」+「输出含明确 HTTP 错误页标记」时提示，避免把正常抓取
+ * 到的网页内容（可能含 404 字样）误判。
+ */
+export function annotateCurlHttpError(command: string, output: string): string | null {
+  if (!/\bcurl\b/.test(command || "")) return null;
+  const window = (output || "").slice(0, SCAN_CHARS);
+  if (!/<title>\s*(?:4\d\d|5\d\d)\b|<h1>\s*(?:4\d\d|5\d\d)\b|\b(?:4\d\d|5\d\d)\s+Not Found\b/.test(window)) {
+    return null;
+  }
+  return (
+    "curl 命令的输出里出现了 HTTP 错误页（404/5xx）——`curl -sL` 不带 `-f/--fail` 时，" +
+    "HTTP 错误会以退出码 0 保存成目标文件，不能用 success:true 判断下载成功。" +
+    "用 `curl -fL` 重下，或用 `file <目标文件>` 确认它是预期格式后再继续。"
+  );
+}
+
+/**
+ * 检测 `pkill -f <pattern>` 自杀式命令：pattern 的字面文本出现在命令行自身，
+ * `pkill -f` 会连执行该命令的 shell 一起匹配并杀死，结果是 `exitCode:null`
+ * + `SIGTERM`，模型完全看不出发生了什么（会话里连续 5 次栽在这上面）。
+ *
+ * 只针对 `-f`（整命令行匹配）；`pkill <进程名>` 按进程名匹配不受影响。
+ * 保守起见只在 pattern 是**包含 CJK 或非单词字符的裸串**时提示——
+ * `pkill -f python` 这类泛匹配也可能自杀，但给出提示同样有价值，
+ * 所以一律提示，措辞说明「可能」而非断言。
+ */
+export function detectPkillSelfMatch(command: string): string | null {
+  // 先抓 -f/-af/-ef 等带 f 的参数形式及其值（值可以是裸串或引号串）。
+  const re = /\bpkill\s+(?:-[A-Za-z0-9]+\s+)*-[A-Za-z0-9]*f[A-Za-z0-9]*\s+('([^']+)'|"([^"]+)"|(\S+))/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(command)) !== null) {
+    const pattern = m[2] ?? m[3] ?? m[4] ?? "";
+    if (!pattern) continue;
+    // 模式字面出现在命令里——pkill -f 匹配整条命令行，必然命中自己。
+    if (command.includes(pattern)) {
+      return (
+        `检测到 \`pkill -f ${pattern}\`：pattern 的字面文本出现在命令行自身，` +
+        `pkill -f 按完整命令行匹配会连当前 shell 一起杀掉（结果通常是 exitCode:null + SIGTERM）。` +
+        `请改用以下安全写法：① \`pgrep -f "<精确特征>"\` 先列出 PID，排除自身后逐个 kill；` +
+        `② \`pkill -x "<进程名>"\` 按精确进程名匹配；` +
+        `③ 用 \`process_manage\` 的 session_id 精确结束 shell_exec 启动的后台进程。`
+      );
+    }
+  }
+  return null;
+}
+
+/**
  * 统一入口：为一次 shell_exec 结果生成可选注解字段。
  *
  * 只返回需要追加的键；调用方用 `Object.assign` 合并，绝不覆盖既有字段。
@@ -385,6 +515,9 @@ export function shellResultAnnotations(
   signal?: string | null,
 ): { exit_code_meaning?: string; hint?: string; non_error_exit?: true } {
   const out: { exit_code_meaning?: string; hint?: string; non_error_exit?: true } = {};
+  // ★ curl 的 HTTP 错误页伪装成成功（exit 0）——优先于常规失败提示。
+  const curlError = annotateCurlHttpError(command, output);
+  if (curlError) out.hint = curlError;
   // ★ 信号名优先于退出码：被信号杀死时 code 为 null（本函数收到 -1 哨兵），
   //   `interpretSignalExit` 对 -1 一律返回 null（那是「退出码不可得」），
   //   只有 signal 名能给出真事实。

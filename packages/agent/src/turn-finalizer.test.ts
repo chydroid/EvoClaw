@@ -186,6 +186,26 @@ describe("enforceCompletionStatus", () => {
     expect(verdict.statusBlock).toContain("pnpm test");
   });
 
+  it("非实质失败（安全拦截/只读探索）不输出「需留意」（2026-12-17）", () => {
+    const verdict = enforceCompletionStatus(
+      "已按要求关闭并重新运行。",
+      makeToolStats({ successful: 9, failed: 2, materialFailed: 0 }),
+    );
+    expect(verdict.appended).toBe(true);
+    expect(verdict.statusBlock).not.toContain("需留意");
+    expect(verdict.statusBlock).not.toContain("2 次工具调用失败");
+  });
+
+  it("实质失败仍输出「需留意」并记录真实数量", () => {
+    const verdict = enforceCompletionStatus("任务已完成", makeToolStats({
+      failed: 2,
+      materialFailed: 1,
+      createdFiles: ["/tmp/a.txt"],
+    }));
+    expect(verdict.statusBlock).toContain("需留意");
+    expect(verdict.statusBlock).toContain("1 次工具调用失败");
+  });
+
   it("空洞完成标签识别：剥掉 Markdown 标题/表情/标点", () => {
     expect(isBareCompletionReply("## ✅ 任务已完成")).toBe(true);
     expect(isBareCompletionReply("done.")).toBe(true);
