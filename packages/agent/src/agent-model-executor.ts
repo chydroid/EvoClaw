@@ -5252,7 +5252,7 @@ export class AgentModelExecutor {
     void this.resumeDurableTask(task.id);
 
     const reply =
-      `⏳ 该任务工作量较大，我已保存检查点并将在后台继续完成（**不会再因超时失败**）。\n\n` +
+      `⏳ 为避免超时失败，我已保存检查点并在后台继续完成。\n\n` +
       `- 任务 ID：\`${task.id}\`\n` +
       `- 输入 \`/tasks\` 查看进度\n` +
       `- 输入 \`/resume\` 可立即在后台续跑\n` +

@@ -3952,7 +3952,20 @@ export class ProtocolAdapter {
           resumeChatPromise.catch(() => {}); // 防止 unhandledRejection
           // 不再设「失败式」硬超时：恢复出的长任务同样会存检查点续跑
           const result = await resumeChatPromise;
-          sendSSE("done", { reply: result.reply, tokensUsed: result.tokensUsed, duration: result.duration, sessionId, resumed: true });
+          // ★ 2026-12-18：resume 的终 done 此前不发 contextLimit/contextTokens，
+          //   前端收口时只写分子不写分母，恢复的会话分母停在「?」。与主
+          //   /api/chat 的 done 帧同口径下发，保证恢复路径也能闭环。
+          const resumeContextLimit = resolveContextLimit(result, agentExecutor, this.registry);
+          sendSSE("done", {
+            reply: result.reply,
+            tokensUsed: result.tokensUsed,
+            contextTokens: ("contextTokens" in result ? (result as Record<string, unknown>).contextTokens : 0) || 0,
+            contextTokensEstimated: ("contextTokensEstimated" in result ? (result as Record<string, unknown>).contextTokensEstimated : false) === true,
+            duration: result.duration,
+            sessionId,
+            contextLimit: resumeContextLimit,
+            resumed: true,
+          });
         } catch (chatErr) {
           // 仅在真正异常时提示；超时不再失败（进度已保存，可再次恢复）
           sendSSE("error", { message: String(chatErr) });

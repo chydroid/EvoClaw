@@ -21,6 +21,7 @@ import { buildInlineCompletionLine } from "./final-summary";
 import { applyRoundContent } from "./message-bubbles";
 import { mergeLiveReasoning, isNoiseProgressStep, tailText, pickThinkingSummary } from "./live-reasoning";
 import { isPinnedToBottom, shouldFollowOutput } from "./chat-scroll";
+import { positiveTokenCount } from "./context-usage";
 
 const estimateTokens = (text: string): number => {
   const cjkChars = (text.match(/[\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff\uac00-\ud7af]/g) || []).length;
@@ -1632,11 +1633,18 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
                     //   跨 chunk 被丢弃时（见上方 currentEvent 修复）还会被
                     //   错判为"数字从此消失"（不正确）。
                     //   流尾 done 仍是权威源：末值与实时值不一致时以 done 收口。
-                    const promptTokens = eventData.promptTokens as number | undefined;
-                    if (typeof promptTokens === "number" && promptTokens > 0) {
+                    const promptTokens = positiveTokenCount(eventData.promptTokens);
+                    if (promptTokens !== undefined) {
                       setContextUsed(promptTokens);
                       // 该通道上报的是 provider usage 真实值，非本地估算
                       setContextEstimated(false);
+                    }
+                    // ★ 2026-12-18 用户反馈：分母「?词元」在执行过程中长期不更新。
+                    //   agent 现在随 usage 事件提前下发 contextLimit（与终态
+                    //   done 同 resolver），前端收到即写入，不再只依赖流尾 done。
+                    const usageLimit = positiveTokenCount(eventData.contextLimit);
+                    if (usageLimit !== undefined) {
+                      setContextLimit(usageLimit);
                     }
                   } else if (currentEvent === "reasoning") {
                     // ── 模型推理原文（流式）──
@@ -1937,19 +1945,22 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
           // Context usage numerator: prefer contextTokens (prompt_tokens reported by the
           // last LLM call). Only fall back to tokensUsed / local estimation when the
           // backend could not report it at all.
-          if (typeof finalData.contextTokens === "number" && (finalData.contextTokens as number) > 0) {
-            setContextUsed(finalData.contextTokens as number);
+          const finalContextTokens = positiveTokenCount(finalData.contextTokens);
+          const finalTokensUsed = positiveTokenCount(finalData.tokensUsed);
+          if (finalContextTokens !== undefined) {
+            setContextUsed(finalContextTokens);
             // Whether the numerator itself is an estimate (provider did not report usage)
             setContextEstimated(finalData.contextTokensEstimated === true);
-          } else if (typeof finalData.tokensUsed === "number" && (finalData.tokensUsed as number) > 0) {
-            setContextUsed(finalData.tokensUsed as number);
+          } else if (finalTokensUsed !== undefined) {
+            setContextUsed(finalTokensUsed);
             setContextEstimated(true);
           } else {
             const allText = (currentMessagesRef.current || messages).map(m => m.content).join("") + text + ((finalData.reply as string) || "");
             setContextUsed(estimateTokens(allText));
           }
-          if (typeof finalData.contextLimit === "number") {
-            setContextLimit(finalData.contextLimit as number);
+          const finalContextLimit = positiveTokenCount(finalData.contextLimit);
+          if (finalContextLimit !== undefined) {
+            setContextLimit(finalContextLimit);
           }
         }
       } else if (res.ok) {
@@ -1991,14 +2002,16 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
           startDurablePolling(data.durableTaskId);
         }
 
-        if (typeof data.tokensUsed === "number" && data.tokensUsed > 0) {
-          setContextUsed(data.tokensUsed);
+        const nonStreamTokens = positiveTokenCount(data.tokensUsed);
+        if (nonStreamTokens !== undefined) {
+          setContextUsed(nonStreamTokens);
         } else {
           const allText = (currentMessagesRef.current || messages).map(m => m.content).join("") + text + (data.reply || "");
           setContextUsed(estimateTokens(allText));
         }
-        if (typeof data.contextLimit === "number" && data.contextLimit > 0) {
-          setContextLimit(data.contextLimit);
+        const nonStreamLimit = positiveTokenCount(data.contextLimit);
+        if (nonStreamLimit !== undefined) {
+          setContextLimit(nonStreamLimit);
         }
       } else {
         const errText = await res.text().catch(() => "");
@@ -3241,17 +3254,17 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
                           content.startsWith("## ❌ 任务未完成") ||
                           content.startsWith("## ❌ 任务失败");
                         const aborted = content.startsWith("⏹") || content.startsWith("## ⏹️ 任务已中止");
+                        // ★ 2026-12-18 用户诉求：绿色的「✅ 任务完成」横幅不再显示
+                        //   （正文本身已是收尾结论，横幅纯属冗余）。失败/中止的
+                        //   红/黄横幅保留——它们携带末态信号，不能一并抹掉。
+                        if (!failed && !aborted) return null;
                         const tone = failed
                           ? "var(--error, #f85149)"
-                          : aborted
-                            ? "var(--warning, #d29922)"
-                            : "var(--success, #3fb950)";
+                          : "var(--warning, #d29922)";
                         const bg = failed
                           ? "rgba(248,81,73,0.12)"
-                          : aborted
-                            ? "rgba(210,153,34,0.12)"
-                            : "rgba(63,185,80,0.12)";
-                        const label = failed ? "❌ 任务失败" : aborted ? "⏹️ 任务已中止" : "✅ 任务完成";
+                          : "rgba(210,153,34,0.12)";
+                        const label = failed ? "❌ 任务失败" : "⏹️ 任务已中止";
                         return (
                           <div
                             style={{

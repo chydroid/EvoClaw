@@ -7177,7 +7177,21 @@ if (deps.contextPruningManager && !prunerNoop) {
         //   本轮 summary/grace 等后续调用会带更大的 promptTokens，分子单调
         //   递增；有数据即发，不多发 0 值帧白白污染事件流。
         if (result.promptTokens > 0) {
-          onProgress?.({ type: "usage", detail: "上下文用量已更新", progress: 100, promptTokens: result.promptTokens });
+          // ★ 2026-12-18 用户反馈：分母经常显示 "?词元"。根因是 contextLimit
+          //   只在终态 done 帧下发，长任务执行期间（数十轮 LLM 调用）前端
+          //   拿不到分母。这里随 usage 事件一并下发窗口值——与下方终态
+          //   return 的 contextWindow 使用同一 resolver，保证前后数值一致。
+          const usageWindow = resolveContextWindow({
+            model: provider.model,
+            provider: provider.provider || provider.name,
+          });
+          onProgress?.({
+            type: "usage",
+            detail: "上下文用量已更新",
+            progress: 100,
+            promptTokens: result.promptTokens,
+            contextLimit: usageWindow.limit,
+          });
         }
 
         // ★ 2026-10-30 提升至 1.8M：与 action-intent 轮次上限配套。
