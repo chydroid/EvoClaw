@@ -9,6 +9,32 @@
 > 0.1.0 ~ 0.72.5 的早期记录沿用原 `History.md` 格式（`## vX.Y.Z`），0.79.0 起改用  
 > Keep a Changelog 格式（`## [X.Y.Z] - YYYY-MM-DD`）。
 
+## [0.93.3] - 2026-12-20
+
+**全面审计修复：shell/cron 失败判定族 + 发布脚本可靠性 + UI 三行进度布局**
+
+### 根因
+
+本轮针对执行与失败判定链路做了全族审计，核心是「把 Node `execFile` 的错误字段当成超时判据」这一族：Node 24 实测真超时 `timedOut` 为 undefined、`killed=true`，而旧判据要么只看 `timedOut`（cron monitor 真超时被判**成功**），要么只看 `signal==="SIGTERM"`（任意 SIGTERM 被误报为超时，根因完全错误）。同族下还发现：monitor 脚本退出 0 但有 stderr 被永久判失败、危险命令黑名单的引号/绝对解释器路径绕过、pkill 自杀守卫漏带值选项、GBK 乱码提示在最常见场景（exit 0）不触发、cmd.exe UNC 提示误报、`[CRON_FAILURE]` 终局失败却重新武装重试阶梯、WS-DUP 前缀剥除改写字符串字面量。
+
+### 改动
+
+- **cron 超时/失败判定单点真相（`exec-outcome.ts`）**：抽出 `isExecTimeout`（只认 `timedOut===true || killed===true`）与 `describeExecFailure`（stderr 优先、空则回退 `err.message`），`scheduler-tools` 与 `cron-monitor-source` 共用，消除误报与假成功。
+- **monitor 源成败判据**：非零退出/超时判失败，**退出 0 + 有 stderr 不再判失败**——此前任何会打 warning 的 monitor 源每 tick 永久失败、hash 永不更新。
+- **危险命令黑名单封堵**：引号包裹的 `$HOME`/`~`/根路径、以及 `curl | /bin/bash` 绝对解释器路径一律拦截，堵住既有绕过。
+- **pkill 自杀守卫**：改用 tokenizer 识别 `-f/--full`，跳过带值选项，补齐 `pkill -u "$(id -u)" -f ...` 等会自杀的写法。
+- **shell 提示修正**：GBK 乱码转码提示覆盖 exit 0；`annotateCmdExactCwd` 收紧为「显式 cmd.exe + UNC 报错签名 + 非零退出」，消除成功命令与 `python cmd.py` 误报；退出码 137 的「先查自己的 `kill -9`」提示接回统一入口。
+- **终局失败不重试**：`[CRON_FAILURE]` 前缀（首行锚定）显式否决 `isTransientRunError`，避免终局任务被后台重放。
+- **WS-DUP 前缀**：改为 quote-aware，引号内的字符串字面量不再被改写（`printf "data/workspace/x"` 不再被改成 `printf "x"`）。
+- **发布脚本（`release-prepare.mjs`）**：显式 `--version` 走 X.Y.Z 校验、缺值直接报错、原子写失败清理临时文件、CLI 提示改用 annotated tag。
+- **UI**：执行过程状态改为上中下三行布局；会话标题自动命名；修复上下文分母「?词元」与聊天上滚/跳到最新。
+
+### 验证
+
+- `pnpm build → pnpm typecheck → pnpm test` 全绿：9360 passed / 14 skipped（496 文件），0 失败。
+- 新增/扩展回归：execFile 超时语义 8 例、cron monitor 成败 2 例、危险黑名单与前缀剥除 5 例、pkill 守卫与 shell 提示 15 例、终局重试阶梯 1 例、发布脚本 3 例。
+- Node 24.21.0 实测确认超时字段语义；定向 109/109 全绿；改动文件 eslint 0 错误。
+
 ## [Unreleased]
 
 **Hermes 安全与可靠性对齐（第二轮）：shell 混淆绕过 / cron 失败判定 / 工具输出信任边界 / 流式脱敏**
