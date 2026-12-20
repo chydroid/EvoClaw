@@ -1261,7 +1261,13 @@ export class ScheduleManager {
 
     // ③（对标 hermes unreachable_retry）：调度触发（recurring）撞上瞬态网络失败 →
     // arm 5/15/30min 阶梯重试。manual extra_fire 不 arm（测试触发失败不该在后台反复重放）。
-    if (trigger === "scheduled" && !result.success && !cancel && isTransientRunError(result.error)) {
+    // ★ 2026-12-20 审计修复：[CRON_FAILURE] 是 agent/监控源**明示终局失败**的
+    //   前缀契约（见 cron-agent-verdict.ts），不得因证据文本里出现「fetch failed」
+    //   之类瞬态标记就重新武装阶梯——否则声明失败的任务反被后台重放 3 次，
+    //   与调用方注释「前缀保证 isTransientRunError 不 arm 阶梯」完全相反。
+    //   isTransientRunError 是无锚子串匹配，这里按首行锚定的标记显式否决。
+    const terminalFailure = /^\[CRON_FAILURE\]/m.test(result.error ?? "");
+    if (trigger === "scheduled" && !result.success && !cancel && !terminalFailure && isTransientRunError(result.error)) {
       this.armUnreachableRetry(task, result.error);
     }
 

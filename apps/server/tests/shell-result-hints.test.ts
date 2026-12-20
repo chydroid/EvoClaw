@@ -22,6 +22,7 @@ import {
   detectPkillSelfMatch,
   annotatePipelineFailure,
   annotateCurlHttpError,
+  annotateCmdExactCwd,
 } from "../src/tools/shell-result-hints";
 import { extractWriteTargets, ensureWriteTargetParents } from "../src/tools/shell-media-tools";
 
@@ -56,9 +57,13 @@ describe("interpretSignalName — Node close 回调的 signal 名", () => {
   // 子进程 code 是 null，模型只收到 {success:false, exitCode:null}，
   // 信号这条唯一事实完全丢失。signal 名必须独立接线。
 
-  it("SIGKILL 给出 OOM/显式 kill 的解释", () => {
-    expect(interpretSignalName("SIGKILL")).toContain("SIGKILL");
-    expect(interpretSignalName("SIGKILL")).toContain("OOM");
+  it("SIGKILL 解释把显式 kill 放在前面（2026-12-18 会话实证：11 次全是自身 pgrep|xargs kill -9，零 OOM）", () => {
+    const note = interpretSignalName("SIGKILL") || "";
+    expect(note).toContain("SIGKILL");
+    expect(note).toContain("kill -9");
+    expect(note).toContain("OOM");
+    // 「显式 kill」必须先于「内存耗尽」出现——模型读到的第一条归因才决定下一步。
+    expect(note.indexOf("kill -9")).toBeLessThan(note.indexOf("OOM"));
   });
 
   it("SIGTERM / SIGSEGV 有各自说明", () => {
@@ -302,7 +307,22 @@ describe("detectPkillSelfMatch — pkill -f 自杀守卫", () => {
       expect(hint).not.toBeNull();
       expect(hint).toContain("pkill -f");
       expect(hint).toContain("process_manage");
+      // ★ 2026-12-18：旧提示只有「排除自身后逐个 kill」的散文描述，模型
+      //   连续 11 次换 pkill -f 变体重试。必须给可直接复制的 pgrep+grep -v $$ 配方。
+      expect(hint).toContain("pgrep -f");
+      expect(hint).toContain("grep -v $$");
+      expect(hint).toContain("taskkill.exe");
     }
+  });
+
+  it("pkill -9 -f 同样被拦（会话实证的变体）", () => {
+    expect(detectPkillSelfMatch('pkill -9 -f "python.*中医" 2>&1; sleep 1')).not.toBeNull();
+  });
+
+  it("带值选项 / --full 长选项也拦（2026-12-20 审计：旧正则漏掉会自杀）", () => {
+    expect(detectPkillSelfMatch('pkill -u "$(id -u)" -f "ZZZSELFKILL123"; echo survived')).not.toBeNull();
+    expect(detectPkillSelfMatch('pkill --full 中医')).not.toBeNull();
+    expect(detectPkillSelfMatch('pkill -u chy -f 中医养生时钟')).not.toBeNull();
   });
 
   it("按进程名匹配 / pgrep / 模式不回显时不误报", () => {
@@ -310,6 +330,60 @@ describe("detectPkillSelfMatch — pkill -f 自杀守卫", () => {
     expect(detectPkillSelfMatch('pgrep -f "中医养生时钟" | xargs -r kill')).toBeNull();
     expect(detectPkillSelfMatch("kill 1234")).toBeNull();
     expect(detectPkillSelfMatch("ps aux | grep -v pkill")).toBeNull();
+  });
+});
+
+describe("GBK 输出被按 UTF-8 解码（2026-12-18 会话实证）", () => {
+  it("连续 U+FFFD → 提示转码而不是反复换命令重试", () => {
+    const h = annotateFailure("tasklist.exe /FI ...", 1, "错误: \uFFFD\uFFFD\uFFFD\uFFFD");
+    expect(h).toContain("GBK");
+    expect(h).toContain("iconv");
+  });
+
+  it("shellResultAnnotations 走同一条提示", () => {
+    const a = shellResultAnnotations("tasklist.exe", 1, "\uFFFD\uFFFD\uFFFD\uFFFD");
+    expect(a.hint).toContain("iconv");
+  });
+
+  it("exit 0 的 Windows 程序输出乱码也要提示（2026-12-20 审计：最常见场景）", () => {
+    const a = shellResultAnnotations("tasklist.exe /FI ...", 0, "错误: \uFFFD\uFFFD\uFFFD\uFFFD");
+    expect(a.hint).toContain("iconv");
+  });
+
+  it("正常错误文本不误报", () => {
+    expect(annotateFailure("echo hi", 1, "normal error") ?? "").not.toContain("GBK");
+  });
+});
+
+describe("annotateCmdExactCwd — WSL→cmd.exe 的 UNC 当前目录错误", () => {
+  // 2026-12-18 会话实证：6 次 cmd.exe /c 全部先被 UNC 当前目录拒绝，
+  // 模型误以为是命令写法问题，换了 6 种变体都白跑。
+  it("cmd.exe + UNC 报错 → 给出 cd /d 的确定性恢复写法", () => {
+    const hint = annotateCmdExactCwd(
+      'cmd.exe /c "cd /d C:\\Users\\CY && pythonw 中医养生时钟.py"',
+      "'\\\\wsl.localhost\\Ubuntu\\home\\chy\\EvoClaw\\data\\workspace'\n不是当前目录的路径。UNC 路径不支持。",
+    );
+    expect(hint).not.toBeNull();
+    expect(hint).toContain("cd /d");
+    // 与本条无关的另一族提示别混进来
+    expect(hint).not.toContain("taskkill");
+  });
+
+  it("非 cmd.exe 或没有 UNC 报错 → 不误报", () => {
+    expect(annotateCmdExactCwd('bash -c "echo hi"', "\\\\wsl.localhost\\Ubuntu")).toBeNull();
+    expect(annotateCmdExactCwd('cmd.exe /c "echo hi"', "hello")).toBeNull();
+  });
+
+  it("exit 0 成功命令 / 裸 python cmd.py 不得误报（2026-12-20 审计）", () => {
+    expect(annotateCmdExactCwd('cmd.exe /c dir \\\\wsl.localhost\\Ubuntu', " Volume in drive C \\\\wsl.localhost\\Ubuntu", 0)).toBeNull();
+    expect(annotateCmdExactCwd('python cmd.py', "\\\\wsl.localhost\\Ubuntu\\home\\chy", 1)).toBeNull();
+    expect(shellResultAnnotations('cmd.exe /c dir \\\\wsl.localhost\\Ubuntu', 0, "\\\\wsl.localhost\\Ubuntu").hint).toBeUndefined();
+  });
+
+  it("exit 137 的可操作提示必须到达统一入口（旧实现被 meaning 吞掉）", () => {
+    const a = shellResultAnnotations("somecmd", 137, "Killed");
+    expect(a.exit_code_meaning).toContain("SIGKILL");
+    expect(a.hint).toContain("kill -9");
   });
 });
 

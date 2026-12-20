@@ -18,6 +18,7 @@
 import { execFile } from "child_process";
 import { getWorkspaceDir, type ServiceRegistry } from "@evoclaw/core";
 import { isSchedulerCommandBlocked } from "./scheduler-shell-safety";
+import { isExecTimeout, describeExecFailure, type ExecFailureLike } from "./exec-outcome";
 
 /** hermes URL_TIMEOUT_SECONDS=30 */
 const MONITOR_URL_TIMEOUT_MS = 30_000;
@@ -74,18 +75,32 @@ async function runMonitorScript(taskId: string, script: string): Promise<Monitor
   // hermes 容器规则：源脚本与 shell handler 同 cwd 约束（workspace 内）
   const cwd = workspaceDir;
   try {
-    const { stdout, stderr, timedOut } = await new Promise<{ stdout: string; stderr: string; timedOut: boolean }>((resolve) => {
+    const { stdout, stderr, timedOut, exitedZero } = await new Promise<{ stdout: string; stderr: string; timedOut: boolean; exitedZero: boolean }>((resolve) => {
       execFile(
         shell,
         [process.platform === "win32" ? "/c" : "-c", script],
         { cwd, timeout: MONITOR_SCRIPT_TIMEOUT_MS, maxBuffer: MONITOR_SCRIPT_MAX_BUFFER },
         (err, so, se) => {
-          const isTimeout = !!(err && (err as NodeJS.ErrnoException & { timedOut?: boolean }).timedOut);
+          // ★ 2026-12-19 审计（假成功）：判超时**只能**看 `timedOut===true || killed===true`。
+          //   Node 24 实测：真超时 → timedOut=undefined, killed=true, signal=SIGTERM。
+          //   旧判据只看 `err.timedOut`，在 Node 24 上恒为 undefined → **真超时被判成功**
+          //   （`{ok:true, output:""}`）→ monitor 源失败被静默吞成「无变化」，
+          //   首跑还会把空输出写成基线 hash，之后真实变化也永远不再触发 agent。
+          //   判据单点真相见 exec-outcome.ts。
+          const execErr = err as ExecFailureLike | null;
+          const isTimeout = isExecTimeout(execErr);
+          // 退出码 0 时 Node 回调 err=null（即便 stderr 有内容）；用 err===null
+          // 记录「干净退出」，与 stderr 是否为空彻底解耦。
+          const exitedZero = err === null;
           if (err && !isTimeout) {
             // 非零退出 = 源失败（hermes source failure = ERROR, never a change）
-            resolve({ stdout: String(so ?? ""), stderr: String(se ?? err.message), timedOut: false });
+            // ★ 同批审计：非零退出时 `se` 是空串（非 nullish），`se ?? err.message` 会
+            //   把 err.message 丢掉 → 无 stderr 的失败（如 `exit 3`）stdout/stderr 双空，
+            //   下游 `stderr.trim()` 判空 → 同样被判成 `{ok:true}` 假成功。
+            //   describeExecFailure 保留真实 stderr 优先，err.message（含退出码/信号）兜底。
+            resolve({ stdout: String(so ?? ""), stderr: describeExecFailure(se, execErr), timedOut: false, exitedZero });
           } else {
-            resolve({ stdout: String(so ?? ""), stderr: String(se ?? ""), timedOut: isTimeout });
+            resolve({ stdout: String(so ?? ""), stderr: String(se ?? ""), timedOut: isTimeout, exitedZero });
           }
         }
       );
@@ -93,10 +108,15 @@ async function runMonitorScript(taskId: string, script: string): Promise<Monitor
     if (timedOut) {
       return { ok: false, error: `monitorScript timed out after ${MONITOR_SCRIPT_TIMEOUT_MS}ms (task "${taskId}")` };
     }
-    if (stderr.trim()) {
-      // shell 非零退出时 Node 会带 err；零退出但有 stderr 视为部分失败（输出仍可用但标注）
-      // hermes 语义：脚本 exit≠0 = failure。这里 stdout 有内容且 stderr 非空 → 仍判失败
-      // （脚本作者若只要 stderr 诊断，应自行 exit 0 且 stderr 留空——与 shell handler 一致）。
+    // ★ 2026-12-20 审计修复：判失败只认「非零退出 / 超时」，**不能**把「退出码 0
+    //   但有 stderr」当失败。实测：`echo warn >&2; printf 'v=1'` → err=null,
+    //   stdout="v=1", stderr="warn\n"。旧代码 `if (stderr.trim())` 把这次成功
+    //   判为 ok:false，任务被记终局失败、hash 永不更新，之后每 tick 同样失败
+    //   ——任何会往 stderr 打诊断信息（curl 进度、deprecation、python warning）
+    //   的 monitor 源会被永久废掉（静默、无日志、无重试）。
+    //   hermes 语义：脚本 exit ≠ 0 才算失败；要报错请自行 exit 非零。
+    //   stderr 仅作诊断，不参与成败判定（零退出即成功，输出仍可用）。
+    if (stderr.trim() && !exitedZero) {
       return { ok: false, error: `monitorScript failed (task "${taskId}"): ${stderr.trim().slice(0, 500)}` };
     }
     return { ok: true, output: stdout };

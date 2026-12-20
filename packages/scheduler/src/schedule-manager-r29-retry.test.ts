@@ -86,6 +86,25 @@ describe("R29 A4/A5：阶梯重试活定时器", () => {
     await m.stop();
   });
 
+  it("[CRON_FAILURE] + 瞬态证据文本 → 不得武装阶梯（2026-12-20 审计）", async () => {
+    makeTaskFile(tmpDir, [{}]);
+    const m = new ScheduleManager(registry, eventBus, { dataDir: tmpDir, failureNudgeThreshold: 0 });
+    await m.initialize();
+    m.start();
+    let calls = 0;
+    m.registerHandler("custom", async () => {
+      calls++;
+      // 终局失败声明，但证据里含 "fetch failed" 这个瞬态标记。
+      throw new Error("[CRON_FAILURE] Could not fetch the report: fetch failed");
+    });
+    const result = await m.triggerScheduled("retry-1");
+    expect(result.success).toBe(false);
+    expect(readTasks()[0].unreachableRetry).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(UNREACHABLE_RETRY_OFFSETS_MS[0] + 1000);
+    expect(calls).toBe(1); // 终局失败不重放
+    await m.stop();
+  });
+
   it("stop() 清除阶梯 timer：停机后推进时间不重跑", async () => {
     makeTaskFile(tmpDir, [{}]);
     const m = new ScheduleManager(registry, eventBus, { dataDir: tmpDir, failureNudgeThreshold: 0 });

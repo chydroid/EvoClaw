@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { bumpPatch, validateChangelog, prepare, atomicWrite } from "./release-prepare.mjs";
+import { bumpPatch, assertValidVersion, validateChangelog, prepare, atomicWrite } from "./release-prepare.mjs";
 
 describe("release-prepare（P3-6 发布流水线本地阶段）", () => {
   let tmp: string;
@@ -99,6 +99,20 @@ describe("release-prepare（P3-6 发布流水线本地阶段）", () => {
       expect(r.ok).toBe(true);
       expect(r.target).toBe("0.93.0");
     });
+
+    it("显式版本格式非法必须拒绝（v 前缀 / 预发布 / 空值）", () => {
+      writeFixture("0.92.1", valid("0.93.0", "2026-10-14"));
+      for (const bad of ["v0.93.3", "0.93.3-beta.1", "", null, "--dry-run"]) {
+        expect(() => prepare({ cwd: tmp, version: bad as unknown as string, today: "2026-10-14" })).toThrow(/版本号格式非法/);
+      }
+      const pkg = JSON.parse(fs.readFileSync(path.join(tmp, "package.json"), "utf-8"));
+      expect(pkg.version).toBe("0.92.1");
+    });
+
+    it("assertValidVersion 只接受严格 X.Y.Z", () => {
+      expect(assertValidVersion("0.93.3")).toBe("0.93.3");
+      expect(() => assertValidVersion("v0.93.3")).toThrow();
+    });
   });
 
   describe("atomicWrite", () => {
@@ -109,6 +123,15 @@ describe("release-prepare（P3-6 发布流水线本地阶段）", () => {
       expect(fs.readFileSync(f, "utf-8")).toBe('{"a":2}');
       const leftovers = fs.readdirSync(tmp).filter((n) => n.endsWith(".tmp"));
       expect(leftovers).toEqual([]);
+    });
+
+    it("写入失败时清理临时文件（不再残留 package.json.<pid>.tmp）", () => {
+      // 让 rename 失败（目标是已存在的目录 → EISDIR/ENOTEMPTY），
+      // 验证临时文件被清理而不是留在仓库里。
+      const dir = path.join(tmp, "target-dir");
+      fs.mkdirSync(dir);
+      expect(() => atomicWrite(dir, '{"a":1}')).toThrow();
+      expect(fs.readdirSync(tmp).filter((n) => n.endsWith(".tmp"))).toEqual([]);
     });
   });
 });

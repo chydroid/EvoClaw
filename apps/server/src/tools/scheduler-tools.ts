@@ -24,6 +24,45 @@ import {
 } from "./cron-agent-verdict";
 import { runMonitorSource } from "./cron-monitor-source";
 import { isSchedulerCommandBlocked } from "./scheduler-shell-safety";
+import { isExecTimeout, describeExecFailure, type ExecFailureLike } from "./exec-outcome";
+
+/**
+ * 只在引号外剥掉 `data/workspace/` 前缀（WS-DUP）。
+ *
+ * 引号内的字符串是数据（printf 的字面量、grep 的模式、python -c 的源码），
+ * 剥掉会静默改变语义；引号外的路径参数才是要折叠的 workspace 别名。
+ */
+export function stripWorkspacePrefixOutsideQuotes(command: string): string {
+  let quote: "'" | '"' | "`" | null = null;
+  let out = "";
+  let i = 0;
+  const prefix = /data[\\/]workspace[\\/]/iy;
+  while (i < command.length) {
+    const ch = command[i];
+    if (quote) {
+      out += ch;
+      if (ch === quote && command[i - 1] !== "\\") quote = null;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    prefix.lastIndex = i;
+    const m = prefix.exec(command);
+    if (m && (i === 0 || !/[\w/.]/.test(command[i - 1]))) {
+      // 剥前缀，但保留整 token 的其余部分（循环继续处理下一个字符）。
+      i += m[0].length;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
 
 /**
  * Scheduler 复合工具 — 原 scheduler_create/list/update/delete/execute/history 六个工具
@@ -284,11 +323,13 @@ export function registerSchedulerTools(
     // 期望位置，与 shell_exec 的 WS-DUP 前缀剥除对齐：cwd 即 workspace 时
     // 先剥掉 "data/workspace/" 前缀。
     let command = config.command;
-    // ★ 2026-11-06 收紧：仅当 workspace 底名为 workspace 时才执行 WS-DUP 剥除。
-    //   否则运行时把 workspace 切换到 repo 根后，命令中的 "data/workspace/x"
-    //   是真实存在的 repo 相对路径，剥掉会 ENOENT。
+    // ★ 2026-12-20 审计修复：旧实现把整条命令当纯文本用正则替换，连引号里的
+    //   字符串字面量也改——实测 `printf "data/workspace/x"` 被改成 `printf "x"`，
+    //   `grep -r "data/workspace/" .` 被改成 `grep -r "" .`（匹配所有行）。
+    //   改为 quote-aware：只在**未被引号包围**的 token 里剥前缀（重定向/路径参数
+    //   通常不引号；带引号的字面量是数据，绝不改）。
     if (cwd === workspaceDir && path.basename(workspaceDir).toLowerCase() === "workspace") {
-      const stripped = command.replace(/(?<![:\w/.])data[\\/]workspace[\\/](?=\S)/g, "");
+      const stripped = stripWorkspacePrefixOutsideQuotes(command);
       if (stripped !== command) {
         process.stdout.write(`[scheduler] Stripped workspace-relative prefix in task "${task.name}": ${command}\n`);
         command = stripped;
@@ -298,11 +339,23 @@ export function registerSchedulerTools(
       const { stdout, stderr, timedOut, failed, error } = await new Promise<{ stdout: string; stderr: string; timedOut: boolean; failed: boolean; error?: string }>((resolve) => {
         execFile(shell, [process.platform === "win32" ? "/c" : "-c", command], { cwd, timeout, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
           // 超时时 Node 仍会回传已收集的 stdout/stderr，不丢弃。
-          // Node 24 实测 execFile 超时回调里 timedOut 可能为 undefined，但 killed=true / signal=SIGTERM。
-          const execErr = err as (import("child_process").ExecException & { timedOut?: boolean }) | null;
-          const isTimeout = !!execErr && (execErr.timedOut === true || execErr.killed === true || execErr.signal === "SIGTERM");
+          // ★ 2026-12-19 审计：判超时**只能**看 `timedOut===true || killed===true`。
+          //   Node 24 实测：真超时 → timedOut=undefined, killed=true, signal=SIGTERM；
+          //   命令自杀 SIGTERM → timedOut=undefined, killed=false, signal=SIGTERM。
+          //   `signal==="SIGTERM"` 两种场景全中，无法区分——旧判据把后者误报成超时
+          //   （shell_timeout 事件 +「timed out after 60000ms」误导）。
+          //   外部 .kill() 与超时都置 killed=true（Node 字段限制，不可再细分）；
+          //   判据单点真相见 exec-outcome.ts。
+          const execErr = err as ExecFailureLike | null;
+          const isTimeout = isExecTimeout(execErr);
           if (err && !isTimeout) {
-            resolve({ stdout: String(stdout), stderr: String(stderr || err.message), timedOut: false, failed: true, error: err.message });
+            resolve({
+              stdout: String(stdout),
+              stderr: describeExecFailure(stderr, execErr),
+              timedOut: false,
+              failed: true,
+              error: execErr?.message ?? "Shell command failed",
+            });
           } else {
             resolve({ stdout: String(stdout), stderr: String(stderr), timedOut: isTimeout, failed: false });
           }

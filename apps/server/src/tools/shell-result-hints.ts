@@ -44,7 +44,10 @@ const SIGNAL_EXIT_NOTES: Record<number, string> = {
   6: "SIGABRT（abort——断言失败、运行时致命错误或 glibc abort）",
   7: "SIGBUS（总线错误——越界/未映射内存访问）",
   8: "SIGFPE（致命算术错误，如整数除零）",
-  9: "SIGKILL——常见于内核 OOM killer 内存耗尽，或显式 kill -9",
+  // ★ 2026-12-18 会话实证：11 条 exitCode:null + SIGKILL 全是命令自身的
+  //   `pgrep -f … | xargs kill -9` 误杀执行 shell，没有一条是 OOM。
+  //   旧措辞把「内存耗尽」放在首位，模型据此去查 dmesg 而不是修自己的命令。
+  9: "SIGKILL——被强制终止；常见原因是显式 kill -9（含命令误杀自身 shell），也可能是内核 OOM killer 内存耗尽",
   11: "SIGSEGV（段错误——程序崩溃）",
   13: "SIGPIPE（写入已关闭的管道——如输出管道对端已退出）",
   15: "SIGTERM（被终止——kill/超时或关闭请求）",
@@ -259,7 +262,7 @@ const EXIT_CODE_HINTS: Record<number, string> = {
   124: "退出码 124：命令命中了超时。提高 timeout 参数（上限 1200s），或改用后台任务。",
   126: "退出码 126：文件存在但不可执行——`chmod +x` 它，或用解释器调用（如 `bash script.sh`）。",
   127: "退出码 127：命令未找到（PATH 上没有该程序）。先用 `which <cmd>` 确认，再安装或改用绝对路径。",
-  137: "退出码 137：进程被 SIGKILL——通常是内存耗尽或被外部击杀。先降内存占用或看 `dmesg | tail` 再重试。",
+  137: "退出码 137：进程被 SIGKILL——可能是显式 kill -9 / 外部击杀，也可能是内存耗尽。先确认命令里有没有 kill -9（含 pkill/xargs kill），再看 `dmesg | tail`。",
 };
 
 /** `command not found` 的高频特例：发行版只装 python3/pip3。 */
@@ -279,6 +282,12 @@ interface OutputHint {
   re: RegExp;
   hint: (m: RegExpExecArray) => string;
 }
+
+/** GBK 被按 UTF-8 解码的转码提示（输出层问题，exit 0 也要给）。 */
+const GBK_TRANSCODE_HINT =
+  "输出里连续出现 U+FFFD 替换字符：这是 Windows 程序输出的 GBK(936) 中文被按 UTF-8 解码所致，" +
+  "不是命令本身的错误。把输出重定向到文件后用 " +
+  "`iconv -f GB18030 -t UTF-8 out.txt` 转码再读，或在 Windows 侧先 `chcp 65001`。";
 
 /** 按生产出现频率排序；首个匹配即返回。 */
 const OUTPUT_HINTS: OutputHint[] = [
@@ -337,6 +346,14 @@ const OUTPUT_HINTS: OutputHint[] = [
       "权限不足。用 `ls -la` 检查目标路径的属主/模式；优先写到用户可写位置。" +
       "只有任务确实需要时才提权。",
   },
+  {
+    // ★ 2026-12-18：WSL 里调 Windows 程序（tasklist.exe/powershell.exe/
+    //   python.exe）时，Windows 默认用 GBK(936) 输出中文，而 shell_exec 按
+    //   UTF-8 解码 → 每个汉字变成 2 个 U+FFFD。会话实证有 14 个字符被腐蚀。
+    //   错误文本看不懂，模型只能反复换命令重试。提示它把输出写文件后转码。
+    re: /\uFFFD{2,}/,
+    hint: () => GBK_TRANSCODE_HINT,
+  },
 ];
 
 /**
@@ -344,8 +361,14 @@ const OUTPUT_HINTS: OutputHint[] = [
  * 先按输出模式匹配（更具体），再退到通用退出码提示。
  */
 export function annotateFailure(command: string, exitCode: number, output: string): string | null {
-  if (exitCode === 0) return null;
   const window = (output || "").slice(0, SCAN_CHARS);
+  // ★ 2026-12-20：GBK 被按 UTF-8 解码是**输出层**的损坏，与退出码无关——
+  //   tasklist.exe 等 Windows 程序常以 exit 0 输出乱码。旧实现 `if(exitCode===0)
+  //   return null` 让最常见的情况拿不到转码提示，模型只能反复换命令重试。
+  //   把这一条输出模式匹配提到退出码判断之前；对 exit 0 只给输出层提示，
+  //   不给失败提示（其它 OUTPUT_HINTS 仍只在失败时给）。
+  if (/\uFFFD{2,}/.test(window)) return GBK_TRANSCODE_HINT;
+  if (exitCode === 0) return null;
   if (window) {
     for (const { re, hint } of OUTPUT_HINTS) {
       const m = re.exec(window);
@@ -451,6 +474,31 @@ export function annotatePipelineFailure(
 }
 
 /**
+ * WSL 下 shell_exec 的默认 cwd 是 `/home/...`，Windows 侧看到的是 UNC 路径
+ * `\\wsl.localhost\Ubuntu\home\...`。cmd.exe 不能把 UNC 当当前目录，
+ * 于是任何 `cmd.exe /c ...` 都先报「UN 路径不受支持」，退出码 1——
+ * 根因与命令本身无关。会话实证：同一任务连续 6 次栽在这里。
+ *
+ * 只在命令确实调用 cmd.exe 且输出含 UNC 当前目录报错时提示，避免误报。
+ */
+export function annotateCmdExactCwd(command: string, output: string, exitCode?: number): string | null {
+  // ★ 2026-12-20：旧版 `\bcmd\b` 会匹配 `python cmd.py` / `echo cmd`，
+  //   只看 `wsl.localhost` 子串会把「成功列出 UNC 路径」也判成失败——
+  //   实测 `cmd.exe /c dir \\wsl.localhost\...` exit 0 也误报。
+  //   收紧为：显式 cmd.exe 调用 + 明确的 UNC-cwd 报错签名 + 非零退出。
+  if (!/\bcmd\.exe\b/i.test(command || "")) return null;
+  if (exitCode !== undefined && exitCode === 0) return null;
+  const window = (output || "").slice(0, SCAN_CHARS);
+  if (!/(?:UNC\s*(?:路径|path).{0,20}(?:当前目录|current\s*directory)|不是当前目录的路径|UNC\s*path.*not\s*current\s*directory|当前目录.*UNC|current\s*directory.*UNC)/i.test(window)) return null;
+  return (
+    "cmd.exe 拒绝了 WSL 工作区路径（UNC 不能作为 cmd 的当前目录），与命令本身无关。" +
+    "在命令开头加 `cd /d C:\\` 切到任意本地盘符再执行，例如 " +
+    "'cmd.exe /c \"cd /d C:\\\\ && <你的命令>\"'；或用 `/mnt/c/.../cmd.exe` 的绝对路径调用，" +
+    "并把要访问的 Windows 文件写成 C:\\... 本地路径而非 /mnt/... 路径。"
+  );
+}
+
+/**
  * `curl -sL URL -o file` 不带 `-f` 时，HTTP 404/500 的错误页会以 exit 0 保存成
  * 目标文件（会话实证：280 字节的 404 HTML 存成 python3-tk.deb，模型据此继续
  * dpkg-deb，白烧十几轮）。curl 的退出码 22 只在 `-f/--fail` 时才给出。
@@ -482,21 +530,39 @@ export function annotateCurlHttpError(command: string, output: string): string |
  * 所以一律提示，措辞说明「可能」而非断言。
  */
 export function detectPkillSelfMatch(command: string): string | null {
-  // 先抓 -f/-af/-ef 等带 f 的参数形式及其值（值可以是裸串或引号串）。
-  const re = /\bpkill\s+(?:-[A-Za-z0-9]+\s+)*-[A-Za-z0-9]*f[A-Za-z0-9]*\s+('([^']+)'|"([^"]+)"|(\S+))/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(command)) !== null) {
-    const pattern = m[2] ?? m[3] ?? m[4] ?? "";
-    if (!pattern) continue;
-    // 模式字面出现在命令里——pkill -f 匹配整条命令行，必然命中自己。
-    if (command.includes(pattern)) {
-      return (
-        `检测到 \`pkill -f ${pattern}\`：pattern 的字面文本出现在命令行自身，` +
-        `pkill -f 按完整命令行匹配会连当前 shell 一起杀掉（结果通常是 exitCode:null + SIGTERM）。` +
-        `请改用以下安全写法：① \`pgrep -f "<精确特征>"\` 先列出 PID，排除自身后逐个 kill；` +
-        `② \`pkill -x "<进程名>"\` 按精确进程名匹配；` +
-        `③ 用 \`process_manage\` 的 session_id 精确结束 shell_exec 启动的后台进程。`
-      );
+  // ★ 2026-12-20：旧正则 `(?:-[A-Za-z0-9]+\s+)*-...f...` 只允许裸标志，
+  //   漏掉带值的选项（`pkill -u "$(id -u)" -f ...`）和长选项 `--full`。
+  //   实测 `pkill -u "$(id -u)" -f "ZZZSELFKILL123"` 会自杀但守卫返回 null。
+  //   新做法：用 tokenizer 找 pkill 调用里的 -f/--full 及其取值，
+  //   跳过已知带值选项（-u/-U/-g/-G/-P/-t/-F/-s/-o/-n）的参数。
+  const tokens = command.match(/[^\s"']+|"[^"]*"|'[^']*'/g) ?? [];
+  // pkill 的 -f/--full 是布尔标志；-F 才是带值选项。必须大小写敏感，
+  // 否则 /i 下 -f 命中 -F，导致真正的 -f 被当成带值选项跳过（回归实测）。
+  const VALUE_OPTIONS = /^-(?:u|U|g|G|P|t|F|s|o|n)$/;
+  const FULL_FLAG = /^-{1,2}(?:[A-Za-z0-9]*f[A-Za-z0-9]*|full)$/i;
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].toLowerCase() !== "pkill") continue;
+    let j = i + 1;
+    while (j < tokens.length) {
+      const tok = tokens[j];
+      if (tok === "&&" || tok === "||" || tok === ";" || tok === "|") break;
+      if (VALUE_OPTIONS.test(tok)) { j += 2; continue; } // 跳过选项 + 其值
+      if (FULL_FLAG.test(tok)) {
+        const pattern = tokens[j + 1]?.replace(/^["']|["']$/g, "") ?? "";
+        if (pattern && command.includes(pattern)) {
+          return (
+            `检测到 \`pkill -f ${pattern}\`：pattern 的字面文本出现在命令行自身，` +
+            `pkill -f 按完整命令行匹配会连当前 shell 一起杀掉（结果通常是 exitCode:null + SIGTERM）。` +
+            `请改用以下安全写法（不要再用任何形式的 pkill -f）：` +
+            `① \`for pid in $(pgrep -f "<精确特征>" | grep -v $$); do kill "$pid"; done\`——` +
+            `\`grep -v $$\` 排除当前 shell；PID 由 shell 展开为数字，不要写成字面字符串 '$$'；` +
+            `② \`pkill -x "<进程名>"\` 按精确进程名匹配（不支持正则，但绝不误伤自身）；` +
+            `③ 用 \`process_manage\` 的 session_id 精确结束 shell_exec 启动的后台进程（最可靠）。` +
+            `Windows 进程改用 \`tasklist.exe /fi ...\` 查 PID 后 \`taskkill.exe /PID <pid>\`。`
+          );
+        }
+      }
+      j++;
     }
   }
   return null;
@@ -515,6 +581,9 @@ export function shellResultAnnotations(
   signal?: string | null,
 ): { exit_code_meaning?: string; hint?: string; non_error_exit?: true } {
   const out: { exit_code_meaning?: string; hint?: string; non_error_exit?: true } = {};
+  // ★ WSL→cmd.exe 的 UNC 当前目录错误优先于通用提示（根因不在命令本身）。
+  const cmdCwdError = annotateCmdExactCwd(command, output, exitCode);
+  if (cmdCwdError) out.hint = cmdCwdError;
   // ★ curl 的 HTTP 错误页伪装成成功（exit 0）——优先于常规失败提示。
   const curlError = annotateCurlHttpError(command, output);
   if (curlError) out.hint = curlError;
@@ -530,11 +599,20 @@ export function shellResultAnnotations(
   if (exitCode === 0) {
     const masked = annotateMaskedSuccess(command, output);
     if (masked) out.hint = masked;
-  } else if (!meaning) {
-    // hermes 语义：已有 exit_code_meaning（信息性码）时不再给失败提示，
-    // 避免「没有匹配」和「命令失败」两种信号同时出现把模型搞糊涂。
-    const hint = annotateFailure(command, exitCode, output);
-    if (hint) out.hint = hint;
+    // ★ 2026-12-20：GBK 乱码是输出层问题，exit 0 的 Windows 程序同样会中招。
+    //   原先只在非零分支调 annotateFailure，最常见的情况反而拿不到转码提示。
+    const gbk = annotateFailure(command, exitCode, output);
+    if (gbk) out.hint = gbk;
+  } else {
+    // ★ 2026-12-20：信号退出（137=SIGKILL 等）的 exit_code_meaning 更精确，
+    //   但「先查自己的 kill -9」这条可操作提示同样必须给模型——旧实现
+    //   `!meaning` 把它整条吞掉，改过的 137 文案在统一入口里是死代码。
+    if (cmdCwdError) {
+      // UNC cwd 提示已写入 out.hint，不覆盖。
+    } else {
+      const hint = annotateFailure(command, exitCode, output);
+      if (hint && !out.hint) out.hint = hint;
+    }
   }
   return out;
 }

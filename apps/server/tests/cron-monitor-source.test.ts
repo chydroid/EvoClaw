@@ -16,6 +16,22 @@ describe("cron-monitor-source：runMonitorSource", () => {
     expect(out.error).toContain("blocked by safety filter");
   });
 
+  it("monitorScript 退出 0 但 stderr 有诊断 → ok=true（2026-12-20 审计：不得永久失败）", async () => {
+    const reg = new ServiceRegistry();
+    // 实测 echo warn >&2 时 Node err=null、stderr="warn\n"；旧实现据此判 ok:false，
+    // 导致任何带 warning 的 monitor 源每 tick 失败、hash 永不更新。
+    const out = await runMonitorSource("t7", { monitorScript: "echo warn >&2; printf 'v=1'" }, reg);
+    expect(out.ok).toBe(true);
+    expect(out.output).toBe("v=1");
+  });
+
+  it("monitorScript 非零退出即使 stdout 有内容 → ok=false", async () => {
+    const reg = new ServiceRegistry();
+    const out = await runMonitorSource("t8", { monitorScript: "printf 'v=1'; exit 3" }, reg);
+    expect(out.ok).toBe(false);
+    expect(out.error).toContain("monitorScript failed");
+  });
+
   it("monitorUrl：ssrfProtection 未注册 → fail-closed 拒绝", async () => {
     const reg = new ServiceRegistry();
     const out = await runMonitorSource("t2", { monitorUrl: "http://127.0.0.1:9/x" }, reg);

@@ -1192,7 +1192,13 @@ export function registerShellMediaTools(
               output: stdout.slice(0, MAX_CAPTURE_CHARS),
               partialOutput: partial,
               error: `命令执行超时 (${timeoutSec}秒)，已运行约 ${progressSeconds} 秒。部分输出已保留。`,
-              resumeHint: "任务超时但进度已保存。你可以使用相同的命令继续执行，脚本会自动从检查点恢复。",
+              // ★ 2026-12-18：旧文案断言「进度已保存、会自动从检查点恢复」——
+              //   shell_exec 超时只杀进程树，既不落盘检查点也不恢复脚本状态。
+              //   会话实证：模型信以为真，反复用相同 find / 命令重试，白烧 14×120s。
+              resumeHint:
+                "命令已被终止（整棵进程树）。shell_exec 不会保存脚本检查点，原样重跑不会自动续接。" +
+                "先按上面 partialOutput 判断已完成到哪一步；全盘 find 之类的扫描改用缩小范围 + maxdepth，" +
+                "或用 background=true 启动长任务后通过 process_manage poll/log 查看进度。",
               command,
             });
           }

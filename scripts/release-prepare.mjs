@@ -13,7 +13,8 @@
  *   node scripts/release-prepare.mjs --dry-run  # 只校验，不写
  *   node scripts/release-prepare.mjs --version 0.93.0   # 显式版本（minor/major）
  */
-import { readFileSync, writeFileSync, existsSync, renameSync, fsyncSync, openSync, closeSync, mkdirSync } from "node:fs";
+import * as fs from "node:fs";
+const { readFileSync, writeFileSync, existsSync, renameSync, fsyncSync, openSync, closeSync, mkdirSync } = fs;
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -24,6 +25,14 @@ export function bumpPatch(version) {
   const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
   if (!m) throw new Error(`版本号格式非法：${version}`);
   return `${m[1]}.${m[2]}.${Number(m[3]) + 1}`;
+}
+
+/** 校验显式版本号：与 bumpPatch 同一套 X.Y.Z 规则（禁止 v 前缀/预发布/空值）。 */
+export function assertValidVersion(version) {
+  if (typeof version !== "string" || !/^\d+\.\d+\.\d+$/.test(version)) {
+    throw new Error(`版本号格式非法：${String(version)}（仅接受 X.Y.Z）`);
+  }
+  return version;
 }
 
 /**
@@ -64,12 +73,21 @@ export function atomicWrite(filePath, content) {
   const tmp = `${filePath}.${process.pid}.tmp`;
   const fd = openSync(tmp, "w");
   try {
-    writeFileSync(fd, content);
-    fsyncSync(fd);
-  } finally {
+    try {
+      writeFileSync(fd, content);
+      fsyncSync(fd);
+    } catch (err) {
+      // 失败时不能留下 `package.json.<pid>.tmp`——下次同 pid 会复用同一路径，
+      // 且仓库里残留半成品文件（审计发现）。
+      try { closeSync(fd); } catch { /* 已关闭 */ }
+      throw err;
+    }
     closeSync(fd);
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* 可能已被 rename 或不存在 */ }
+    throw err;
   }
-  renameSync(tmp, filePath);
 }
 
 /**
@@ -85,7 +103,10 @@ export function prepare(opts = {}) {
 
   const pkg = JSON.parse(readFileSync(pkgPath, "utf-8"));
   const current = pkg.version;
-  const target = opts.version ?? bumpPatch(current);
+  // ★ 审计修复：显式版本必须走与 bumpPatch 相同的 X.Y.Z 校验，否则
+  //   `--version v0.93.3` 会把非法 semver 写进 package.json，并去找不存在的
+  //   `## [v0.93.3]` changelog 头条。
+  const target = opts.version !== undefined ? assertValidVersion(opts.version) : bumpPatch(current);
   if (target === current && !opts.version) throw new Error("版本号未变化");
 
   const today = opts.today ?? new Date().toISOString().slice(0, 10);
@@ -112,6 +133,12 @@ if (invokedDirectly) {
   const args = process.argv.slice(2);
   const dryRun = args.includes("--dry-run");
   const vi = args.indexOf("--version");
+  // ★ 审计修复：缺值时 `--version --dry-run` 会把 "--dry-run" 当版本号——
+  //   明确报错，不再产生误导性的「缺少条目头 ## [--dry-run]」。
+  if (vi !== -1 && (vi + 1 >= args.length || args[vi + 1].startsWith("--"))) {
+    console.error("✗ --version 缺少取值（应为 X.Y.Z）");
+    process.exit(1);
+  }
   const explicit = vi !== -1 ? args[vi + 1] : undefined;
   try {
     const r = prepare({ dryRun, version: explicit });
@@ -121,7 +148,8 @@ if (invokedDirectly) {
       process.exit(1);
     }
     console.log(`✓ ${r.current} → ${r.target}${r.written ? "（package.json 已原子写入）" : "（dry-run，未写入）"}`);
-    console.log(`下一步：git add package.json CHANGELOG.md && git commit -m "release: v${r.target}" && git tag v${r.target}`);
+    // 与最新发布 v0.93.2 一致：annotated tag（release workflow 对两类 tag 触发相同）
+    console.log(`下一步：git add package.json CHANGELOG.md && git commit -m "release: v${r.target}" && git tag -a v${r.target} -m "EvoClaw v${r.target}"`);
   } catch (err) {
     console.error(`✗ ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
