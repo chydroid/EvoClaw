@@ -537,7 +537,13 @@ export class ScheduleManager {
     const wasEnabled = task.enabled;
     const cronChanged = updates.cronExpression && updates.cronExpression !== task.cronExpression;
 
-    if (updates.cronExpression !== undefined) {
+    // ★ S1（2026-12-21 审计）：runAt 与周期互斥、以 runAt 为准（同 createTask 语义：
+    //   cronExpression 存 ""）。此前 updateTask 写入 runAt 后 cronExpression 仍在，
+    //   isOneShot 判 false → startTask 用 cron 重算 nextRun，runAt 被**静默丢弃**、
+    //   一次性时刻永不触发。现：给 runAt 即转一次性——cronExpression 清空
+    //   （含本次更新带的），cron 校验仅在未给 runAt 时执行。
+    const runAtProvided = updates.runAt !== undefined && updates.runAt !== "";
+    if (updates.cronExpression !== undefined && !runAtProvided) {
       if (!cron.validate(updates.cronExpression)) {
         throw new Error(`Invalid cron expression: ${updates.cronExpression}`);
       }
@@ -586,12 +592,26 @@ export class ScheduleManager {
     // R23A：runAt 以钉死的绝对时刻覆盖 raw naive 串（与 createTask 落盘形态一致）
     if (pinnedUpdateRunAt !== undefined) {
       safeUpdates.runAt = pinnedUpdateRunAt;
+      // ★ S1：runAt 生效即转一次性——cronExpression 清空（同 createTask 落盘形态，
+      //   防 startTask 用旧 cron 重算 nextRun 把 runAt 静默丢弃）
+      safeUpdates.cronExpression = "";
+      task.cronExpression = "";
     }
     // R24S/S4：runAt 清空（转回周期任务）——safeUpdates 里的 runAt: "" 必须删掉，
     // 否则 Object.assign 会把它写回 task（runAt 残留会让「重新启用」经 armOneShot
     // 以 delay=0 立即重放已完成任务，S3 族），改直接删 task.runAt 键。
     if (clearRunAt) {
       delete safeUpdates.runAt;
+      delete task.runAt;
+      task.nextRun = undefined;
+    }
+    // ★ 2026-12-22 审计修复 S1 补全：互斥必须双向生效。此前仅处理「给
+    // runAt → 清 cron」，反向（给 cron → 清 runAt）缺失：一次性任务
+    // `updateTask({ cronExpression })` 后 runAt 仍残留，任务记录/落盘
+    // 形态自相矛盾（runAt 永不触发却保留），下游按 runAt 判一次性会
+    // 得到错误语义。cron 生效即转周期——runAt 与 nextRun 清空，与
+    // pinnedUpdateRunAt 分支对称。
+    if (cronChanged && !runAtProvided && task.runAt) {
       delete task.runAt;
       task.nextRun = undefined;
     }

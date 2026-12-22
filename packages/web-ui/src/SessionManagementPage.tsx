@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
   Card, PageHeader, Loading, ErrorBanner, Section,
   PrimaryButton, SecondaryButton, Toggle, StatsGrid, showToast,
@@ -198,6 +198,12 @@ export default function SessionManagementPage() {
   const [maxMessagesPerSession, setMaxMessagesPerSession] = useState(1000);
   const [enabled, setEnabled] = useState(true);
 
+  // ★ U16（2026-12-21 审计）：记录策略表单是否有未保存修改。
+  // 30s 轮询（fetchData）此前无条件用服务端数据覆盖表单字段，
+  // 用户正在编辑的内容会被下一次轮询冲掉。有本地修改时跳过表单字段同步，
+  // 保存成功后清除标记，轮询恢复同步。
+  const policyDirtyRef = useRef(false);
+
   const [stats, setStats] = useState<RetentionStats>({
     totalSessions: 0,
     expiredSessions: 0,
@@ -225,11 +231,14 @@ export default function SessionManagementPage() {
       ]);
 
       const policy = policyRes.policy;
-      setMaxAgeDays(policy.maxAgeDays);
-      setMaxInactiveDays(policy.maxInactiveDays);
-      setMaxSessions(policy.maxSessions);
-      setMaxMessagesPerSession(policy.maxMessagesPerSession);
-      setEnabled(policy.enabled);
+      // ★ U16（2026-12-21 审计）：表单有未保存修改时，轮询结果不覆盖用户编辑内容
+      if (!policyDirtyRef.current) {
+        setMaxAgeDays(policy.maxAgeDays);
+        setMaxInactiveDays(policy.maxInactiveDays);
+        setMaxSessions(policy.maxSessions);
+        setMaxMessagesPerSession(policy.maxMessagesPerSession);
+        setEnabled(policy.enabled);
+      }
       setStats(statsRes);
       setSessions(sessionsRes.sessions || []);
       setError(null);
@@ -373,6 +382,8 @@ export default function SessionManagementPage() {
         maxMessagesPerSession,
         enabled,
       });
+      // ★ U16（2026-12-21 审计）：保存成功后清除未保存标记，轮询恢复同步
+      policyDirtyRef.current = false;
       showToast(t("retention.saved_ok"), "success");
     } catch (err) {
       showToast(err instanceof Error ? err.message : t("retention.save_fail"), "error");
@@ -586,7 +597,7 @@ export default function SessionManagementPage() {
       <Section title={t("retention.policy_config")} style={{ marginTop: "24px" }}>
         <Card>
           <div style={s.toggleRow}>
-            <Toggle checked={enabled} onChange={setEnabled} label={enabled ? t("retention.enabled") : t("feature_flags.disabled")} />
+            <Toggle checked={enabled} onChange={(v) => { setEnabled(v); policyDirtyRef.current = true; }} label={enabled ? t("retention.enabled") : t("feature_flags.disabled")} />
           </div>
           <div style={s.policyGrid}>
             <div style={s.inputGroup}>
@@ -595,7 +606,7 @@ export default function SessionManagementPage() {
                 type="number"
                 style={s.input}
                 value={maxAgeDays}
-                onChange={(e) => setMaxAgeDays(Number(e.target.value))}
+                onChange={(e) => { setMaxAgeDays(Number(e.target.value)); policyDirtyRef.current = true; }}
                 min={1}
               />
             </div>
@@ -605,7 +616,7 @@ export default function SessionManagementPage() {
                 type="number"
                 style={s.input}
                 value={maxInactiveDays}
-                onChange={(e) => setMaxInactiveDays(Number(e.target.value))}
+                onChange={(e) => { setMaxInactiveDays(Number(e.target.value)); policyDirtyRef.current = true; }}
                 min={1}
               />
             </div>
@@ -615,7 +626,7 @@ export default function SessionManagementPage() {
                 type="number"
                 style={s.input}
                 value={maxSessions}
-                onChange={(e) => setMaxSessions(Number(e.target.value))}
+                onChange={(e) => { setMaxSessions(Number(e.target.value)); policyDirtyRef.current = true; }}
                 min={1}
               />
             </div>
@@ -625,7 +636,7 @@ export default function SessionManagementPage() {
                 type="number"
                 style={s.input}
                 value={maxMessagesPerSession}
-                onChange={(e) => setMaxMessagesPerSession(Number(e.target.value))}
+                onChange={(e) => { setMaxMessagesPerSession(Number(e.target.value)); policyDirtyRef.current = true; }}
                 min={1}
               />
             </div>

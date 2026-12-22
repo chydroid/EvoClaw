@@ -1,4 +1,4 @@
-import type { Browser, BrowserContext, CDPSession, Page } from "playwright";
+import type { Browser, BrowserContext, CDPSession, Page, Route } from "playwright";
 import { ServiceRegistry, EventBus, atomicWriteFileSync, getWorkspaceDir } from "@evoclaw/core";
 import { randomUUID } from "crypto";
 import { fileURLToPath } from "url";
@@ -234,6 +234,32 @@ export class PlaywrightBrowser {
   }
 
   /**
+   * ★ 2026-12-22 审计修复：SSRF 逐跳校验（重定向跟随）。page.goto 前的
+   * assertSafeUrl 只覆盖首跳——攻击者页面 302 到内网/元数据端点时，
+   * Chromium 自动跟随，此前无任何拦截。route 事件对重定向的**每一跳**
+   * （每个跳转目标都是一次新的导航请求）都会触发，此处对导航请求逐跳
+   * 校验，越界即 abort，导航失败。仅校验导航请求，子资源不受影响。
+   */
+  private registerSsrfRedirectGuard(page: Page): void {
+    page.route("**/*", (route: Route) => {
+      const request = route.request();
+      if (!request.isNavigationRequest()) {
+        void route.continue().catch(() => { /* 页面可能已销毁 */ });
+        return;
+      }
+      void (async () => {
+        try {
+          await this.assertSafeUrl(request.url());
+          await route.continue();
+        } catch {
+          // 越界重定向：终止该跳，导航以 ERR_ABORTED 失败
+          await route.abort("blockedurl").catch(() => { /* 页面可能已销毁 */ });
+        }
+      })();
+    });
+  }
+
+  /**
    * SSRF 校验：在 page.goto 前拦截内网 IP / 元数据端点 / 危险协议。
    * 优先使用注册表中的 ssrfProtection 服务；未注册时退化为协议白名单。
    * ★ R17：file:// 本地页面导航放行 scheme（SSRF checker 同口径），
@@ -309,6 +335,7 @@ export class PlaywrightBrowser {
     if (!page) {
       page = await this.context!.newPage();
       this.registerDialogHooks(page);
+      this.registerSsrfRedirectGuard(page);
       const tabId = `tab-${Date.now()}`;
       this.tabs.set(tabId, {
         id: tabId,
@@ -675,6 +702,7 @@ export class PlaywrightBrowser {
     if (!page) {
       page = await this.context!.newPage();
       this.registerDialogHooks(page);
+      this.registerSsrfRedirectGuard(page);
       const tabId = `tab-${Date.now()}`;
       this.tabs.set(tabId, { id: tabId, page, url: loginUrl, createdAt: new Date() });
       this.activeTabId = tabId;
@@ -821,6 +849,7 @@ export class PlaywrightBrowser {
 
     const page = await this.context!.newPage();
     this.registerDialogHooks(page);
+    this.registerSsrfRedirectGuard(page);
     const tabId = `tab-${randomUUID()}`;
 
     this.tabs.set(tabId, {

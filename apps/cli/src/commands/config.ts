@@ -217,9 +217,75 @@ export function register(program: Command, _shared: (cmd: Command) => Command, _
   cfg
     .command("unset <key>")
     .description("Remove a configuration value")
-    .action((key: string) => {
-      console.log(c("green", `${ICONS.ok()} Unset ${key}`));
-      console.log(c("gray", "  Use Web UI → Settings for persistent config management."));
+    .action(async (key: string) => {
+      const alive = await checkServer();
+      if (!alive) { serverRequired(); return; }
+      try {
+        // ★ C5：真实删除——与 set 同构（GET 段 → 删除键 → PUT 回写）；
+        //   此前仅两条 console.log 假成功，用户看到 ✅ 但键仍在。
+        const parts = key.split(".");
+        const root = parts[0];
+        const knownPaths: Record<string, string> = {
+          llm: "/api/config/llm",
+          "image-gen": "/api/config/image-gen",
+          "video-gen": "/api/config/video-gen",
+          channels: "/api/config/channels",
+        };
+        const apiPath = knownPaths[root];
+        if (!apiPath) {
+          // plugins.entries 与未知根：不猜测动作，给诚实提示
+          if (key.startsWith("plugins.entries.")) {
+            console.log(c("yellow", `${ICONS.warn()} config unset 不支持插件条目 "${key}"。`));
+            console.log(c("gray", "  改用：EvoClaw config set plugins.entries.<name> false"));
+          } else {
+            console.log(c("yellow", `${ICONS.warn()} Unknown config root "${root}". Known: ${Object.keys(knownPaths).join(", ")}`));
+          }
+          return;
+        }
+        const { data: current } = await apiRequest<Record<string, unknown>>("GET", apiPath);
+        const update: Record<string, unknown> = { ...current };
+        // 与 set 同构：首段即已 GET 的段，点路径自第二段起；任一段缺失或末键
+        // 不存在 → 键本就不在，如实告知
+        const parentPath = parts.slice(1, -1);
+        let parent: Record<string, unknown> | unknown[] = update;
+        let missing = false;
+        for (const p of parentPath) {
+          if (Array.isArray(parent)) {
+            // ★ 2026-12-22 审计修复：数组段必须按数值索引访问。此前一律按
+            // 对象键访问，`llm.providers.0` 这类路径取到的元素对，但末段
+            // `delete arr["0"]` 产生空洞（length 不变、元素变 null），服务端
+            // PUT 时 `p.id` 抛 TypeError → 500，CLI 却已报成功。
+            if (!/^\d+$/.test(p)) { missing = true; break; }
+            const idx = Number(p);
+            if (idx < 0 || idx >= parent.length || !parent[idx] || typeof parent[idx] !== "object") { missing = true; break; }
+            parent = parent[idx] as Record<string, unknown> | unknown[];
+          } else if (!parent[p] || typeof parent[p] !== "object") {
+            missing = true; break;
+          } else {
+            parent = parent[p] as Record<string, unknown> | unknown[];
+          }
+        }
+        const lastKey = parts[parts.length - 1];
+        if (missing || !(lastKey in parent)) {
+          console.log(c("yellow", `${ICONS.warn()} Config key "${key}" not present in ${root}.`));
+          return;
+        }
+        // ★ 2026-12-22 审计修复：末段在数组上时按索引 splice 删除（同上，
+        // `delete` 会留空洞并序列化为 null 导致服务端 500）。
+        if (Array.isArray(parent)) {
+          if (!/^\d+$/.test(lastKey)) {
+            console.log(c("yellow", `${ICONS.warn()} Config key "${key}" not present in ${root}.`));
+            return;
+          }
+          parent.splice(Number(lastKey), 1);
+        } else {
+          delete parent[lastKey];
+        }
+        await apiRequest("PUT", apiPath, update);
+        console.log(c("green", `${ICONS.ok()} Unset ${c("cyan", key)} (removed from ${root})`));
+      } catch (err) {
+        console.log(c("red", `${ICONS.error()} Failed to unset config: ${err instanceof Error ? err.message : String(err)}`));
+      }
     });
 
   // config schema — show config schema reference

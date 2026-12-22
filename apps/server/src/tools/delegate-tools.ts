@@ -249,6 +249,17 @@ export function registerDelegateTools(deps: DelegateToolDeps): void {
       }
 
       // ── spawn（默认）：规范化 tasks → 引擎派发 ──
+      // ★ 2026-12-22 审计修复：此前 list/steer/stop 之外的一切 action 值
+      // （拼写错误如 "stat"、"listt"）静默落入 spawn 分支——不报错而是
+      // 照常派发子代理，消耗 token 并产生模型未预期的副作用。其他复合工具
+      // 均有显式「未知 action」报错分支，本工具补齐。
+      if (action !== "spawn") {
+        return JSON.stringify({
+          success: false,
+          error: `Unknown delegate_task action: "${action}". Supported: spawn, list, steer, stop`,
+        });
+      }
+
       let items: DelegateTaskItem[];
       const tasks = params.tasks;
       if (tasks !== undefined) {

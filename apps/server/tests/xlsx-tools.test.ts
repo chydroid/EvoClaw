@@ -55,7 +55,10 @@ describe("document tool (action=create_xlsx)", () => {
     })) as { success: boolean; error?: string };
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain("Path traversal blocked");
+    // ★ 2026-12-22 审计修复：词法边界检查与 create_docx 统一口径——
+    // 沙箱外路径的拒绝由「总体安全等级」策略给出（「沙箱外」文案），
+    // 不再无条件返回 "Path traversal blocked"（与 docx 行为一致）。
+    expect(result.error).toContain("沙箱外");
   });
 
   describe("workspaceBase 相对路径基准（2026-10-16 实例任务事故回归）", () => {

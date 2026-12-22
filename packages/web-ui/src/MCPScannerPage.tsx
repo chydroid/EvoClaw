@@ -64,6 +64,11 @@ const RISK_VARIANT: Record<RiskLevel, BadgeVariant> = {
   none: "success", low: "default", medium: "warning", high: "error", critical: "error",
 };
 
+// ★ U27（2026-12-21 审计）：审计条目请求上限。服务端 GET /api/mcp-scanner/audit
+//   端点用 `_req` 忽略查询参数、恒以 getAuditLog() 默认 limit=100 返回，
+//   前端 `?limit=50` 被忽略；此处在客户端按上限切片，确保页面只展示 50 条。
+const AUDIT_LIMIT = 50;
+
 const STATUS_VARIANT: Record<Status, BadgeVariant> = {
   clean: "success", flagged: "warning", blacklisted: "error",
 };
@@ -134,7 +139,10 @@ export default function MCPScannerPage() {
       setBlacklist(blList);
 
       const auditList: AuditEntry[] = (auditRes?.entries || auditRes?.audit || auditRes || []) as any[];
-      setAudit(auditList);
+      // ★ U27（2026-12-21 审计）：服务端忽略 limit 查询参数恒返默认 100 条（getAuditLog
+      //   对 append 型审计数组 slice(-limit)，返回旧→新的最新 100 条）；前端在客户端
+      //   取最新 AUDIT_LIMIT 条，确保审计页展示最新问题、只展示上限条数。
+      setAudit(auditList.slice(-AUDIT_LIMIT));
     } catch {
       // Keep empty state
     }
@@ -152,6 +160,13 @@ export default function MCPScannerPage() {
 
   const handleAddBlacklist = async () => {
     if (!newPattern.trim()) return;
+    // 服务端 POST 返回 { success, entry }，entry 含真实 id 与 createdAt。
+    // ★ U26（2026-12-21 审计）：此前前端自造假 id `bl-${Date.now()}` 乐观添加，
+    //   真实删除按假 id 调 DELETE 必然 404（服务端 removeBlacklistPattern 找不到），
+    //   现改用服务端返回的真实 entry.id，删除才能命中。
+    // ★ U27（2026-12-21 审计）：addedAt 由服务端 entry.createdAt（number）映射为 ISO 字符串，
+    //   此前自造 new Date().toISOString() 与服务端字段语义不一致。
+    let entry: { id?: string; pattern?: string; reason?: string; createdAt?: number } | undefined;
     try {
       const res = await fetch(`${API}/api/mcp-scanner/blacklist`, {
         method: "POST",
@@ -159,14 +174,18 @@ export default function MCPScannerPage() {
         body: JSON.stringify({ pattern: newPattern.trim(), reason: newReason.trim() }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      entry = data.entry;
     } catch (err) {
       console.warn("[MCPScanner] Failed to add blacklist:", err);
       showToast(t("mcpScanner.addFail", "添加黑名单失败"), "error");
       return;
     }
     setBlacklist(prev => [...prev, {
-      id: `bl-${Date.now()}`, pattern: newPattern.trim(),
-      reason: newReason.trim(), addedAt: new Date().toISOString(),
+      id: entry?.id ?? `bl-${Date.now()}`,
+      pattern: entry?.pattern ?? newPattern.trim(),
+      reason: entry?.reason ?? newReason.trim(),
+      addedAt: entry?.createdAt ? new Date(entry.createdAt).toISOString() : new Date().toISOString(),
     }]);
     setShowAddBlacklist(false);
     setNewPattern("");

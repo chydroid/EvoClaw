@@ -88,7 +88,7 @@ program.hook("preAction", () => {
 
 // ── Auto-register all command modules ──────────────────────────────
 const commandModules = [
-  "setup", "onboard", "config", "doctor", "dashboard", "completion",
+  "setup", "onboard", "config", "doctor", "dashboard", "completion", "complete",
   "health", "status", "sessions",
   "chat", "agent", "agents", "message", "acp",
   "skills", "memory", "models",

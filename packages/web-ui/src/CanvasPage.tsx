@@ -1089,7 +1089,7 @@ export function CanvasPage() {
             <iframe
               ref={iframeRef}
               style={st.iframe}
-              sandbox="allow-scripts allow-same-origin"
+              sandbox="allow-scripts"
               src={iframeSrc}
               title={t("canvas.preview", "Canvas 预览")}
             />

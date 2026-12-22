@@ -294,13 +294,19 @@ export class SessionSearch {
 
   /**
    * 为 discover 结果附加 ±window 消息窗口和首尾 bookend。
+   * ★ 2026-12-22 审计修复：此前窗口从 `hit.metadata.sessionId` 加载——
+   * lineage 命中（FTS5 命中子会话、结果归并到父会话）时，窗口与 bookend
+   * 属于子会话，而结果 sessionId 是父会话，归属与上下文错位（按父会话
+   * ID 滚动查看会拿到不同内容）。改为从解析后的归属会话加载；锚点消息
+   * 若不在该会话（子会话命中），findIndexInTranscript 返回 -1 时不附
+   * 窗口，而非配错位窗口。
    */
   private enrichWithWindow(
     result: SessionSearchResult,
     hit: FTS5SearchResult,
     window: number,
   ): void {
-    const sessionId = hit.metadata.sessionId as string | undefined;
+    const sessionId = result.sessionId;
     if (!sessionId) return;
     const transcript = this.loadTranscript(sessionId);
     if (transcript.length === 0) return;

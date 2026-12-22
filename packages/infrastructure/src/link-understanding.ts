@@ -247,13 +247,32 @@ export class LinkPreviewer {
 
           const chunks: Buffer[] = [];
           let totalBytes = 0;
+          let settled = false;
+          /** 超限/出错时统一收口：只 resolve 一次（Promise 语义下重复 resolve 无害，显式 guard 防遗漏） */
+          const settle = (preview: LinkPreview): void => {
+            if (settled) return;
+            settled = true;
+            resolve(preview);
+          };
 
           res.on("data", (chunk: Buffer) => {
             if (totalBytes < this.config.maxFetchBytes) {
               chunks.push(chunk);
               totalBytes += chunk.length;
             } else {
+              // ★ I2（2026-12-21 审计）：超限只 destroy 会让 Promise 永久悬挂——
+              //   destroy 触发 close 而非 end，res.on("end") 永不触发。
+              //   必须在 destroy 的同时 resolve 一个带错误的预览。
               res.destroy();
+              settle({
+                url,
+                title: "",
+                description: "",
+                contentType: "",
+                statusCode: res.statusCode || 0,
+                fetchDurationMs: Date.now() - start,
+                error: `Response exceeds max fetch size (${this.config.maxFetchBytes} bytes)`,
+              });
             }
           });
 
@@ -291,11 +310,11 @@ export class LinkPreviewer {
               preview.estimatedReadTime = Math.ceil(totalWords / 238);
             }
 
-            resolve(preview);
+            settle(preview);
           });
 
           res.on("error", () => {
-            resolve({
+            settle({
               url,
               title: "",
               description: "",

@@ -84,6 +84,15 @@ export interface LayeredContextResult extends ContextAssemblyResult {
   frozenContent: string;
   ephemeralContent: string;
   frozenHash: string;
+  /**
+   * ★ 2026-12-22 审计修复：CE 装配时 conversationHistory 的长度快照。
+   * CE 路径下剪枝写回用 `fullHistory.length - sliceLen` 做位置映射，隐含
+   * 假设「fullHistory 自装配后未变」；但装配后 closeInterruptedToolSequence
+   * 可能 push 合成消息、compactConversationHistory 可能替换数组，长度变化
+   * 会导致写回错位到错误条目。写回前以此快照校验，不一致则跳过本轮写回
+   * （下轮重装配读取最新 history 后自然收敛）。
+   */
+  assemblyHistoryLength: number;
   cacheControlAnnotations: Array<{
     role: string;
     index: number;
@@ -146,6 +155,11 @@ export class ContextEngine {
         process.stderr.write(`[ContextEngine] Failed to read bootstrap file ${filePath}:` + " " + err + "\n");
       }
     }
+
+    // ★ 2026-12-21 审计修复：写回本轮实际加载的 bootstrap 文件列表，
+    // 兑现 assembleContext 结果元信息 loadedBootstrapFiles 的语义
+    // （此前字段声明后从未赋值，该元信息恒为空数组）。
+    this.lastLoadedBootstrapFiles = files.map((f) => f.path);
 
     return files;
   }
@@ -338,7 +352,9 @@ export class ContextEngine {
       messages.map((m) => m.content ?? "").join(""),
     );
 
-    const maxTokens = this.config.maxContextTokens;
+    // ★ 2026-12-22 审计修复：警告须用与截断预算相同的生效窗口（effectiveMaxTokens），
+    //   否则 1M 窗口模型在占用 ~10% 时即被 config 默认 128k 误报「999% of limit」。
+    const maxTokens = effectiveMaxTokens;
     if (maxTokens > 0 && tokenEstimate > maxTokens * 0.8) {
       const pct = Math.min(999, Math.round((tokenEstimate / maxTokens) * 100));
       warnings.push(
@@ -406,6 +422,8 @@ export class ContextEngine {
       frozenContent: frozen.content,
       ephemeralContent,
       frozenHash: frozen.hash,
+      // ★ 审计：装配时的历史长度快照，供剪枝写回校验 fullHistory 是否被改动
+      assemblyHistoryLength: input.conversationHistory.length,
       cacheControlAnnotations,
     };
   }

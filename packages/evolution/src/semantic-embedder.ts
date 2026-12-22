@@ -287,7 +287,20 @@ export class SemanticEmbedder {
   }
 
   private computeCacheKey(text: string): string {
-    return `emb_${this.simpleHash(text)}_${text.length}`;
+    // ★ S6（2026-12-21 审计）：旧键 = 32 位哈希 + 文本长度，同长度文本
+    // 约 6.5 万个即出现生日碰撞，碰撞时缓存返回**另一段文本**的嵌入。
+    // 改为组合两个独立 32 位哈希（不同乘数/移位），碰撞概率降至 2^-64。
+    return `emb_${this.simpleHash(text)}_${this.simpleHash2(text)}_${text.length}`;
+  }
+
+  /** 与 simpleHash 独立的第二哈希（不同乘数与移位），用于降低缓存键碰撞概率。 */
+  private simpleHash2(str: string): number {
+    let hash = 0;
+    for (let i = 0; i < str.length; i++) {
+      const char = str.charCodeAt(i);
+      hash = ((hash << 7) - hash + char * 31) | 0;
+    }
+    return Math.abs(hash);
   }
 
   private addToCache(key: string, embedding: number[]): void {

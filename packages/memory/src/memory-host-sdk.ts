@@ -146,6 +146,9 @@ export class MemoryHost {
   private storePath: string;
   private dirty = false;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  /** ★ 2026-12-22 审计修复：load 时原文件损坏并已隔离为 .bak 时置位，
+   *  flush 拒绝覆盖原路径（对齐 long-term-memory 的 R29 fail-closed 策略）。 */
+  private loadCorrupted = false;
   /** dispose() 调用后置为 true，阻止 flush 失败时再次 scheduleSave 创建新定时器 */
   private disposed = false;
 
@@ -378,9 +381,30 @@ export class MemoryHost {
     try {
       if (fs.existsSync(this.storePath)) {
         const raw = fs.readFileSync(this.storePath, "utf-8");
-        const parsed = JSON.parse(raw);
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch (err) {
+          // ★ 2026-12-22 审计修复：损坏 JSON 此前仅写一行 stderr 并以空集启动，
+          // 之后任何写操作触发 flush 把当前条目原子写回同路径，**静默覆盖**
+          // 损坏原文件（原数据丢失）。此处先隔离为 .bak 并置 loadCorrupted，
+          // flush 拒绝覆盖（对齐 long-term-memory R29 策略）。
+          const backup = `${this.storePath}.corrupt-${new Date().toISOString().replace(/[:.]/g, "-")}.bak`;
+          try {
+            fs.renameSync(this.storePath, backup);
+            process.stderr.write(`[memory-host-sdk] Corrupt store quarantined to "${backup}": ${err instanceof Error ? err.message : String(err)}\n`);
+          } catch {
+            process.stderr.write(`[memory-host-sdk] Corrupt store at "${this.storePath}" (quarantine failed): ${err instanceof Error ? err.message : String(err)}\n`);
+          }
+          this.loadCorrupted = true;
+          return;
+        }
         if (Array.isArray(parsed)) {
           for (const entry of parsed) {
+            // ★ 2026-12-22 审计修复：数组含 null/非对象元素时 `entry.id` 抛
+            // TypeError，被外层 catch 吞掉后**其后**的条目全部丢失（无隔离、
+            // 无区分性告警）。逐条容错，坏元素跳过。
+            if (!entry || typeof entry !== "object") continue;
             if (entry.id) {
               const ct = Number(entry.createdAt);
               entry.createdAt = Number.isFinite(ct) ? ct : Date.now();
@@ -437,6 +461,13 @@ export class MemoryHost {
       this.saveTimer = null;
     }
     if (!this.dirty) return;
+    // ★ 2026-12-22 审计修复：load 时原文件损坏并已隔离为 .bak 时，
+    // 拒绝以当前内存条目覆盖原路径——原数据未恢复前不得静默覆盖
+    // （对齐 long-term-memory 的 R29 fail-closed 策略）。
+    if (this.loadCorrupted) {
+      process.stderr.write(`[MemoryHost] Refusing to overwrite corrupt store at "${this.storePath}" (quarantined .bak kept; restore or rebuild explicitly)\n`);
+      return;
+    }
     const tmp = `${this.storePath}.tmp.${process.pid}`;
     try {
       const dir = path.dirname(this.storePath);

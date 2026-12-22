@@ -222,7 +222,7 @@ export default function A2APage() {
                   {taskResult.error}
                 </div>
               )}
-              {taskResult.result !== undefined && (
+              {taskResult.output !== undefined && (
                 <div>
                   <div style={{ fontSize: 11, fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase", marginBottom: 4 }}>
                     {t("a2a.result", "结果")}
@@ -232,9 +232,9 @@ export default function A2APage() {
                     padding: 12, borderRadius: 8, overflow: "auto", maxHeight: 300,
                     whiteSpace: "pre-wrap", wordBreak: "break-word",
                   }}>
-                    {typeof taskResult.result === "string"
-                      ? taskResult.result
-                      : JSON.stringify(taskResult.result, null, 2)}
+                    {typeof taskResult.output === "string"
+                      ? taskResult.output
+                      : JSON.stringify(taskResult.output, null, 2)}
                   </pre>
                 </div>
               )}

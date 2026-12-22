@@ -160,4 +160,16 @@ describe("delegate_task 工具注册", () => {
     expect(out.status).toBe("dispatched");
     expect(out.runs[0].status).toBe("running");
   });
+
+  // ── 2026-12-22 审计修复回归 ──
+  it("未知 action 显式报错，不静默落入 spawn", async () => {
+    const out = JSON.parse(
+      (await tool.handler({ action: "stat", tasks: [{ goal: "g" }] })) as string,
+    );
+    // 修复前拼写错误的 action 不报错而是照常派发子代理，消耗 token 并
+    // 产生模型未预期的副作用
+    expect(out.success).toBe(false);
+    expect(out.error).toContain("Unknown delegate_task action");
+    expect(out.error).toContain("stat");
+  });
 });

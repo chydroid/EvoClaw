@@ -313,7 +313,12 @@ export class TranscriptRedactor {
       return this.redact(obj).text;
     }
     if (Array.isArray(obj)) {
-      // 数组不放入 visited（数组循环引用罕见且 WeakSet 键须为 object）
+      // ★ 2026-12-22 审计修复：数组同样入 visited——此前数组不入 Set，
+      // 自引用数组（`a.push(a)`，不可信数据）无限递归栈溢出。WeakSet 接受数组。
+      if (visited.has(obj)) {
+        return "[Circular]";
+      }
+      visited.add(obj);
       return obj.map((item) => this.redactObjectInternal(item, visited));
     }
     if (obj && typeof obj === "object") {

@@ -94,23 +94,33 @@ export function FilesPage() {
   const navigateTo = useCallback((entry: FileEntry) => {
     if (entry.isDirectory) {
       loadList(entry.path);
-    } else {
+      return;
+    }
+    // ★ U15（2026-12-21 审计）：isTextFile 此前定义后从未调用，所有文件都被
+    // fetch 后 res.text() 当文本渲染，二进制内容显示为乱码。
+    // 二进制文件不按文本渲染：仅展示预览卡片（previewContent 保持 null，
+    // 渲染「无法预览」空态），引导用户使用下载。
+    if (!isTextFile(entry.name)) {
       setPreviewFile(entry);
       setPreviewContent(null);
-      setPreviewLoading(true);
-      (async () => {
-        try {
-          const res = await fetch(entry.downloadUrl || "");
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const text = await res.text();
-          setPreviewContent(text);
-        } catch (err) {
-          setPreviewContent(`预览失败: ${errorMessage(err)}`);
-        } finally {
-          setPreviewLoading(false);
-        }
-      })();
+      setPreviewLoading(false);
+      return;
     }
+    setPreviewFile(entry);
+    setPreviewContent(null);
+    setPreviewLoading(true);
+    (async () => {
+      try {
+        const res = await fetch(entry.downloadUrl || "");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const text = await res.text();
+        setPreviewContent(text);
+      } catch (err) {
+        setPreviewContent(`预览失败: ${errorMessage(err)}`);
+      } finally {
+        setPreviewLoading(false);
+      }
+    })();
   }, [loadList]);
 
   const goUp = useCallback(() => {

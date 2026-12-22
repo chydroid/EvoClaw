@@ -75,6 +75,44 @@ describe("ContentGuard", () => {
     });
   });
 
+  // ── G3 短 PII 脱敏（2026-12-21 审计）────────────────────
+
+  describe("G3 short PII redaction", () => {
+    it("1 字符本地部分的邮箱不再明文残留（matches[].value 必须脱敏）", () => {
+      const guard = new ContentGuard();
+      const result = guard.detectPII("Contact a@b.com");
+      const email = result.matches.find((m) => m.type === "email");
+      expect(email).toBeDefined();
+      // ★ G3：旧实现 email 正则要求 @ 前至少 2 字符，"a@b.com" 整体不匹配、
+      // 明文进入 matches[].value，经审计日志形成脱敏器自身泄漏。
+      expect(email!.value).not.toBe("a@b.com");
+      expect(email!.value).toBe("a***@b.com");
+    });
+
+    it("2 字符本地部分的邮箱脱敏行为与旧实现一致", () => {
+      const guard = new ContentGuard();
+      const result = guard.detectPII("Contact ab@c.io");
+      const email = result.matches.find((m) => m.type === "email");
+      expect(email!.value).toBe("ab***@c.io");
+    });
+
+    it("多字符本地部分的邮箱脱敏输出不被改动", () => {
+      const guard = new ContentGuard();
+      const result = guard.detectPII("Contact me at user@example.com");
+      const email = result.matches.find((m) => m.type === "email");
+      expect(email!.value).toBe("us***@example.com");
+    });
+
+    it("7 位短号码电话正常脱敏，不残留明文", () => {
+      const guard = new ContentGuard();
+      const result = guard.detectPII("Call 1234567 now");
+      const phone = result.matches.find((m) => m.type === "phone");
+      expect(phone).toBeDefined();
+      expect(phone!.value).not.toBe("1234567");
+      expect(phone!.value).toBe("123****4567");
+    });
+  });
+
   // ── Full Content Check ──────────────────────────────────
 
   describe("full content check", () => {

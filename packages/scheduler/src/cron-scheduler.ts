@@ -391,6 +391,16 @@ export class CronScheduler extends EventEmitter {
   removeJob(id: string): boolean {
     this.clearTimer(id);
     this.running.delete(id);
+    // ★ 2026-12-22 审计修复：任务执行中（executeJob in-flight）调用 removeJob
+    // 存在竞态——此前仅清定时器与删 map 条目，不改 job.enabled/status，
+    // in-flight 的 finally 无条件调 scheduleNext，守门（!enabled || paused）
+    // 不拦截，为已删除任务挂上孤儿定时器（触发时 jobs.get 为 undefined
+    // 空转，且 timers 残留）。删除前先禁用，finally 的重排即被守门拦下。
+    const job = this.jobs.get(id);
+    if (job) {
+      job.enabled = false;
+      job.status = "paused";
+    }
     return this.jobs.delete(id);
   }
 

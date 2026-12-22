@@ -68,7 +68,18 @@ function parseArgs(argv: string[]): CliArgs {
     } else if (a === '--json') {
       args.json = true;
     } else if (a === '--allow') {
-      args.allowFile = argv[i + 1];
+      // ★ C9（2026-12-21 审计）：缺值（末尾无 token 或下一 token 是选项）
+      // 此前静默把 undefined / "--fix" 等当作白名单文件名，既吞掉选项又
+      // 让白名单静默失效。改为打印用法并以退出码 2 报错。
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith('--')) {
+        process.stderr.write(
+          `错误: --allow 缺少文件值（收到 "${next ?? '(末尾)'}"）。\n` +
+          '用法: npx tsx scripts/lock-deps.ts [--fix] [--json] [--allow <file>]\n',
+        );
+        process.exit(2);
+      }
+      args.allowFile = next;
       i++;
     } else if (a.startsWith('--allow=')) {
       args.allowFile = a.slice('--allow='.length);

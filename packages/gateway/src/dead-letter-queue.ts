@@ -202,16 +202,27 @@ export class DeadLetterQueue {
 
   /**
    * Delete a specific dead letter.
+   *
+   * ★ G4（2026-12-21 审计）：messageFile 对非法 id（如路径穿越串）同步抛错，
+   * 旧实现调用点在 try 之外，异常直接穿透到 HTTP 层 → 500 且回显原始 id。
+   * 改为先取路径（非法 id 按「未找到」返回 false → HTTP 404），日志不回显
+   * 原始 id。
    */
   delete(id: string): boolean {
-    const msgFile = this.messageFile(id);
+    let msgFile: string;
+    try {
+      msgFile = this.messageFile(id);
+    } catch {
+      process.stderr.write("[DeadLetterQueue] Failed to delete dead letter: invalid id\n");
+      return false;
+    }
     try {
       if (fs.existsSync(msgFile)) {
         fs.unlinkSync(msgFile);
         return true;
       }
     } catch (err) {
-      process.stderr.write(`[DeadLetterQueue] Failed to delete ${id}:` + " " + err + "\n");
+      process.stderr.write(`[DeadLetterQueue] Failed to delete dead letter:` + " " + err + "\n");
     }
     // 旧版 JSONL 兼容：从该 channel 的 JSONL 文件中剔除该条目，只写回剩余行。
     // 注意不能走 writeAll——它对遗留 JSONL 是整文件删除，会把同 channel 的

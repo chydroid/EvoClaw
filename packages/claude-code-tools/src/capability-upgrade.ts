@@ -416,23 +416,25 @@ export class CapabilityUpgrader {
   }
 
   private async applyModelSwitch(action: UpgradeAction): Promise<boolean> {
-    // Check if we can switch models via the registry
-    if (!this.registry) return false;
+    // ★ M2（2026-12-21 审计）：原实现三重错配必然失败——
+    // ① 服务 id：解析 "configManager"，但注册表实际注册 id 为 "config"
+    //   （apps/server/src/index.ts:339），resolveService 恒 undefined；
+    // ② 方法：调用不存在的 updateConfig()，ConfigManager 真实 API 是异步
+    //   set(path, value, options)（packages/core/src/config.ts:410）；
+    // ③ 配置键：写 "llm.preferredModel"（schema 无此键），值还是能力档位
+    //   "high" 而非模型标识。且 ConfigManager 的 llm 段并非运行时模型选择
+    //   来源——运行时模型状态由 protocol-adapter 的 savedLLMProviders /
+    //   currentModelId 独占管理（data/llm-providers.json）。
+    // 修复：改为通过 EventBus 向模型切换的所有者 protocol-adapter 发出
+    // 切换请求（其订阅后在已保存提供商内解析并执行真实切换，复用
+    // /api/models/switch 的同一套逻辑）。无 EventBus 时如实报告不可用。
+    if (!this.eventBus) return false;
 
-    const configManager = this.registry.resolveService<{
-      updateConfig(key: string, value: unknown): void;
-    }>("configManager");
-
-    if (configManager) {
-      try {
-        configManager.updateConfig("llm.preferredModel", action.params.suggestedCapability);
-        return true;
-      } catch {
-        return false;
-      }
-    }
-
-    return false;
+    this.eventBus.publish("claude-code-tools:model-switch-requested", {
+      suggestedCapability: action.params.suggestedCapability,
+      reason: action.params.reason,
+    }, "capability-upgrader").catch(() => {});
+    return true;
   }
 
   private async applySkillLearning(action: UpgradeAction): Promise<boolean> {

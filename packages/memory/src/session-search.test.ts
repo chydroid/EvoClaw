@@ -241,6 +241,44 @@ describe("SessionSearch", () => {
       expect(r.bookendEnd!.length).toBeGreaterThan(0);
     });
 
+    it("lineage 命中：窗口从归属会话（父）加载，不配子会话窗口（2026-12-22 审计修复）", async () => {
+      // FTS5 命中来自子会话（锚点消息在子会话 transcript），结果归并到父会话。
+      // 修复前窗口从 hit.metadata.sessionId（子会话）加载——归属是父会话、
+      // 上下文是子会话，按父会话 ID 滚动查看会拿到不同内容。
+      fts.indexEntry("msg-child-anchor", "Child session anchor about lineage", {
+        sessionId: "sess-child",
+        type: "conversation",
+        createdAt: new Date("2025-01-02"),
+      });
+
+      const provider = new FakeProvider();
+      // 父会话 transcript 不含锚点消息
+      provider.addSession(
+        makeInfo("sess-parent"),
+        [makeTurn("user", "Parent session unrelated content here")],
+      );
+      // 子会话 transcript 含锚点消息（metadata.id 与 FTS5 条目 id 对应）
+      provider.addSession(
+        makeInfo("sess-child", { parentSessionId: "sess-parent" }),
+        [makeTurn("user", "Child session anchor about lineage", { metadata: { id: "msg-child-anchor" } })],
+      );
+
+      const search = new SessionSearch(fts, provider);
+      const results = await search.discover("lineage");
+
+      const parentResult = results.find((r) => r.sessionId === "sess-parent");
+      expect(parentResult).toBeDefined();
+      // 窗口来自归属会话（父）：内容是父会话消息，而非子会话锚点上下文
+      //（findIndexInTranscript 对未知锚点回退 0，但会话归属正确）
+      expect(parentResult!.messageWindow).toBeDefined();
+      expect(
+        parentResult!.messageWindow!.some((m) => m.content === "Parent session unrelated content here"),
+      ).toBe(true);
+      expect(
+        parentResult!.messageWindow!.some((m) => m.content === "Child session anchor about lineage"),
+      ).toBe(false);
+    });
+
     it("works without provider (degraded mode)", async () => {
       fts.indexEntry("msg-1", "Hello world from session", {
         sessionId: "sess-1",

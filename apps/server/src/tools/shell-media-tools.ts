@@ -217,28 +217,59 @@ function withEbusyHint(text: string): string {
  *   `ls data/workspace/probe` 又按剥掉后的路径列出空目录。结果 exit=0 但产物错位。
  *   修法：cwd 为 workspace 根时无条件按别名折叠（确定性、与命令内先后无关）；
  *   cwd 为其它子目录时仍保留存在性门禁（绝对路径因前置 `/` 永不匹配）。
+ *
+ * ★ 2026-12-21 审计 T1：折叠必须**引号感知**——引号内是数据（printf 字面量、
+ *   grep 模式、python -c 源码），剥掉会静默改语义；引号外的路径参数才是别名。
+ *   与 scheduler-tools 的 stripWorkspacePrefixOutsideQuotes 同口径
+ *   （8c449f3 只修了 scheduler 路径，shell_exec 路径此前未同步）。
  */
 export function collapseWorkspaceRootAlias(command: string, cwd: string, wsDir: string): string {
   const cwdIsWorkspaceRoot = path.resolve(cwd) === path.resolve(wsDir);
-  return command.replace(
-    /(?<![:\w/.])data[\\/]workspace[\\/](?=\S)/g,
-    (match, offset: number) => {
-      if (cwdIsWorkspaceRoot) {
-        console.log(`[shell_exec] Collapsed workspace-root alias (data/workspace/ -> ./)`);
-        return "";
-      }
-      // 非 workspace 根 cwd：仅当「剥掉后」的路径在 cwd 下存在（或父目录已存在）
-      // 时才改写，避免误伤真的叫 data/workspace 的相对目录
-      const rest = command.slice(offset + match.length).split(/\s+/)[0].replace(/["']/g, "");
-      const normalized = rest ? (match + rest).replace(/\\/g, "/") : match;
-      const candidateRel = normalized.replace(/^data\/workspace\//, "");
-      if (candidateRel && (fs.existsSync(path.resolve(wsDir, candidateRel)) || fs.existsSync(path.dirname(path.resolve(wsDir, candidateRel))))) {
-        console.log(`[shell_exec] Stripped workspace-relative prefix: data/workspace/${rest}`);
-        return "";
-      }
-      return match;
+  let quote: "'" | '"' | "`" | null = null;
+  let out = "";
+  let i = 0;
+  const prefix = /data[\\/]workspace[\\/]/iy;
+  while (i < command.length) {
+    const ch = command[i];
+    if (quote) {
+      // 引号内：原样保留（数据，不是路径参数）
+      out += ch;
+      if (ch === quote && command[i - 1] !== "\\") quote = null;
+      i++;
+      continue;
     }
-  );
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    prefix.lastIndex = i;
+    const m = prefix.exec(command);
+    if (m && (i === 0 || !/[:\w/.]/.test(command[i - 1]))) {
+      const nextCh = command[i + m[0].length];
+      if (nextCh !== undefined && !/\s/.test(nextCh)) {
+        if (cwdIsWorkspaceRoot) {
+          console.log(`[shell_exec] Collapsed workspace-root alias (data/workspace/ -> ./)`);
+          i += m[0].length;
+          continue;
+        }
+        // 非 workspace 根 cwd：仅当「剥掉后」的路径在 cwd 下存在（或父目录已存在）
+        // 时才改写，避免误伤真的叫 data/workspace 的相对目录
+        const rest = command.slice(i + m[0].length).split(/\s+/)[0]?.replace(/["']/g, "") ?? "";
+        const normalized = rest ? (m[0] + rest).replace(/\\/g, "/") : m[0];
+        const candidateRel = normalized.replace(/^data\/workspace\//, "");
+        if (candidateRel && (fs.existsSync(path.resolve(wsDir, candidateRel)) || fs.existsSync(path.dirname(path.resolve(wsDir, candidateRel))))) {
+          console.log(`[shell_exec] Stripped workspace-relative prefix: data/workspace/${rest}`);
+          i += m[0].length;
+          continue;
+        }
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
 }
 
 /**

@@ -1066,7 +1066,12 @@ describe("CapabilityUpgrader", () => {
       expect(result.message).toContain("策略");
     });
 
-    it("should fail model_switch without configManager", async () => {
+    it("should publish model_switch request event（M2 修复：不再依赖 configManager）", async () => {
+      const switchHandler = vi.fn(async () => {});
+      eventBus.subscribe("claude-code-tools:model-switch-requested", async (event) => {
+        switchHandler(event.data);
+      });
+
       const action: UpgradeAction = {
         type: "model_switch",
         description: "切换模型",
@@ -1078,11 +1083,15 @@ describe("CapabilityUpgrader", () => {
 
       const result = await upgrader.applyAction(action);
 
-      expect(result.applied).toBe(false);
+      // ★ M2（2026-12-21 审计）：model_switch 经 EventBus 请求协议适配器执行，
+      // 不再解析不存在的 configManager 服务。
+      expect(result.applied).toBe(true);
       expect(result.message).toContain("模型");
+      expect(switchHandler).toHaveBeenCalledTimes(1);
+      expect(switchHandler.mock.calls[0][0]).toMatchObject({ suggestedCapability: "high" });
     });
 
-    it("should apply model_switch with configManager in registry", async () => {
+    it("should not write config keys for model_switch（M2 修复：三重错配回归守卫）", async () => {
       const configManager = { updateConfig: vi.fn() };
       const regWithConfig = createMockRegistry({ configManager });
       const upgraderWithConfig = new CapabilityUpgrader(regWithConfig, eventBus);
@@ -1099,7 +1108,8 @@ describe("CapabilityUpgrader", () => {
       const result = await upgraderWithConfig.applyAction(action);
 
       expect(result.applied).toBe(true);
-      expect(configManager.updateConfig).toHaveBeenCalledWith("llm.preferredModel", "high");
+      // ★ M2：不得再写不存在的 "llm.preferredModel" 键（旧实现的错配点）
+      expect(configManager.updateConfig).not.toHaveBeenCalled();
     });
 
     it("should apply skill_learning with skillManager in registry", async () => {

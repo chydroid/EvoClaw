@@ -537,7 +537,11 @@ function LLMConfigPanel() {
       setProviders(stamped);
       const payload = stamped.map(p => {
         const { catalog, ...rest } = p;
-        return p.apiKey === "****" ? { ...rest, apiKey: undefined } : rest;
+        // ★ U6（2026-12-21 审计）：apiKey 为掩码 "****"（onFocus 占位）时必须
+        // 原样发给服务端——服务端 /api/config/llm 对含 "****" 的 apiKey 有
+        // 掩码保留分支（保留既有 ${VAR} 引用）。旧实现转成 undefined，
+        // JSON.stringify 丢弃键，服务端看不到掩码 → 引用被整体抹除。
+        return rest;
       });
       const res = await fetch("/api/config/llm", {
         method: "PUT",

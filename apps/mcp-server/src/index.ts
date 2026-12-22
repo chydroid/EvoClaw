@@ -83,8 +83,12 @@ async function callGateway(method: string, params: Record<string, unknown> = {})
 
 // ── SSE 流式调用 Gateway 的 /api/mcp/stream 端点 ──
 // 返回最终结果，同时通过 onProgress 回调推送中间进度事件
+// ★ 2026-12-22 审计修复：补充 error 字段——Gateway 工具失败时只发
+// tool_error + done、不发 tool_result，须把错误回传给调用方。
 interface StreamCallResult {
   result: unknown;
+  /** 工具执行错误（流式路径 tool_error 事件），无错误时为 null */
+  error: string | null;
   durationMs: number;
 }
 
@@ -130,12 +134,20 @@ async function callGatewayStream(
   const decoder = new TextDecoder();
   let buffer = "";
   let finalResult: unknown = null;
+  // ★ 2026-12-22 审计修复：Gateway 工具失败时只发 tool_error + done、不发
+  // tool_result，此前 finalResult 恒为 null，调用方把错误静默转成成功响应
+  // （content: "null"、无 isError）。此处单独捕获工具错误并回传。
+  let toolError: string | null = null;
   let durationMs = 0;
 
   const handleEvent = (evt: SSEEvent): void => {
     // 捕获最终结果
     if (evt.event === "tool_result") {
       finalResult = evt.data.result;
+    }
+    // 捕获工具错误（流式路径无 tool_result 时的错误载体）
+    if (evt.event === "tool_error") {
+      toolError = String(evt.data.error ?? evt.data.message ?? "Tool execution failed");
     }
     if (evt.event === "done") {
       durationMs = (evt.data.durationMs as number) || 0;
@@ -161,7 +173,7 @@ async function callGatewayStream(
   }
 
   log(`← stream ${method} OK (duration: ${durationMs}ms)`);
-  return { result: finalResult, durationMs };
+  return { result: finalResult, error: toolError, durationMs };
 }
 
 // ── 工具列表缓存（5 分钟 TTL） ──
@@ -211,7 +223,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   // 流式路径：通过 /api/mcp/stream + SSE，推送进度到 MCP 客户端
   if (!DISABLE_STREAM) {
     try {
-      const { result } = await callGatewayStream("tools/call", {
+      const { result, error: streamError } = await callGatewayStream("tools/call", {
         name,
         arguments: args || {},
       }, async (evt) => {
@@ -234,6 +246,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
       });
 
+      // ★ 2026-12-22 审计修复：流式路径工具失败（Gateway 只发 tool_error）
+      // 此前被静默转换成 content:"null" 的成功响应。现在如实回传 isError。
+      if (streamError) {
+        return {
+          content: [{ type: "text", text: streamError }],
+          isError: true,
+        };
+      }
+
       // MCP 标准返回格式：content 数组
       let resultObj: unknown = result;
       if (typeof result === "string") {
@@ -247,7 +268,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         return { content: (resultObj as { content: Array<{ type: string; text?: string }> }).content };
       }
       return {
-        content: [{ type: "text", text: typeof result === "string" ? result : JSON.stringify(result) }],
+        content: [{
+          type: "text",
+          // ★ 2026-12-22 审计修复：JSON.stringify(undefined) 返回 undefined，
+          // 违反 MCP content.text 必须为 string 的约定。
+          text: typeof result === "string" ? result : (result === undefined ? "" : JSON.stringify(result)),
+        }],
       };
     } catch (streamErr) {
       // 流式失败时回退到同步端点（除非是客户端取消）
@@ -271,7 +297,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   // MCP 标准返回格式：content 数组
   return {
-    content: result?.content || [{ type: "text", text: JSON.stringify(result) }],
+    // ★ 2026-12-22 审计修复：JSON.stringify(undefined) 返回 undefined，
+    // 违反 MCP content.text 必须为 string 的约定。
+    content: result?.content || [{ type: "text", text: result === undefined ? "" : JSON.stringify(result) }],
   };
 });
 

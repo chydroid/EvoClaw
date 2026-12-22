@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import { c, ICONS, section } from "../utils/colors";
-import { apiRequest, checkServer, VERSION, DEFAULT_PORT } from "../utils/api";
+import { apiRequest, checkServer, VERSION, getPort } from "../utils/api";
 
 export function register(program: Command, _shared: (c: Command) => Command, _apply: (o: Record<string, unknown>) => void): void {
   program
@@ -125,7 +125,7 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
       console.log();
       if (serverAlive) {
         console.log(c("green", `${ICONS.ok()} Onboarding check complete!`));
-        console.log(c("gray", `  Dashboard: http://localhost:${DEFAULT_PORT}`));
+        console.log(c("gray", `  Dashboard: http://localhost:${getPort()}`));
       } else {
         console.log(c("yellow", `${ICONS.warn()} Start the gateway first: EvoClaw gateway start`));
         console.log(c("gray", "  Then re-run: EvoClaw onboard"));

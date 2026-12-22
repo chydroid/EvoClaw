@@ -162,6 +162,10 @@ export class TaskDecomposer {
 
     // Build the plan
     const allTasks = [rootTask, ...subTasks];
+    // ★ M6（2026-12-21 审计）：LLM 分解可能产出自依赖或成环的依赖序号，
+    // computeCriticalPath 的回溯循环会因此永不终止并抛异常，整个分解失败。
+    // 构图前先清理依赖图，保证关键路径计算必定收敛。
+    this.sanitizeDependencies(allTasks);
     const criticalPath = this.computeCriticalPath(allTasks);
     const totalComplexity = allTasks.reduce((sum, t) => sum + t.estimatedComplexity, 0);
 
@@ -793,6 +797,57 @@ ${contextInfo}
   }
 
   // ── Critical Path Computation ────────────────────────────
+
+  /**
+   * ★ M6（2026-12-21 审计）：清理依赖图中的自依赖与环。
+   * LLM 分解产出的依赖序号可能让任务依赖自身或彼此成环，
+   * computeCriticalPath 的回溯循环会因此永不终止并抛异常。
+   * 处理：先去自依赖，再迭代破环——每轮 Kahn 拓扑排序后丢弃
+   * 「依赖未入序或排在自身之后」的环边，直至剩余图无环（必然收敛）。
+   */
+  private sanitizeDependencies(tasks: SubTask[]): void {
+    const ids = new Set(tasks.map((t) => t.id));
+    for (const t of tasks) {
+      t.dependencies = t.dependencies.filter((d) => d !== t.id && ids.has(d));
+    }
+
+    let changed = true;
+    while (changed) {
+      changed = false;
+      // Kahn 拓扑排序
+      const inDegree = new Map<string, number>();
+      for (const t of tasks) inDegree.set(t.id, t.dependencies.length);
+      const order: string[] = [];
+      const queue = tasks.filter((t) => inDegree.get(t.id) === 0).map((t) => t.id);
+      while (queue.length > 0) {
+        const u = queue.shift()!;
+        order.push(u);
+        for (const t of tasks) {
+          if (t.dependencies.includes(u)) {
+            const deg = (inDegree.get(t.id) ?? 1) - 1;
+            inDegree.set(t.id, deg);
+            if (deg === 0) queue.push(t.id);
+          }
+        }
+      }
+      const position = new Map(order.map((id, i) => [id, i]));
+
+      // 仅保留严格前向的边（依赖在拓扑序中排在自身之前），环边丢弃
+      for (const t of tasks) {
+        const ti = position.get(t.id);
+        const kept: string[] = [];
+        for (const d of t.dependencies) {
+          const di = position.get(d);
+          if (di !== undefined && ti !== undefined && di < ti) {
+            kept.push(d);
+          } else {
+            changed = true;
+          }
+        }
+        t.dependencies = kept;
+      }
+    }
+  }
 
   private computeCriticalPath(tasks: SubTask[]): string[] {
     if (tasks.length === 0) return [];

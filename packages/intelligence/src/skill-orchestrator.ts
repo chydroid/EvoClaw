@@ -155,7 +155,10 @@ export class SkillOrchestrator {
         if (remaining.size > 0) {
           const unresolved = [...remaining].join(", ");
           plan.status = "failed";
-          return {
+          // ★ 2026-12-22 审计修复：死锁早退此前不写 results 台账，与正常
+          // 完成路径（下方 this.results.set）不一致——getResult(planId)
+          // 查不到死锁结果，调用方按「无记录」处理而非「失败记录」。
+          const deadlockResult: OrchestrationResult = {
             planId,
             success: false,
             results: stepResults,
@@ -163,6 +166,8 @@ export class SkillOrchestrator {
             totalDuration: Date.now() - startTime,
             error: `Deadlock detected: could not resolve dependencies for steps [${unresolved}]`,
           };
+          this.results.set(planId, deadlockResult);
+          return deadlockResult;
         }
         break;
       }
@@ -414,7 +419,13 @@ export class SkillOrchestrator {
       const obj = safeOutput(output as Record<string, unknown>);
       for (const [key, value] of Object.entries(obj)) {
         if (strategy === "append" && Array.isArray(accumulated[key]) && Array.isArray(value)) {
-          (accumulated[key] as unknown[]).push(...(value as unknown[]));
+          // ★ 2026-12-22 审计修复：`push(...value)` 对超大数组（约 10 万+
+          // 元素）展开为巨量实参，触发 RangeError 超栈，该步被记为失败。
+          // 改为循环逐项 push，行为等价且无参数上限。
+          const target = accumulated[key] as unknown[];
+          for (const item of value as unknown[]) {
+            target.push(item);
+          }
         } else if (accumulated[key] !== null && typeof accumulated[key] === "object" && value !== null && typeof value === "object" && !Array.isArray(value)) {
           Object.assign(accumulated[key] as Record<string, unknown>, safeOutput(value as Record<string, unknown>));
         } else {

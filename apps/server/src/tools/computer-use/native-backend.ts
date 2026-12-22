@@ -180,7 +180,10 @@ function escapeSendKeys(text: string): string {
   // {ENTER}/{TAB} —— 否则刚插入的花括号会被再次转义成 {{ENTER}}。
   // R32：反斜杠 \ 在 SendKeys 中也是需转义字符（ALLOWED_KEYS 合法键），
   // 之前漏掉导致 keyPress(["\\"]) 裸拼后被当语法解释。
-  const escaped = text.replace(/([{}[\]()+\^%~\\])/g, "{$1}");
+  // ★ T4（2026-12-21 审计）：反引号是 PowerShell 双引号字符串的转义符，
+  // 而 ALLOWED_KEYS 含反引号键——未转义时裸拼进 psKeyPressScript 的双引号
+  // 串会被当作转义符，导致 PowerShell 解析错误。加入转义集合。
+  const escaped = text.replace(/([{}[\]()+\^%~\\`])/g, "{$1}");
   return escaped
     .replace(/\r\n|\r|\n/g, "{ENTER}")
     .replace(/\t/g, "{TAB}");
@@ -258,8 +261,8 @@ Get-Process | Where-Object { $_.MainWindowTitle -ne '' } | ForEach-Object {
   "$($_.Id)|$($_.MainWindowTitle)"
 }`;
 
-/** Windows 窗口聚焦：按 PID 激活其主窗口（user32 SetForegroundWindow） */
-function psWindowFocusScript(pid: number): string {
+/** Windows 窗口聚焦：按 PID 激活其主窗口（user32 SetForegroundWindow）。★ T5 测试钩子。 */
+export function psWindowFocusScript(pid: number): string {
   return `Add-Type @"
 using System;
 using System.Runtime.InteropServices;
@@ -274,6 +277,10 @@ if ($p -and $p.MainWindowHandle -ne 0) {
   [void][WinFocus]::SetForegroundWindow($p.MainWindowHandle);
 } else {
   [Console]::Error.Write("no-main-window");
+  // ★ T5（2026-12-21 审计）：此前只写 stderr 不设退出码，PowerShell 仍以 0
+  // 退出，execFileSync 不抛错、工具层误报 success:true。显式 exit 1 让
+  // 无主窗口的聚焦失败以非零码暴露。
+  exit 1;
 }`;
 }
 
@@ -676,16 +683,7 @@ export class NativeComputerBackend implements ComputerBackend {
         .toString("utf8")
         .trim();
       if (!out) return [];
-      return out.split("\n").map((line) => {
-        const id = line.slice(0, 10).trim();
-        const rest = line.slice(11).trim();
-        const title = rest.split(/\s{2,}/).slice(1).join(" ") || rest;
-        return {
-          id,
-          title,
-          bounds: { x: 0, y: 0, width: 0, height: 0 },
-        };
-      });
+      return parseWmctrlList(out);
     }
     // Windows 窗口列表需要更复杂的 EnumWindows，暂不支持，返回空
     return [];
@@ -780,6 +778,27 @@ export function cliclickTypeCommands(text: string): string[] {
 /** R32 测试钩子：SendKeys 单字符键转义（keyPress 与 keyType 同判）。 */
 export function sendKeysChar(key: string): string {
   return escapeSendKeys(key);
+}
+
+/**
+ * 解析 `wmctrl -l` 输出为窗口列表。
+ * 行格式：`<window-id>  <desktop>  <hostname>  <title>`。
+ * ★ T3（2026-12-21 审计）测试钩子：旧实现 slice(1) 只去掉桌面号，
+ * hostname 被拼进标题；slice(2) 去掉桌面号与 hostname 两段。
+ */
+export function parseWmctrlList(
+  out: string,
+): Array<{ id: string; title: string; bounds: { x: number; y: number; width: number; height: number } }> {
+  return out.split("\n").map((line) => {
+    const id = line.slice(0, 10).trim();
+    const rest = line.slice(11).trim();
+    const title = rest.split(/\s{2,}/).slice(2).join(" ") || rest;
+    return {
+      id,
+      title,
+      bounds: { x: 0, y: 0, width: 0, height: 0 },
+    };
+  });
 }
 
 /** R35 测试钩子：core 白名单里的每个键在 macOS 都必须有 cliclick 映射。 */

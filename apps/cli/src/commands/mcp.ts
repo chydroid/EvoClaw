@@ -3,7 +3,17 @@ import * as path from "path";
 import * as fs from "fs";
 import * as child_process from "child_process";
 import { c, ICONS } from "../utils/colors";
-import { apiRequest, checkServer, authFailureHint } from "../utils/api";
+import { apiRequest, checkServer, authFailureHint, detectPort } from "../utils/api";
+
+/**
+ * MCP serve 连向 Gateway 的 URL。
+ *
+ * ★ C4（2026-12-21 审计）：必须走 detectPort()（环境变量 → .env → 27788）；
+ *   此前直接 `process.env.EvoClaw_PORT || "27788"` 绕过 .env，端口配置不生效。
+ */
+export function mcpGatewayUrl(): string {
+  return `http://localhost:${detectPort()}`;
+}
 
 export function register(program: Command, _shared: (c: Command) => Command, _apply: (o: Record<string, unknown>) => void): void {
   const mcp = program
@@ -428,7 +438,7 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
       }
       const env: Record<string, string | undefined> = { ...process.env };
       if (!env.EVOCLAW_GATEWAY_URL) {
-        env.EVOCLAW_GATEWAY_URL = `http://localhost:${process.env.EvoClaw_PORT || "27788"}`;
+        env.EVOCLAW_GATEWAY_URL = mcpGatewayUrl();
       }
       // R31：用 process.execPath 而非裸 "node"（与 gateway.ts / launch.mjs 一致）。
       const child = child_process.spawn(process.execPath, [mcpScript], {

@@ -108,7 +108,11 @@ export class EvolutionABTest {
    */
   recordSkillResult(skillId: string, success: boolean): boolean {
     this.expireOldTests();
-    for (const test of this.tests.values()) {
+    // ★ S3（2026-12-21 审计）：Map 按插入序遍历，此前命中第一个（最旧）
+    // 未结束测试即返回，同一技能在飞的多个测试中，新测试永远收不到归因，
+    // 与注释「找到该技能最近的未结束测试」相反。改为逆序（最新优先）。
+    const tests = Array.from(this.tests.values()).reverse();
+    for (const test of tests) {
       if (test.skillId !== skillId || test.concluded) continue;
       this.recordResult(test.testId, "B", success);
       return true;

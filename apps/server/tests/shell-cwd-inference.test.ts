@@ -142,6 +142,76 @@ describe("collapseWorkspaceRootAlias — workspace 根别名确定性折叠", ()
 });
 
 /**
+ * T1（2026-12-21 审计）：折叠必须**引号感知**。
+ *
+ * 引号内的 `data/workspace/` 是数据（printf 字面量、grep 模式、python -c 源码），
+ * 剥掉会静默改语义；引号外的路径参数才是要折叠的别名。
+ * 8c449f3 只给 scheduler 路径做了 quote-aware（stripWorkspacePrefixOutsideQuotes），
+ * shell_exec 路径此前未同步，与 scheduler 同族残留。
+ */
+describe("collapseWorkspaceRootAlias — 引号感知（T1 审计修复）", () => {
+  const wsRoot = path.join(workspaceDir, "eval15", "alias-quote-probe");
+  const sub = path.join(wsRoot, "sub");
+
+  beforeAll(() => {
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(path.join(wsRoot, "real.txt"), "x", "utf-8");
+  });
+  afterAll(() => {
+    fs.rmSync(wsRoot, { recursive: true, force: true });
+  });
+
+  it("单引号内字面量原样保留", () => {
+    const out = collapseWorkspaceRootAlias("printf 'data/workspace/x'", wsRoot, wsRoot);
+    expect(out).toBe("printf 'data/workspace/x'");
+  });
+
+  it("双引号内（grep 模式）原样保留", () => {
+    const out = collapseWorkspaceRootAlias('grep -r "data/workspace/" .', wsRoot, wsRoot);
+    expect(out).toBe('grep -r "data/workspace/" .');
+  });
+
+  it("反引号内原样保留", () => {
+    const out = collapseWorkspaceRootAlias("echo `data/workspace/x`", wsRoot, wsRoot);
+    expect(out).toBe("echo `data/workspace/x`");
+  });
+
+  it("python3 -c 双引号内的源码原样保留（内层单引号也是数据）", () => {
+    const cmd = 'python3 -c "print(\'data/workspace/x\')"';
+    expect(collapseWorkspaceRootAlias(cmd, wsRoot, wsRoot)).toBe(cmd);
+  });
+
+  it("双引号内转义引号不闭合：\"data/workspace/ 仍按引号内处理", () => {
+    const cmd = 'echo "x\\"data/workspace/y"';
+    expect(collapseWorkspaceRootAlias(cmd, wsRoot, wsRoot)).toBe(cmd);
+  });
+
+  it("同一命令：引号外折叠、引号内保留（不劈成两个基准）", () => {
+    const out = collapseWorkspaceRootAlias('cat data/workspace/real.txt && printf "data/workspace/x"', wsRoot, wsRoot);
+    expect(out).toBe('cat real.txt && printf "data/workspace/x"');
+  });
+
+  it("引号外路径仍按根模式折叠（回归不破）", () => {
+    const out = collapseWorkspaceRootAlias("cat data/workspace/real.txt", wsRoot, wsRoot);
+    expect(out).toBe("cat real.txt");
+  });
+
+  it("引号包裹的路径即使目标存在也不折叠（引号优先于存在性门禁）", () => {
+    const out = collapseWorkspaceRootAlias('cat "data/workspace/real.txt"', sub, wsRoot);
+    expect(out).toBe('cat "data/workspace/real.txt"');
+  });
+
+  it("末尾 data/workspace/ 无后继字符 → 不匹配（保留原 lookahead 语义）", () => {
+    expect(collapseWorkspaceRootAlias("rm data/workspace/", wsRoot, wsRoot)).toBe("rm data/workspace/");
+  });
+
+  it("反斜杠写法在引号内同样保留", () => {
+    const out = collapseWorkspaceRootAlias('echo "data\\workspace\\x"', wsRoot, wsRoot);
+    expect(out).toBe('echo "data\\workspace\\x"');
+  });
+});
+
+/**
  * execute_code 语言推断（2026-11-26 会话取证）。
  *
  * 事故：`language` 省略时旧实现一律按 node 跑，9 次缺 language 的调用里

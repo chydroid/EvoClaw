@@ -307,7 +307,13 @@ export function registerDocumentTools(
     if (pseudoDenyX) return { success: false, error: pseudoDenyX };
     // 词法路径穿越优先于沙箱外策略：明确的 ../ 越界要给专属错误。
     const pathError = validatePathWithinBase(resolvedPath, fsBase);
-    if (pathError) return { success: false, error: pathError };
+    // ★ 2026-12-22 审计修复：此前 `if (pathError)` 无条件拦截，与
+    // create_docx 的 `pathError && insideFsBase` 口径矛盾——docx 在策略
+    // 明确 allow 沙箱外时跳过词法边界检查（策略本身就允许越界），
+    // xlsx/pptx 却拒绝同一路径，实现与自身注释（「与 create_docx 共用
+    // 沙箱外写策略、行为一致」）直接冲突。统一为 docx 口径。
+    const insideFsBaseX = resolvedPath === path.resolve(fsBase) || resolvedPath.startsWith(path.resolve(fsBase) + path.sep);
+    if (pathError && insideFsBaseX) return { success: false, error: pathError };
     // 与 create_docx 共用沙箱外写策略（risky 档下 docx/xlsx/pptx 行为一致）
     const policyErrorX = checkOfficeWritePolicy(resolvedPath, "xlsx_create");
     if (policyErrorX) return { success: false, error: policyErrorX };
@@ -378,7 +384,10 @@ export function registerDocumentTools(
     if (pseudoDenyP) return { success: false, error: pseudoDenyP };
     // 词法路径穿越优先于沙箱外策略
     const pathError = validatePathWithinBase(resolvedPath, fsBase);
-    if (pathError) return { success: false, error: pathError };
+    // ★ 2026-12-22 审计修复：同 create_xlsx——与 create_docx 统一口径，
+    // 策略明确 allow 沙箱外时不适用词法边界检查。
+    const insideFsBaseP = resolvedPath === path.resolve(fsBase) || resolvedPath.startsWith(path.resolve(fsBase) + path.sep);
+    if (pathError && insideFsBaseP) return { success: false, error: pathError };
     // 与 create_docx 共用沙箱外写策略（risky 档下 docx/xlsx/pptx 行为一致）
     const policyErrorP = checkOfficeWritePolicy(resolvedPath, "pptx_create");
     if (policyErrorP) return { success: false, error: policyErrorP };

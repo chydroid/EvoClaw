@@ -101,6 +101,14 @@ export class CrossProcessLock {
     }
   }
 
+  /** 轮询等待一个间隔（定时器 unref，不阻止进程退出） */
+  private async pollWait(): Promise<void> {
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, CrossProcessLock.POLL_INTERVAL_MS);
+      t.unref?.();
+    });
+  }
+
   async acquire(timeoutMs: number = CrossProcessLock.DEFAULT_TIMEOUT_MS): Promise<void> {
     // 锁目录不可用（构造时已探明：目录不存在且无法创建）→ 立即上抛，
     // 让调用方走降级路径，而不是按「EEXIST」语义忙轮询到超时。
@@ -130,35 +138,71 @@ export class CrossProcessLock {
           // 后者治「活而卡死」持有者（deadlock / 悬挂挂载）的无限期锁饥饿。
           const lockAge = Number.isFinite(data.acquiredAt) ? Date.now() - data.acquiredAt : Infinity;
           if (!this.isProcessAlive(data.pid) || lockAge > CrossProcessLock.MAX_LOCK_HOLD_MS) {
-            // Stale lock — 带 token 的 CAS 抢占，避免 TOCTOU 竞态：
-            // 两个进程同时判 stale 时，都尝试 rename 带特定 token 的锁文件，
-            // 只有 token 匹配的那次 rename 成功；另一个的 rename 因文件已变化而失败。
+            // Stale lock — 抢占。
+            // ★ I1（2026-12-21 审计）：旧实现「重读校验 → rename 抢占」存在 TOCTOU
+            //   窗口：锁在「校验→rename」之间被新持有者 wx 替换时，rename 会把**新锁**
+            //   移走，旧持有者仍以为持锁、新持有者随后 wx 成功 → 双持（互斥失效）。
+            //   现改为原子 CAS：O_EXCL 认领文件串行化抢占者 + open(r+) 钉住锁文件
+            //   inode + 经 fd 复核内容 + 向同一 fd 原子写入新锁 + 写后校验路径 inode。
+            //   锁被替换时写入落在孤儿 inode、路径 inode 不符 → 放弃，绝不移动/删除
+            //   未经复核的锁文件。
             const expectedToken = data.token;
-            const staleTmp = `${this.lockPath}.${process.pid}.${expectedToken ?? "nontok"}.stale`;
+            const claimPath = `${this.lockPath}.claim.${process.pid}`;
+            const claimData = JSON.stringify({ pid: process.pid, acquiredAt: Date.now() });
+            let claimHeld = false;
             try {
-              // CAS：rename 前重新读取锁文件，确认它仍是我们读到的那个 stale 内容
-              // （pid+token 匹配）。若已被其他进程替换为新锁（wx 创建成功），
-              // 则当前锁持有者是活进程，本轮放弃，进入轮询等待。
-              const reRead = fsSync.readFileSync(this.lockPath, "utf-8");
-              const reData = JSON.parse(reRead) as { pid: number; token?: string };
-              if (reData.pid !== data.pid || reData.token !== expectedToken) {
-                // 锁已被替换为其他进程持有的锁（或仍是活锁），不抢，等待其释放
-                await new Promise((resolve) => {
-                  const t = setTimeout(resolve, CrossProcessLock.POLL_INTERVAL_MS);
-                  t.unref?.();
-                });
-                continue;
+              // 1) O_EXCL 认领：只有一个抢占者进入；认领超龄（抢占者中途死亡）清理重认
+              while (true) {
+                try {
+                  fsSync.writeFileSync(claimPath, claimData, { flag: "wx" });
+                  claimHeld = true;
+                  break;
+                } catch (claimErr: unknown) {
+                  if ((claimErr as NodeJS.ErrnoException)?.code !== "EEXIST") throw claimErr;
+                  try {
+                    const claim = JSON.parse(fsSync.readFileSync(claimPath, "utf-8")) as { acquiredAt: number };
+                    if (Date.now() - claim.acquiredAt <= CrossProcessLock.MAX_LOCK_HOLD_MS) {
+                      await this.pollWait();
+                      continue;
+                    }
+                  } catch {
+                    // 认领文件损坏/不可读 → 清理后重认
+                  }
+                  try { fsSync.unlinkSync(claimPath); } catch { /* ignore */ }
+                }
               }
-              fsSync.renameSync(this.lockPath, staleTmp);
-              try { fsSync.unlinkSync(staleTmp); } catch { /* ignore */ }
-            } catch (renameErr: unknown) {
-              const rcode = (renameErr as NodeJS.ErrnoException)?.code;
-              if (rcode === "ENOENT") {
-                // 另一个进程已经处理了 stale lock，直接重试创建
-              } else if (rcode === "EEXIST") {
-                // CAS 失败：文件在我们读取和 rename 之间已被替换
-              } else {
-                throw renameErr;
+              // 2) fd 钉住 inode 的原子 CAS
+              const token = randomUUID();
+              const lockBuf = Buffer.from(JSON.stringify({ pid, token, acquiredAt: Date.now() }), "utf-8");
+              try {
+                const fd = fsSync.openSync(this.lockPath, "r+");
+                try {
+                  const st = fsSync.fstatSync(fd);
+                  const buf = Buffer.alloc(4096);
+                  const n = fsSync.readSync(fd, buf, 0, buf.length, 0);
+                  const reData = JSON.parse(buf.subarray(0, n).toString("utf-8")) as { pid: number; token?: string };
+                  if (reData.pid === data.pid && reData.token === expectedToken) {
+                    // 同一 fd → 同一 inode：原子写入新锁，truncate 到精确长度
+                    fsSync.writeSync(fd, lockBuf, 0, lockBuf.length, 0);
+                    fsSync.ftruncateSync(fd, lockBuf.length);
+                    // 写后校验路径仍指向该 inode，否则锁已被替换（写入落在孤儿 inode）
+                    if (fsSync.statSync(this.lockPath).ino === st.ino) {
+                      this.heldToken = token;
+                      return;
+                    }
+                  }
+                  // 锁已被替换为其他进程持有的锁（或仍是活锁），不抢，等待其释放
+                  await this.pollWait();
+                } finally {
+                  fsSync.closeSync(fd);
+                }
+              } catch (openErr: unknown) {
+                if ((openErr as NodeJS.ErrnoException)?.code !== "ENOENT") throw openErr;
+                // 锁文件已被其他抢占者清掉：路径上无锁，回到循环顶直接尝试 wx 创建
+              }
+            } finally {
+              if (claimHeld) {
+                try { fsSync.unlinkSync(claimPath); } catch { /* ignore */ }
               }
             }
             continue;
@@ -172,10 +216,7 @@ export class CrossProcessLock {
           }
           continue;
         }
-        await new Promise((resolve) => {
-          const t = setTimeout(resolve, CrossProcessLock.POLL_INTERVAL_MS);
-          t.unref?.();
-        });
+        await this.pollWait();
       }
     }
     throw new Error(`Lock acquisition timed out after ${timeoutMs}ms: ${this.lockPath}`);

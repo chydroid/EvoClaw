@@ -6,7 +6,7 @@ import * as os from "os";
 import * as crypto from "crypto";
 import { atomicWriteFileSync, migrateLegacyConfig, persistMigratedConfig, LEGACY_CONFIG_MIGRATION_RULES, getPathValue } from "@evoclaw/core";
 import { c, ICONS, divider, section } from "../utils/colors";
-import { VERSION, DEFAULT_PORT, apiRequest, checkServer } from "../utils/api";
+import { VERSION, DEFAULT_PORT, apiRequest, checkServer, getPort } from "../utils/api";
 
 interface CheckResult {
   name: string;
@@ -14,6 +14,21 @@ interface CheckResult {
   detail: string;
   fix?: string;
   severity?: "warning" | "error";
+}
+
+/** 解析 .env 文本为键值映射（引号包裹的值去引号；# 注释与空行跳过） */
+function parseEnvMap(content: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of content.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    const val = trimmed.slice(eq + 1).trim().replace(/^["']|["']$/g, "");
+    if (key) out[key] = val;
+  }
+  return out;
 }
 
 export function register(program: Command, _shared: (c: Command) => Command, _apply: (o: Record<string, unknown>) => void): void {
@@ -87,26 +102,30 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
       }
 
       if (envContent) {
-        const jwtOk = !!(process.env.JWT_SECRET && process.env.JWT_SECRET.length >= 16);
+        // ★ C3：CLI 进程不载入 .env，必须从 envContent 解析键值（process.env 优先，
+        //   已导出的环境变量覆盖 .env 值），否则 .env 已配置时仍报假阴性。
+        const envVars = parseEnvMap(envContent);
+
+        const jwtSecret = process.env.JWT_SECRET ?? envVars["JWT_SECRET"];
         checks.push({
           name: "JWT_SECRET",
-          ok: jwtOk,
-          detail: process.env.JWT_SECRET ? `${process.env.JWT_SECRET.length} chars` : "Not set or too short (<16)",
+          ok: !!(jwtSecret && jwtSecret.length >= 16),
+          detail: jwtSecret ? `${jwtSecret.length} chars` : "Not set or too short (<16)",
           fix: "Run: EvoClaw setup",
           severity: "error",
         });
 
-        const portOk = !!(process.env.EvoClaw_PORT && /^\d+$/.test(process.env.EvoClaw_PORT));
+        const portRaw = process.env.EvoClaw_PORT ?? envVars["EvoClaw_PORT"];
         checks.push({
           name: "EvoClaw_PORT",
-          ok: portOk,
-          detail: process.env.EvoClaw_PORT || "Not set",
+          ok: !!(portRaw && /^\d+$/.test(portRaw)),
+          detail: portRaw || "Not set",
           fix: "Set EvoClaw_PORT in .env (e.g. EvoClaw_PORT=3000)",
           severity: "warning",
         });
 
-        const envVars = envContent.split("\n").filter(l => l.trim() && !l.startsWith("#"));
-        checks.push({ name: "Config variables", ok: envVars.length >= 2, detail: `${envVars.length} entries` });
+        const envVarCount = Object.keys(envVars).length;
+        checks.push({ name: "Config variables", ok: envVarCount >= 2, detail: `${envVarCount} entries` });
       }
 
       // 3. Directory structure
@@ -170,7 +189,9 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
       checks.push({
         name: "Gateway service",
         ok: serverOk,
-        detail: serverOk ? `Running on port ${DEFAULT_PORT}` : "Not running",
+        // ★ C7（2026-12-21 审计）：checkServer 探测到真实端口后已 setPort，
+        // 详情须用 getPort()，否则服务跑在其他端口时显示初始快照端口。
+        detail: serverOk ? `Running on port ${getPort()}` : "Not running",
         fix: "Start service: EvoClaw gateway start",
         severity: "warning",
       });
@@ -217,6 +238,11 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
         }
       }
 
+      // ★ C2：有 error 级检查失败即置退出码 1（CI 健康门禁依赖），JSON 路径同样生效。
+      const errors = checks.filter(c => c.severity === "error" && !c.ok).length;
+      const warnings = checks.filter(c => c.severity === "warning" && !c.ok).length;
+      process.exitCode = errors > 0 ? 1 : 0;
+
       // Output
       if (isJson) {
         console.log(JSON.stringify({
@@ -225,8 +251,8 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
           summary: {
             total: checks.length,
             passed: checks.filter(c => c.ok).length,
-            errors: checks.filter(c => c.severity === "error" && !c.ok).length,
-            warnings: checks.filter(c => c.severity === "warning" && !c.ok).length,
+            errors,
+            warnings,
           },
           checks: checks.map(c => ({ name: c.name, ok: c.ok, detail: c.detail, severity: c.severity, fix: c.fix })),
         }, null, 2));
@@ -245,8 +271,6 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
         }
       }
 
-      const errors = checks.filter(c => c.severity === "error" && !c.ok).length;
-      const warnings = checks.filter(c => c.severity === "warning" && !c.ok).length;
       const allOk = errors === 0 && warnings === 0;
 
       console.log(divider());

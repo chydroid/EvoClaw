@@ -25,6 +25,9 @@ export default function SecretsManagerPage() {
   const [showGenerateKey, setShowGenerateKey] = useState(false);
   const [showReveal, setShowReveal] = useState(false);
   const revealValueRef = useRef<string>("");
+  // ★ U7（2026-12-21 审计）：服务端 /api/secrets/:name/get 恒定返回掩码值，
+  // 弹窗必须明确提示，避免用户误以为看到真实密钥。
+  const revealMaskedRef = useRef(false);
 
   const [regName, setRegName] = useState("");
   const regValueRef = useRef<HTMLInputElement>(null);
@@ -117,6 +120,7 @@ export default function SecretsManagerPage() {
     try {
       const res = await secretsApi.get(name);
       revealValueRef.current = res.value;
+      revealMaskedRef.current = res.masked === true;
       setShowReveal(true);
     } catch (err: unknown) {
       showToast(err instanceof Error ? err.message : t("secrets.get_fail", "获取密钥失败"), "error");
@@ -308,9 +312,18 @@ export default function SecretsManagerPage() {
       {showReveal && (
         <Modal
           title={t("secrets.secret_value")}
-          onClose={() => { setShowReveal(false); revealValueRef.current = ""; }}
-          footer={<SecondaryButton onClick={() => { setShowReveal(false); revealValueRef.current = ""; }}>{t("secrets.close", "关闭")}</SecondaryButton>}
+          onClose={() => { setShowReveal(false); revealValueRef.current = ""; revealMaskedRef.current = false; }}
+          footer={<SecondaryButton onClick={() => { setShowReveal(false); revealValueRef.current = ""; revealMaskedRef.current = false; }}>{t("secrets.close", "关闭")}</SecondaryButton>}
         >
+          {revealMaskedRef.current && (
+            <div style={{
+              padding: "8px 12px", marginBottom: "12px", borderRadius: "8px",
+              background: "var(--bg-warning, #fff3cd)", color: "var(--text-primary, #856404)",
+              fontSize: "13px", border: "1px solid var(--border)",
+            }}>
+              {t("secrets.masked_notice", "服务端仅返回掩码值（已脱敏），此非真实密钥。")}
+            </div>
+          )}
           <pre style={{
             margin: 0, padding: "12px", borderRadius: "8px",
             background: "var(--bg-input)", color: "var(--text-primary)",

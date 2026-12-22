@@ -1542,8 +1542,11 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
         clearTimeout(timeoutId);
         abortControllerRef.current = null;
         if (fetchErr instanceof DOMException && fetchErr.name === "AbortError") {
+          // ★ 2026-12-22 审计修复：标志**不在此复位**——与 SSE 阶段 catch
+          // 同口径。此处 return 仍会执行外层 finally 的自动出队；若先复位
+          // 标志，finally 读到的 aborted 恒为 false，用户中止后 300ms 下一条
+          // 仍被静默自动发送。复位统一收口到 finally（读后即复位）。
           const wasUserAbort = userAbortedRef.current;
-          userAbortedRef.current = false;
           const abortMsg = wasUserAbort
             ? t("chat.stopped")
             : t("chat.timeout");
@@ -1887,8 +1890,10 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
           }
         } catch (readErr) {
           if (readErr instanceof DOMException && readErr.name === "AbortError") {
+            // ★ U4（2026-12-21 审计）：标志**不在此复位**——return 仍会执行
+            // finally 的自动出队；此处复位会让 finally 看不到中止。
+            // 复位统一收口到 finally（读后即复位，见 auto-dequeue 前）。
             const wasUserAbort = userAbortedRef.current;
-            userAbortedRef.current = false;
             const abortMsg = wasUserAbort ? t("chat.stopped") : t("chat.timeout_short");
             setMessages((prev) =>
               prev.map((m) =>
@@ -2091,8 +2096,16 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
       }
       liveReasoningRef.current = "";
 
+      // ★ U4（2026-12-21 审计）：用户中止后不得自动出队下一条。
+      // 中止路径的 catch 以 return 退出，仍会执行本 finally；旧实现无条件
+      // 出队且 catch 已先行复位标志，中止后 300ms 下一条仍自动发出（静默
+      // 覆盖用户中止）。此处先读并复位标志，为 true 时只清空队列不自动发送。
+      const aborted = userAbortedRef.current;
+      userAbortedRef.current = false;
+
       // Auto-dequeue next message if queue has items
       setMessageQueue(prev => {
+        if (aborted) return [];
         if (prev.length > 0 && sessionId) {
           const nextMsg = prev[0];
           const remaining = prev.slice(1);

@@ -15,7 +15,9 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { registerBrowserCompletionTools } from "../src/tools/browser-completion-tools";
+import { registerBrowserTools } from "../src/tools/browser-tools";
 import { BrowserVault } from "@evoclaw/agent";
+import { ServiceRegistry } from "@evoclaw/core";
 
 interface Registered {
   name: string;
@@ -474,4 +476,75 @@ describe("browser_exec", () => {
     expect(out.success).toBe(false);
     expect(out.error).toContain("timed out after 1s");
   }, 10_000);
+});
+
+describe("browser_act fill 参数校验（2026-12-22 审计修复）", () => {
+  interface ActRegistered {
+    name: string;
+    definition: { name: string; description: string; parameters: Record<string, unknown> };
+    handler: (params: Record<string, unknown>) => Promise<unknown>;
+  }
+
+  /** browser_act 注册在 registerBrowserTools 下，需独立搭最小 harness */
+  function createActHarness(fillForm: Mock) {
+    const registered: ActRegistered[] = [];
+    const executor = {
+      registerTool(name: string, definition: ActRegistered["definition"], handler: ActRegistered["handler"]) {
+        registered.push({ name, definition, handler });
+      },
+    };
+    const registry = new ServiceRegistry();
+    registry.registerService("permissionManager", {
+      requestPermission: vi.fn(() => ({ id: "r1", status: "approved" })),
+    });
+    registerBrowserTools(
+      executor as never,
+      {} as never,
+      { fillForm } as never,
+      registry,
+      { publish: async () => undefined } as never,
+      {} as never
+    );
+    return {
+      byName: (n: string) => registered.find((r) => r.name === n)!,
+    };
+  }
+
+  it("fields 非数组显式报错，不抛 TypeError", async () => {
+    // 修复前 JSON.parse 只验证语法：`{}` 等合法 JSON 通过后 for..of
+    // 对非可迭代对象抛 TypeError，模型拿到泛化错误
+    const fillForm = vi.fn();
+    const h = createActHarness(fillForm);
+    const out = (await h.byName("browser_act").handler({
+      action: "fill",
+      fields: "{}",
+    })) as Record<string, unknown>;
+    expect(out.success).toBe(false);
+    expect(String(out.error)).toContain("fields must be a JSON array");
+    expect(fillForm).not.toHaveBeenCalled();
+  });
+
+  it("fields 元素缺字符串 selector/value 显式报错", async () => {
+    const fillForm = vi.fn();
+    const h = createActHarness(fillForm);
+    const out = (await h.byName("browser_act").handler({
+      action: "fill",
+      fields: JSON.stringify([{ selector: "#a" }]),
+    })) as Record<string, unknown>;
+    expect(out.success).toBe(false);
+    expect(String(out.error)).toContain("string selector and value");
+    expect(fillForm).not.toHaveBeenCalled();
+  });
+
+  it("合法 fields 正常调用 fillForm", async () => {
+    const fillForm = vi.fn(async () => undefined);
+    const h = createActHarness(fillForm);
+    const out = (await h.byName("browser_act").handler({
+      action: "fill",
+      fields: JSON.stringify([{ selector: "#a", value: "v1" }]),
+    })) as Record<string, unknown>;
+    expect(out.success).toBe(true);
+    expect(out.fieldCount).toBe(1);
+    expect(fillForm).toHaveBeenCalledTimes(1);
+  });
 });

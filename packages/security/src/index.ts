@@ -96,6 +96,10 @@ export {
   INVISIBLE_CHARS,
   detectInvisibleChars,
   isDestructiveCommand,
+  parseRmInvocations,
+  isRecursiveForceRm,
+  isRecursiveRm,
+  isForceRm,
 } from "./command-guard";
 export type {
   HardlinePattern,
@@ -104,6 +108,8 @@ export type {
   DangerousCheckResult,
   CommandGuardAction,
   CommandGuardResult,
+  RmOptionFlags,
+  RmInvocation,
 } from "./command-guard";
 
 // File Safety — 文件写入/读取安全护栏（敏感文件保护）

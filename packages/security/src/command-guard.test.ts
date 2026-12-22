@@ -3,6 +3,12 @@ import {
   stripAnsi,
   normalizeCommand,
   checkHardline,
+  checkDangerous,
+  isDestructiveCommand,
+  parseRmInvocations,
+  isRecursiveForceRm,
+  isRecursiveRm,
+  isForceRm,
   HARDLINE_PATTERNS,
   ENV_VAR_NAME_DENYLIST,
   isEnvVarDenied,
@@ -223,6 +229,26 @@ describe("command-guard > checkHardline", () => {
     expect(result.normalizedCommand).toBe("rm -rf /");
   });
 
+  // ── 2026-12-22 审计修复回归 ──
+  it("阻止重定向结尾的 rm -rf（_RM_TAIL 含 > <）", () => {
+    expect(checkHardline("rm -rf />/dev/null").blocked).toBe(true);
+    expect(checkHardline("rm -rf / 2>&1").blocked).toBe(true);
+    expect(checkHardline("rm -rf / < /dev/null").blocked).toBe(true);
+  });
+
+  it("阻止 bash -c 粘连载荷（bash -creboot）", () => {
+    expect(checkHardline("bash -creboot").blocked).toBe(true);
+  });
+
+  it("阻止无参 flag 后跟 -c 载荷（bash -u -c reboot）", () => {
+    expect(checkHardline("bash -u -c reboot").blocked).toBe(true);
+  });
+
+  it("阻止 rm -- 选项终止符后的越界目标", () => {
+    expect(checkHardline("rm -rf -- /").blocked).toBe(true);
+    expect(checkHardline("rm -rf / --").blocked).toBe(true);
+  });
+
   // ── 地板投影族（hermes alignment round15，端口 b2a9525 #131563/#131590）──
   // 包装器前缀把系统动词藏到 _CMDPOS 锚点之后；地板投影（wrapper 剥离 +
   // 重定向空白化 + 载体抽离）把它们放回锚点。
@@ -411,5 +437,92 @@ describe("command-guard > detectInvisibleChars", () => {
   it("检测 BOM", () => {
     const result = detectInvisibleChars("\ufeffhello");
     expect(result).toContain("U+FEFF");
+  });
+});
+
+// ═══════════════════════════════════════════════════════════
+// 2026-12-21 审计 G2：rm 短/长选项等价集（单点解析，三层共用）
+// 旧实现只认短选项，`rm --recursive --force ./dir` 等长选项/混合组合全部漏判
+// ═══════════════════════════════════════════════════════════
+
+describe("command-guard > rm 选项解析（G2 短/长等价集）", () => {
+  it("短选项簇：r/f 组合与单选项均正确识别", () => {
+    expect(isRecursiveForceRm("rm -rf ./dir")).toBe(true);
+    expect(isRecursiveForceRm("rm -Rf ./dir")).toBe(true);
+    expect(isRecursiveForceRm("rm -fr ./dir")).toBe(true);
+    expect(isRecursiveForceRm("rm -rvf ./dir")).toBe(true);
+    expect(isRecursiveRm("rm -r ./dir")).toBe(true);
+    expect(isForceRm("rm -f ./dir")).toBe(true);
+  });
+
+  it("长选项：--recursive/--force 任意次序与混合组合均识别", () => {
+    expect(isRecursiveForceRm("rm --recursive --force ./dir")).toBe(true);
+    expect(isRecursiveForceRm("rm --force --recursive ./dir")).toBe(true);
+    expect(isRecursiveForceRm("rm -r --force ./dir")).toBe(true);
+    expect(isRecursiveForceRm("rm --force -r ./dir")).toBe(true);
+    expect(isRecursiveForceRm("rm -rf --force ./dir")).toBe(true);
+    expect(isRecursiveForceRm("rm --force -rf ./dir")).toBe(true);
+    expect(isRecursiveRm("rm --recursive ./dir")).toBe(true);
+    expect(isForceRm("rm --force ./dir")).toBe(true);
+  });
+
+  it("仅强制、无递归不判 r+f 组合（避免误报）", () => {
+    expect(isRecursiveForceRm("rm --force 单文件")).toBe(false);
+    expect(isRecursiveForceRm("rm -f 单文件")).toBe(false);
+    expect(isRecursiveRm("rm --force 单文件")).toBe(false);
+    expect(isForceRm("rm --force 单文件")).toBe(true);
+  });
+
+  it("大小写不敏感，且逐调用分组（r 与 f 分属不同 rm 不组合）", () => {
+    expect(isRecursiveForceRm("RM --RECURSIVE --FORCE /tmp/x")).toBe(true);
+    expect(isRecursiveForceRm("rm -Rf /tmp/x")).toBe(true);
+    expect(isRecursiveForceRm("rm -r a; rm -f b")).toBe(false);
+    expect(isRecursiveRm("rm -r a; rm -f b")).toBe(true);
+  });
+
+  it("GNU 选项可在操作数之后（rm dir -rf / 等价 rm -rf dir /）", () => {
+    expect(isRecursiveForceRm("rm dir -rf /")).toBe(true);
+    expect(isRecursiveForceRm("rm dir --recursive --force /")).toBe(true);
+    expect(parseRmInvocations("rm dir -rf /")[0].target).toBe("dir");
+    // 命令分隔符界定调用边界
+    expect(parseRmInvocations("rm -rf /; echo done")).toHaveLength(1);
+    expect(parseRmInvocations("rm -rf /\nrm -rf ~")).toHaveLength(2);
+    // 目标词含 r/f 字母不再被误判（旧正则把 report 的 r 当递归选项）
+    expect(isRecursiveRm("rm report -v")).toBe(false);
+    expect(isForceRm("rm report -v")).toBe(false);
+  });
+
+  it("parseRmInvocations 解析首个目标 token", () => {
+    const inv = parseRmInvocations("rm -r --force $HOME/x");
+    expect(inv).toHaveLength(1);
+    expect(inv[0].flags).toEqual({ recursive: true, force: true });
+    expect(inv[0].target).toBe("$HOME/x");
+    // 引号包裹的目标原样保留（引号剥离由消费方按语义处理）
+    expect(parseRmInvocations('rm -rf "$HOME"')[0].target).toBe('"$HOME"');
+    // 无目标时 target 为 undefined
+    expect(parseRmInvocations("rm -rf")[0].target).toBeUndefined();
+  });
+
+  it("★ 旧正则漏判的混合组合在 dangerous 层需审批（G2 实证形态）", () => {
+    for (const cmd of [
+      "rm --recursive ./dir",
+      "rm --force ./dir",
+      "rm --recursive --force ./dir",
+      "rm -r --force ./dir",
+      "rm --force -r ./dir",
+      "rm -rf --force ./dir",
+      "rm --force -rf ./dir",
+    ]) {
+      expect(checkDangerous(cmd).needsApproval, cmd).toBe(true);
+    }
+  });
+
+  it("★ 破坏性命令检测：递归（短/长）判破坏，仅强制不判（G2）", () => {
+    for (const cmd of ["rm -r ./dir", "rm -rf ./dir", "rm --recursive ./dir", "rm --recursive --force ./dir", "rm -r --force ./dir"]) {
+      expect(isDestructiveCommand(cmd), cmd).toBe(true);
+    }
+    // 仅强制删除单文件不是破坏性（避免误报，与审计约定一致）
+    expect(isDestructiveCommand("rm --force 单文件")).toBe(false);
+    expect(isDestructiveCommand("rm -f 单文件")).toBe(false);
   });
 });

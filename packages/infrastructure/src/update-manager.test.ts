@@ -62,6 +62,28 @@ describe("UpdateManager", () => {
     it("should handle large version numbers", () => {
       expect(um.compareVersions("100.50.25", "100.50.24")).toBeGreaterThan(0);
     });
+
+    it("should compare prerelease tags per semver numeric rules (I6)", () => {
+      // ★ I6（2026-12-21 审计）：旧实现对整个预发布标签做字典序比较，
+      // "beta.10" 会排在 "beta.2" 之前（'1' < '2'），与语义化版本语义相反。
+      // semver 数字段按数值比较：beta.2 < beta.10。
+      expect(um.compareVersions("1.0.0-beta.2", "1.0.0-beta.10")).toBeLessThan(0);
+      expect(um.compareVersions("1.0.0-beta.10", "1.0.0-beta.2")).toBeGreaterThan(0);
+      // 数字段按数值、字母段按字典序
+      expect(um.compareVersions("1.0.0-alpha.1", "1.0.0-alpha.2")).toBeLessThan(0);
+      expect(um.compareVersions("1.0.0-alpha", "1.0.0-alpha.1")).toBeLessThan(0);
+      expect(um.compareVersions("1.0.0-alpha.1", "1.0.0-alpha")).toBeGreaterThan(0);
+      // 数字段优先级低于字母段（semver 规范）
+      expect(um.compareVersions("1.0.0-1", "1.0.0-alpha")).toBeLessThan(0);
+      expect(um.compareVersions("1.0.0-alpha", "1.0.0-1")).toBeGreaterThan(0);
+      // 同标签相等
+      expect(um.compareVersions("1.0.0-beta.1", "1.0.0-beta.1")).toBe(0);
+      // 预发布版本低于正式版本
+      expect(um.compareVersions("1.0.0-beta.1", "1.0.0")).toBeLessThan(0);
+      expect(um.compareVersions("1.0.0", "1.0.0-rc.1")).toBeGreaterThan(0);
+      // 核心版本优先于预发布标签
+      expect(um.compareVersions("1.0.1-beta.1", "1.0.0")).toBeGreaterThan(0);
+    });
   });
 
   // ── Constructor Config ────────────────────────────

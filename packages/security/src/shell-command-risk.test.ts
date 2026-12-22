@@ -45,6 +45,16 @@ describe("assessShellCommand — critical（必须人工审批）", () => {
     ["rm -rf / --no-preserve-root", "rm_rf_root"],
     ["rm -rf ~", "rm_rf_home"],
     ["rm -rf $HOME", "rm_rf_home"],
+    // ★ 2026-12-21 审计 G2：长选项/混合组合此前漏判（旧正则只认短选项簇）
+    ["rm --recursive --force /", "rm_rf_root"],
+    ["rm --force --recursive /", "rm_rf_root"],
+    ["rm -r --force /", "rm_rf_root"],
+    ["rm --force -r /", "rm_rf_root"],
+    ["rm -rf --force /", "rm_rf_root"],
+    ["rm --force -rf /", "rm_rf_root"],
+    ["rm --recursive --force $HOME", "rm_rf_home"],
+    ["rm -r --force $HOME", "rm_rf_home"],
+    ["rm --recursive --force ~", "rm_rf_home"],
     ["mkfs.ext4 /dev/sda1", "fs_format"],
     ["dd if=/dev/zero of=/dev/sda", "raw_disk_write"],
     ["format C:", "fs_format"],
@@ -267,6 +277,24 @@ describe("assessShellCommand — caution（放行但标记）", () => {
     expect(a.level).toBe("caution");
     // 相对路径可恢复，不该上升到 critical
     expect(requiresApprovalForShellCommand(a)).toBe(false);
+  });
+
+  it("★ G2：长选项/混合组合的相对路径递归删除同样判为 caution（旧正则漏判）", () => {
+    for (const cmd of [
+      "rm --recursive ./build",
+      "rm --recursive --force ./build",
+      "rm -r --force ./build",
+      "rm --force --recursive ./build",
+      "rm -rf --force ./build",
+      "rm --force -rf ./build",
+      // GNU 选项可在操作数之后：不得因首个目标非危险路径而降级为 safe
+      "rm dir -rf /",
+    ]) {
+      const a = assessShellCommand(cmd);
+      expect(a.level, cmd).toBe("caution");
+      expect(a.rule, cmd).toBe("recursive_delete_relative");
+      expect(requiresApprovalForShellCommand(a)).toBe(false);
+    }
   });
 
   it("装包 / git 破坏性操作判为 caution", () => {

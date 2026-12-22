@@ -178,8 +178,12 @@ export interface HardlinePattern {
  *   - `$(rm -rf /)`      → `/` 后是 `)`
  *   - `bash -c "rm -rf /"` → `/` 后是 `"`
  * 这两种都是真的执行删根，必须命中。
+ *
+ * ★ 2026-12-22 审计修复：tail 还须覆盖重定向操作符 `>` `<`——
+ *   `rm -rf />/dev/null`（stdout 重定向）就是执行 `rm -rf /`，
+ *   此前 `/` 后是 `>` 不匹配 tail，硬线地板被整体绕过。
  */
-const _RM_TAIL = String.raw`(?:\s|$|[)\`;|&"'])`;
+const _RM_TAIL = String.raw`(?:\s|$|[)\`;|&"'><])`;
 
 /**
  * Hardline 无条件阻止模式。
@@ -588,10 +592,24 @@ function _shellCPayload(args: string[]): string | null {
       i += 1;
       continue;
     }
-    // 短 option（含 `+` 簇）；bash -o / -O / -u 取下一个词为值
+    // 短 option（含 `+` 簇）；bash -o / -O 取下一个词为值
+    // ★ 2026-12-22 审计修复：① `-c` 粘连值（`bash -creboot` 的 getopt 语义下
+    //   `creboot` 整串即命令）此前完全未解析，载体载荷丢失、`-creboot` 系列
+    //   整体判 safe；② `-u`（nounset）是无参 flag，此前误入 consumesArg，
+    //   导致 `bash -u -c reboot` 跳过 `-c` 载荷。现：c 后粘连字符（非纯
+    //   o/O/u 选项字母）作为内联载荷；consumesArg 仅认 o/O。
     const letters = token.slice(1);
-    if (letters.includes("c")) foundC = true;
-    const consumesArg = letters.includes("o") || letters.includes("O") || letters.includes("u");
+    if (letters.includes("c")) {
+      foundC = true;
+      const cIdx = letters.indexOf("c");
+      const attached = letters.slice(cIdx + 1);
+      // 粘连载荷：c 之后的字符。若仅由取参选项字母（o/O/u）组成，则按 getopt
+      // 语义不是 -c 的载荷（如 `-co reboot` 的 -c 值在下一个词），不内联。
+      if (attached && !/^[oOu]+$/.test(attached)) {
+        inlinePayload = _dequotePayload(attached);
+      }
+    }
+    const consumesArg = letters.includes("o") || letters.includes("O");
     i += 1 + (consumesArg ? 1 : 0);
   }
   if (!foundC) return null;
@@ -861,11 +879,130 @@ function _blankWrapperPrefixes(command: string): string {
   return result;
 }
 
+// ── rm 选项解析（G2/T2 审计修复：短/长选项等价集单点定义）──────────────────
+//
+// GNU rm 的删除语义由「递归(-r/--recursive) + 强制(-f/--force)」组合决定。
+// 旧实现中 dangerous/destructive/caution 三层与定时任务黑名单各自用正则、
+// 且只认短选项，`rm --recursive --force ./dir`、`rm -r --force /` 等
+// 长选项/混合组合全部漏判。此处按 token 解析，供各层共用（F1 教训：
+// 语义面单点定义、消费方派生，杜绝双表漂移）。
+
+/** 单个 rm 调用的选项标志。 */
+export interface RmOptionFlags {
+  /** 含递归选项（短簇内 r/R 或 --recursive） */
+  recursive: boolean;
+  /** 含强制选项（短簇内 f 或 --force） */
+  force: boolean;
+}
+
+/** 单个 rm 调用的解析结果。 */
+export interface RmInvocation {
+  flags: RmOptionFlags;
+  /** 首个非选项目标 token；无目标时为 undefined */
+  target?: string;
+}
+
+const RM_LONG_OPT_RE = /^--(recursive|force)(?:=true)?/i;
+
+/**
+ * 解析命令中所有 rm 调用的选项与首个目标。
+ *
+ * 选项扫描到命令分隔符（`;` `|` `&` 换行）为止——GNU rm 允许选项出现在操作数
+ * 之后（`rm dir -rf /` 等价 `rm -rf dir /`），操作数之后仍继续收集选项；
+ * 首个非选项 token 记为目标。未识别的长选项（--verbose 等）视为目标起点，
+ * 与原正则语义一致（不扩大拦截面）。
+ */
+export function parseRmInvocations(command: string): RmInvocation[] {
+  const invocations: RmInvocation[] = [];
+  const rmRe = /\brm\b/gi;
+  let m: RegExpExecArray | null;
+  while ((m = rmRe.exec(command)) !== null) {
+    const parsed = parseRmOptionsFrom(command, m.index + m[0].length);
+    invocations.push({ flags: parsed.flags, target: parsed.target });
+  }
+  return invocations;
+}
+
+function parseRmOptionsFrom(command: string, start: number): { flags: RmOptionFlags; target?: string } {
+  const flags: RmOptionFlags = { recursive: false, force: false };
+  let i = start;
+  let target: string | undefined;
+  // ★ 2026-12-22 审计修复：GNU 选项终止符 `--` 后全是操作数，不再解析选项。
+  //   此前 `--` 落入"未识别长选项→目标起点"分支，后续 `-rf` 被当选项簇，
+  //   `rm -- -rf file`（只删名为 `-rf` 的文件）被误判为递归强制删除。
+  let optionsEnded = false;
+  while (i < command.length) {
+    const ws = /^\s+/.exec(command.slice(i));
+    if (ws) {
+      i += ws[0].length;
+      if (/\n/.test(ws[0])) break; // 换行界定一次调用
+      if (i >= command.length) break;
+    }
+    const rest = command.slice(i);
+    if (/^[;|&]/.test(rest)) break; // 命令分隔符 → 本次调用结束
+    if (optionsEnded) {
+      // `--` 之后：只记录目标，不再解析选项
+      const tm = /^[^\s;|&]+/.exec(rest);
+      if (!tm) break;
+      if (target === undefined) target = tm[0];
+      i += tm[0].length;
+      continue;
+    }
+    if (rest[0] === "-" && rest[1] === "-") {
+      // 独立 `--`：选项终止符
+      if (rest === "--" || /^--(\s|$)/.test(rest)) {
+        i += 2;
+        optionsEnded = true;
+        continue;
+      }
+      const lm = RM_LONG_OPT_RE.exec(rest);
+      if (lm) {
+        if (/^--recursive/i.test(lm[0])) flags.recursive = true;
+        else flags.force = true;
+        i += lm[0].length;
+        continue;
+      }
+      // 未识别长选项 → 视为目标起点
+    } else if (rest[0] === "-" && rest[1] && /[a-zA-Z]/.test(rest[1])) {
+      const sm = /^-[a-zA-Z]+/.exec(rest);
+      if (sm) {
+        for (const c of sm[0].slice(1)) {
+          if (c === "r" || c === "R") flags.recursive = true;
+          else if (c === "f") flags.force = true;
+        }
+        i += sm[0].length;
+        continue;
+      }
+    }
+    // 操作数 / 未识别选项形态：记录首个目标后继续扫描（选项可在操作数后）
+    const tm = /^[^\s;|&]+/.exec(rest);
+    if (!tm) break;
+    if (target === undefined) target = tm[0];
+    i += tm[0].length;
+  }
+  return { flags, target };
+}
+
+/** 是否存在「递归 + 强制」组合的 rm 调用（短/长选项任意次序、任意混合）。 */
+export function isRecursiveForceRm(command: string): boolean {
+  return parseRmInvocations(command).some((inv) => inv.flags.recursive && inv.flags.force);
+}
+
+/** 是否存在递归选项的 rm 调用（force 可选）。 */
+export function isRecursiveRm(command: string): boolean {
+  return parseRmInvocations(command).some((inv) => inv.flags.recursive);
+}
+
+/** 是否存在强制选项的 rm 调用。 */
+export function isForceRm(command: string): boolean {
+  return parseRmInvocations(command).some((inv) => inv.flags.force);
+}
+
 // ── Dangerous Patterns (Require Approval) ─────────────────
 
 export interface DangerousPattern {
-  /** 编译后的正则 */
-  pattern: RegExp;
+  /** 编译后的正则，或判定函数（rm 短/长选项等价集等单条正则无法表达的语义） */
+  pattern: RegExp | ((command: string) => boolean);
   /** 人类可读的原因 */
   reason: string;
 }
@@ -888,8 +1025,10 @@ export interface DangerousPattern {
  */
 export const DANGEROUS_PATTERNS: DangerousPattern[] = [
   // ── 文件删除 ──
-  { pattern: /\brm\s+(-[^\s]*\s+)*-r/i, reason: "recursive file deletion" },
-  { pattern: /\brm\s+(-[^\s]*\s+)*-f/i, reason: "force file deletion" },
+  // ★ 2026-12-21 审计修复 G2：rm 短/长选项等价集由 parseRmInvocations 单点解析；
+  //   旧正则只认短选项，`rm --recursive ./dir` / `rm --force file` 可绕过审批。
+  { pattern: isRecursiveRm, reason: "recursive file deletion" },
+  { pattern: isForceRm, reason: "force file deletion" },
   { pattern: /\brmdir\b/i, reason: "directory removal" },
   // ── 权限修改 ──
   { pattern: /\bchmod\s+(-[^\s]*\s+)*777\b/i, reason: "chmod 777 (world-writable)" },
@@ -1077,13 +1216,19 @@ export function checkDangerousHardline(command: string): DangerousCheckResult {
 
 function checkDangerousNormalized(normalized: string): DangerousCheckResult {
   for (const { pattern, reason } of DANGEROUS_PATTERNS) {
-    pattern.lastIndex = 0;
-    if (pattern.test(normalized)) {
+    if (testPattern(pattern, normalized)) {
       return { needsApproval: true, reason, normalizedCommand: normalized };
     }
   }
 
   return { needsApproval: false, normalizedCommand: normalized };
+}
+
+/** 安全执行模式匹配（重置 lastIndex；兼容正则与判定函数两种形态） */
+function testPattern(pattern: RegExp | ((command: string) => boolean), command: string): boolean {
+  if (typeof pattern === "function") return pattern(command);
+  pattern.lastIndex = 0;
+  return pattern.test(command);
 }
 
 // ── Unified Command Guard ─────────────────────────────────
@@ -1323,9 +1468,11 @@ export function detectInvisibleChars(text: string): string[] {
  *   匹配会导致数据丢失或系统不可逆变更的命令。
  *   这类命令在执行前应自动 checkpoint 快照工作目录。
  */
-const DESTRUCTIVE_COMMAND_PATTERNS: RegExp[] = [
+const DESTRUCTIVE_COMMAND_PATTERNS: Array<RegExp | ((command: string) => boolean)> = [
   // 文件删除
-  /\brm\s+-rf?\b/i,
+  // ★ 2026-12-21 审计修复 G2：短/长选项等价集；递归即破坏性（force 可选），
+  //   与原 -rf? 语义一致。`rm --force 单文件` 不误报，仅递归（含 r+f 组合）判破坏性。
+  isRecursiveRm,
   /\brmdir\s+\/s\b/i,           // Windows
   /\bdel\s+\/[sfq]/i,           // Windows del
   // Git 破坏性操作
@@ -1366,8 +1513,5 @@ export function isDestructiveCommand(command: string): boolean {
   if (!command) return false;
   // 归一化后再匹配（防止 ANSI/Unicode 绕过）
   const normalized = normalizeCommand(command).toLowerCase();
-  return DESTRUCTIVE_COMMAND_PATTERNS.some((pattern) => {
-    pattern.lastIndex = 0;
-    return pattern.test(normalized);
-  });
+  return DESTRUCTIVE_COMMAND_PATTERNS.some((pattern) => testPattern(pattern, normalized));
 }

@@ -413,10 +413,13 @@ export class ReportGenerator {
         const lblX = margin.left + (chartW / (values.length - 1 || 1)) * i;
         svgParts += `<text x="${lblX}" y="${height - 10}" text-anchor="middle" font-size="11" fill="#888">${escapeXml(labels[i])}</text>`;
       }
-    } else {
+    } else if (type === "pie" || type === "doughnut") {
+      // ★ M4（2026-12-21 审计）：doughnut/radar 此前落入此 else 分支被静默
+      // 渲染成实心饼图。此处显式分支，doughnut 渲染为环形（内半径挖空）。
       const cx = width / 2;
       const cy = margin.top + chartH / 2;
       const r = Math.min(chartW, chartH) / 2 - 10;
+      const innerR = type === "doughnut" ? r * 0.55 : 0;
       const total = values.reduce((a, b) => a + b, 0) || 1;
       let angleOffset = -Math.PI / 2;
 
@@ -429,24 +432,91 @@ export class ReportGenerator {
         const largeArc = sliceAngle > Math.PI ? 1 : 0;
         const color = colors[i % colors.length];
 
-        svgParts += `<path d="M ${cx} ${cy} L ${x1} ${y1} A ${r} ${r} 0 ${largeArc} 1 ${x2} ${y2} Z" fill="${color}" opacity="0.85"/>`;
+        if (innerR > 0) {
+          // 环形切片：外弧 + 内弧构成环带
+          const ix1 = cx + innerR * Math.cos(angleOffset);
+          const iy1 = cy + innerR * Math.sin(angleOffset);
+          const ix2 = cx + innerR * Math.cos(angleOffset + sliceAngle);
+          const iy2 = cy + innerR * Math.sin(angleOffset + sliceAngle);
+          svgParts += `<path d="M ${x1} ${y1} A ${r} ${r} 0 ${largeArc} 1 ${x2} ${y2} L ${ix2} ${iy2} A ${innerR} ${innerR} 0 ${largeArc} 0 ${ix1} ${iy1} Z" fill="${color}" opacity="0.85"/>`;
+        } else {
+          svgParts += `<path d="M ${cx} ${cy} L ${x1} ${y1} A ${r} ${r} 0 ${largeArc} 1 ${x2} ${y2} Z" fill="${color}" opacity="0.85"/>`;
+        }
 
         const midAngle = angleOffset + sliceAngle / 2;
-        const lx = cx + (r * 0.7) * Math.cos(midAngle);
-        const ly = cy + (r * 0.7) * Math.sin(midAngle);
+        const lx = cx + ((r + innerR) / 2) * Math.cos(midAngle);
+        const ly = cy + ((r + innerR) / 2) * Math.sin(midAngle);
         const pct = Math.round((values[i] / total) * 100);
         svgParts += `<text x="${lx}" y="${ly}" text-anchor="middle" font-size="12" fill="#fff" font-weight="600">${pct > 3 ? escapeXml(pct + "%") : ""}</text>`;
 
         angleOffset += sliceAngle;
       }
 
+      // ★ M5（2026-12-21 审计）：图例必须按**切片数**（values.length）迭代。
+      // 旧实现按 labels.length 迭代却取 values[i]：labels 多于切片时出现
+      // "undefined"，少于切片时部分切片没有图例。
       let legendY = cy + r + 25;
-      for (let i = 0; i < labels.length; i++) {
+      for (let i = 0; i < values.length; i++) {
         const lx = margin.left + 15;
+        const lbl = labels[i] ?? `切片 ${i + 1}`;
         svgParts += `<rect x="${lx}" y="${legendY}" width="12" height="12" fill="${colors[i % colors.length]}" rx="2"/>`;
-        svgParts += `<text x="${lx + 18}" y="${legendY + 10}" font-size="12" fill="#555">${escapeXml(labels[i])} (${escapeXml(values[i])})</text>`;
+        svgParts += `<text x="${lx + 18}" y="${legendY + 10}" font-size="12" fill="#555">${escapeXml(lbl)} (${escapeXml(values[i])})</text>`;
         legendY += 20;
       }
+    } else if (type === "radar") {
+      // ★ M4（2026-12-21 审计）：radar 此前落入饼图分支被静默渲染成饼图。
+      // 此处实现标准雷达图：同心网格 + 轴线标签 + 各数据集多边形。
+      const cx = width / 2;
+      const cy = margin.top + chartH / 2;
+      const r = Math.min(chartW, chartH) / 2 - 35;
+      const n = Math.max(labels.length, dataset.data.length);
+      const radarMax = Math.max(1, ...datasets.flatMap((d) => d.data));
+
+      // 同心网格多边形（4 层）
+      for (let g = 1; g <= 4; g++) {
+        const frac = g / 4;
+        let pts = "";
+        for (let i = 0; i < n; i++) {
+          const ang = -Math.PI / 2 + (2 * Math.PI * i) / n;
+          pts += `${cx + r * frac * Math.cos(ang)} ${cy + r * frac * Math.sin(ang)} `;
+        }
+        svgParts += `<polygon points="${pts}" fill="none" stroke="#eee"/>`;
+      }
+
+      // 轴线与轴标签
+      for (let i = 0; i < n; i++) {
+        const ang = -Math.PI / 2 + (2 * Math.PI * i) / n;
+        const x = cx + r * Math.cos(ang);
+        const y = cy + r * Math.sin(ang);
+        svgParts += `<line x1="${cx}" y1="${cy}" x2="${x}" y2="${y}" stroke="#eee"/>`;
+        const lx = cx + (r + 14) * Math.cos(ang);
+        const ly = cy + (r + 14) * Math.sin(ang);
+        svgParts += `<text x="${lx}" y="${ly}" text-anchor="middle" font-size="11" fill="#888">${escapeXml(labels[i] ?? `#${i + 1}`)}</text>`;
+      }
+
+      // 各数据集多边形
+      for (let d = 0; d < datasets.length; d++) {
+        const ds = datasets[d];
+        const dColor = CHART_COLORS[d % CHART_COLORS.length];
+        let pts = "";
+        for (let i = 0; i < n; i++) {
+          const ang = -Math.PI / 2 + (2 * Math.PI * i) / n;
+          const frac = Math.min((ds.data[i] ?? 0) / radarMax, 1);
+          pts += `${cx + r * frac * Math.cos(ang)} ${cy + r * frac * Math.sin(ang)} `;
+        }
+        svgParts += `<polygon points="${pts}" fill="${dColor}" fill-opacity="0.25" stroke="${dColor}" stroke-width="2"/>`;
+      }
+
+      // 图例（数据集级）
+      for (let d = 0; d < datasets.length; d++) {
+        const lx = margin.left + 15 + d * 120;
+        const dColor = CHART_COLORS[d % CHART_COLORS.length];
+        svgParts += `<rect x="${lx}" y="${cy - 10}" width="12" height="12" fill="${dColor}" rx="2"/>`;
+        svgParts += `<text x="${lx + 18}" y="${cy + 1}" font-size="12" fill="#555">${escapeXml(datasets[d].label)}</text>`;
+      }
+    } else {
+      // 防御：未声明的图表类型不再静默渲染成饼图
+      svgParts += `<text x="${width / 2}" y="${height / 2}" text-anchor="middle" font-size="13" fill="#999">Unsupported chart type</text>`;
     }
 
     svgParts += "</svg>";

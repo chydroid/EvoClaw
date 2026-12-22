@@ -79,4 +79,14 @@ describe("cron shell handler 失败落 failed 台账", () => {
     expect(result.success).toBe(true);
     expect((result.output as { stdout?: string } | undefined)?.stdout).toBe("ok");
   });
+
+  it("非数字 timeout 回落默认值，不触发 ERR_OUT_OF_RANGE（2026-12-22 审计修复）", async () => {
+    // 修复前 Math.max("abc", 1000) → NaN 原样传给 execFile 同步抛
+    // ERR_OUT_OF_RANGE，钳制承诺的 [1s,5min] 对 NaN 完全不生效
+    const task = create("printf ok");
+    task.handlerConfig.timeout = "abc" as unknown as number;
+    const result = await manager.executeTask(task.id);
+    expect(result.success).toBe(true);
+    expect((result.output as { stdout?: string } | undefined)?.stdout).toBe("ok");
+  });
 });

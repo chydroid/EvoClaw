@@ -368,7 +368,10 @@ export default function HealthAggregatorPage() {
                   <span style={{ fontWeight: 500, color: "var(--text-primary)" }}>{comp.name}</span>
                   <span style={{
                     fontWeight: 600,
-                    color: comp.status === "healthy" ? "var(--success)" :
+                    // ★ U17（2026-12-21 审计）：服务端组件健康状态为 "up"（observability.ts:74
+                    // 初始即 "up"），此前只映射 healthy/degraded/down/unhealthy，
+                    // "up" 落空全部置灰，需映射到正常/可用样式。
+                    color: comp.status === "healthy" || comp.status === "up" ? "var(--success)" :
                            comp.status === "degraded" ? "var(--warning)" :
                            comp.status === "down" || comp.status === "unhealthy" ? "var(--error)" : "var(--text-muted)",
                   }}>

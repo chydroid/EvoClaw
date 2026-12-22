@@ -13,34 +13,58 @@ import {
 import { useTranslation } from "./i18n";
 
 // ── API 响应类型 ──────────────────────────────────────────────
+// ★ U11（2026-12-21 审计）：原类型按「每次运行=单个用例」自造结构，与服务端
+// EvalRunSummary（一次运行=多个用例的聚合结果）完全不符，导致表格全部
+// 空列、详情无数据。以下类型与 packages/agent/src/evals/types.ts 服务端
+// 真实结构对齐：EvalCase / EvalResult / EvalRunSummary。
 
 interface EvalCase {
   id: string;
   name: string;
-  category?: string;
-  description?: string;
+  input: string;
+  expectedBehavior: string;
+  expectedOutputPattern?: string;
+  category: string;
+  difficulty: "easy" | "medium" | "hard";
+  tags?: string[];
 }
 
+interface EvalResult {
+  caseId: string;
+  caseName: string;
+  actualOutput: string;
+  taskCompleted: boolean;
+  score: number;
+  toolsCalled: string[];
+  tokensUsed: number;
+  durationMs: number;
+  details: string;
+  patternMatched: boolean;
+  hallucinationDetected: boolean;
+  error?: string;
+}
+
+/** 运行历史条目 = 服务端 EvalRunSummary（一次运行聚合多个用例） */
 interface EvalRun {
   id: string;
-  caseId?: string;
-  caseName?: string;
-  model?: string;
-  status: string;
-  score?: number;
-  createdAt: string;
-  completedAt?: string;
-  durationMs?: number;
+  name: string;
+  timestamp: number;
+  totalCases: number;
+  passed: number;
+  failed: number;
+  averageScore: number;
+  averageDurationMs: number;
+  averageTokensUsed: number;
+  toolAccuracy: number;
+  hallucinationRate: number;
+  results?: EvalResult[];
+  categoryBreakdown?: Record<string, { total: number; passed: number; averageScore: number }>;
 }
 
+/** 运行详情 = 完整 EvalRunSummary（含逐用例 results[]） */
 interface RunDetail extends EvalRun {
-  input?: string;
-  expected?: string;
-  actual?: string;
-  output?: string;
+  /** 运行级错误信息（服务端未跑成功时的说明） */
   error?: string;
-  tokensUsed?: number;
-  metrics?: Record<string, unknown>;
 }
 
 // ── 样式 ──────────────────────────────────────────────────────
@@ -84,8 +108,17 @@ function statusVariant(status: string): "success" | "error" | "warning" | "info"
     case "error": return "error";
     case "running":
     case "pending": return "warning";
+    // ★ U11：运行历史按通过/失败数推导状态，部分通过归为 warning
+    case "partial": return "warning";
     default: return "default";
   }
+}
+
+/** ★ U11：服务端运行历史无 status 字段，按通过/失败数推导 */
+function deriveRunStatus(run: EvalRun): string {
+  if (run.totalCases > 0 && run.passed === run.totalCases) return "completed";
+  if (run.totalCases > 0 && run.passed === 0) return "failed";
+  return "partial";
 }
 
 function scoreColor(score: number | undefined): string {
@@ -100,9 +133,10 @@ function formatScore(score: number | undefined): string {
   return `${(score * 100).toFixed(1)}%`;
 }
 
-function formatTime(iso: string | undefined, locale: string): string {
-  if (!iso) return "-";
-  return new Date(iso).toLocaleString(locale);
+function formatTime(iso: string | number | undefined, locale: string): string {
+  // ★ U11：服务端 timestamp 为毫秒数字（非 ISO 字符串），两形态都接受
+  if (iso == null) return "-";
+  return new Date(typeof iso === "number" ? iso : iso).toLocaleString(locale);
 }
 
 function formatMs(ms: number | undefined): string {
@@ -204,8 +238,6 @@ export default function EvalRunnerPage() {
     }
   }, [t]);
 
-  const caseMap = new Map(cases.map((c) => [c.id, c]));
-
   if (loading) return <Loading text={t("app.loading", "正在加载...")} />;
 
   return (
@@ -244,10 +276,13 @@ export default function EvalRunnerPage() {
           ) : (
             <DataTable
               columns={[
-                { key: "id", label: t("eval.case_id", "用例 ID"), width: "20%", render: (c: EvalCase) => <span style={s.monoText}>{c.id}</span> },
-                { key: "name", label: t("eval.case_name", "名称"), width: "20%", render: (c: EvalCase) => <strong style={{ color: "var(--text-primary)" }}>{c.name}</strong> },
-                { key: "category", label: t("eval.case_category", "类别"), width: "15%", render: (c: EvalCase) => c.category ? <Badge variant="info">{c.category}</Badge> : "-" },
-                { key: "description", label: t("eval.case_description", "描述"), width: "45%", render: (c: EvalCase) => <span style={{ color: "var(--text-secondary)", fontSize: "12px" }}>{c.description || "-"}</span> },
+                { key: "id", label: t("eval.case_id", "用例 ID"), width: "18%", render: (c: EvalCase) => <span style={s.monoText}>{c.id}</span> },
+                { key: "name", label: t("eval.case_name", "名称"), width: "18%", render: (c: EvalCase) => <strong style={{ color: "var(--text-primary)" }}>{c.name}</strong> },
+                { key: "category", label: t("eval.case_category", "类别"), width: "12%", render: (c: EvalCase) => c.category ? <Badge variant="info">{c.category}</Badge> : "-" },
+                // ★ U11：服务端 EvalCase 无 description，预期行为在 expectedBehavior；
+                // 展示用截断，完整文本在详情/运行结果中。
+                { key: "expectedBehavior", label: t("eval.case_description", "描述"), width: "40%", render: (c: EvalCase) => <span style={{ color: "var(--text-secondary)", fontSize: "12px" }}>{c.expectedBehavior || c.input || "-"}</span> },
+                { key: "difficulty", label: t("eval.difficulty", "难度"), width: "12%", render: (c: EvalCase) => c.difficulty ? <Badge variant={c.difficulty === "hard" ? "error" : c.difficulty === "medium" ? "warning" : "success"}>{c.difficulty}</Badge> : "-" },
               ]}
               data={cases}
               keyFn={(c) => c.id}
@@ -263,21 +298,27 @@ export default function EvalRunnerPage() {
           ) : (
             <DataTable
               columns={[
-                { key: "id", label: t("eval.run_id", "运行 ID"), width: "15%", render: (r: EvalRun) => <span style={s.monoText}>{r.id.slice(0, 12)}...</span> },
+                { key: "id", label: t("eval.run_id", "运行 ID"), width: "14%", render: (r: EvalRun) => <span style={s.monoText}>{r.id.slice(0, 12)}...</span> },
+                { key: "name", label: t("eval.run_name", "名称"), width: "16%", render: (r: EvalRun) => <strong style={{ color: "var(--text-primary)" }}>{r.name || r.id}</strong> },
                 {
-                  key: "caseName", label: t("eval.case", "用例"), width: "20%",
-                  render: (r: EvalRun) => r.caseName || (r.caseId ? (caseMap.get(r.caseId)?.name || r.caseId) : "-"),
-                },
-                { key: "model", label: t("eval.model_col", "模型"), width: "15%", render: (r: EvalRun) => <span style={s.monoText}>{r.model || "-"}</span> },
-                {
+                  // ★ U11：运行历史无 status 字段，按通过/失败数推导
                   key: "status", label: t("eval.status", "状态"), width: "12%",
-                  render: (r: EvalRun) => <Badge variant={statusVariant(r.status)}>{r.status}</Badge>,
+                  render: (r: EvalRun) => <Badge variant={statusVariant(deriveRunStatus(r))}>{deriveRunStatus(r)}</Badge>,
                 },
                 {
-                  key: "score", label: t("eval.score", "得分"), width: "12%",
-                  render: (r: EvalRun) => <strong style={{ color: scoreColor(r.score) }}>{formatScore(r.score)}</strong>,
+                  key: "cases", label: t("eval.cases", "用例"), width: "12%",
+                  render: (r: EvalRun) => <span style={s.monoText}>{r.totalCases}（{r.passed}/{r.failed}）</span>,
                 },
-                { key: "createdAt", label: t("eval.created_at", "时间"), width: "16%", render: (r: EvalRun) => formatTime(r.createdAt, locale) },
+                {
+                  // ★ U11：服务端聚合为 averageScore（非单用例 score）
+                  key: "score", label: t("eval.score", "平均得分"), width: "12%",
+                  render: (r: EvalRun) => <strong style={{ color: scoreColor(r.averageScore) }}>{formatScore(r.averageScore)}</strong>,
+                },
+                {
+                  key: "duration", label: t("eval.avg_duration", "平均耗时"), width: "12%",
+                  render: (r: EvalRun) => formatMs(r.averageDurationMs),
+                },
+                { key: "timestamp", label: t("eval.created_at", "时间"), width: "14%", render: (r: EvalRun) => formatTime(r.timestamp, locale) },
                 {
                   key: "actions", label: "", width: "10%",
                   render: (r: EvalRun) => (
@@ -298,28 +339,29 @@ export default function EvalRunnerPage() {
         <Modal
           title={t("eval.run_details", "运行详情")}
           onClose={() => { setDetailRunId(null); setDetail(null); }}
-          width={640}
+          width={860}
           footer={<SecondaryButton onClick={() => { setDetailRunId(null); setDetail(null); }}>{t("eval.close", "关闭")}</SecondaryButton>}
         >
           {detailLoading ? (
             <div style={{ textAlign: "center", padding: "30px", color: "var(--text-muted)", fontSize: "13px" }}>{t("app.loading", "正在加载...")}</div>
           ) : detail ? (
             <div>
+              {/* ★ U11：详情 = 运行级聚合统计（EvalRunSummary），非单用例字段 */}
               <div style={s.detailRow}>
                 <div><span style={s.detailLabel}>{t("eval.run_id", "运行 ID")}:</span> <span style={s.detailValue}>{detail.id.slice(0, 16)}...</span></div>
-                <div><span style={s.detailLabel}>{t("eval.status", "状态")}:</span> <Badge variant={statusVariant(detail.status)}>{detail.status}</Badge></div>
+                <div><span style={s.detailLabel}>{t("eval.run_name", "名称")}:</span> <span style={s.detailValue}>{detail.name || "-"}</span></div>
+                <div><span style={s.detailLabel}>{t("eval.status", "状态")}:</span> <Badge variant={statusVariant(deriveRunStatus(detail))}>{deriveRunStatus(detail)}</Badge></div>
               </div>
               <div style={s.detailRow}>
-                <div><span style={s.detailLabel}>{t("eval.case", "用例")}:</span> <span style={s.detailValue}>{detail.caseName || detail.caseId || "-"}</span></div>
-                <div><span style={s.detailLabel}>{t("eval.model_col", "模型")}:</span> <span style={s.detailValue}>{detail.model || "-"}</span></div>
+                <div><span style={s.detailLabel}>{t("eval.cases", "用例")}:</span> <span style={s.detailValue}>{detail.totalCases}（通过 {detail.passed} / 失败 {detail.failed}）</span></div>
+                <div><span style={s.detailLabel}>{t("eval.score", "平均得分")}:</span> <strong style={{ color: scoreColor(detail.averageScore) }}>{formatScore(detail.averageScore)}</strong></div>
+                <div><span style={s.detailLabel}>{t("eval.avg_duration", "平均耗时")}:</span> <span style={s.detailValue}>{formatMs(detail.averageDurationMs)}</span></div>
+                <div><span style={s.detailLabel}>{t("eval.tokens", "平均 Tokens")}:</span> <span style={s.detailValue}>{detail.averageTokensUsed}</span></div>
               </div>
               <div style={s.detailRow}>
-                <div><span style={s.detailLabel}>{t("eval.score", "得分")}:</span> <strong style={{ color: scoreColor(detail.score) }}>{formatScore(detail.score)}</strong></div>
-                <div><span style={s.detailLabel}>{t("eval.created_at", "创建")}:</span> <span style={s.detailValue}>{formatTime(detail.createdAt, locale)}</span></div>
-                <div><span style={s.detailLabel}>{t("eval.duration", "耗时")}:</span> <span style={s.detailValue}>{formatMs(detail.durationMs)}</span></div>
-                {detail.tokensUsed != null && (
-                  <div><span style={s.detailLabel}>{t("eval.tokens", "Tokens")}:</span> <span style={s.detailValue}>{detail.tokensUsed}</span></div>
-                )}
+                <div><span style={s.detailLabel}>{t("eval.tool_accuracy", "工具准确率")}:</span> <span style={s.detailValue}>{formatScore(detail.toolAccuracy)}</span></div>
+                <div><span style={s.detailLabel}>{t("eval.hallucination_rate", "幻觉率")}:</span> <span style={s.detailValue}>{formatScore(detail.hallucinationRate)}</span></div>
+                <div><span style={s.detailLabel}>{t("eval.created_at", "时间")}:</span> <span style={s.detailValue}>{formatTime(detail.timestamp, locale)}</span></div>
               </div>
 
               {detail.error && (
@@ -329,32 +371,41 @@ export default function EvalRunnerPage() {
                 </>
               )}
 
-              {detail.input != null && (
+              {detail.categoryBreakdown && Object.keys(detail.categoryBreakdown).length > 0 && (
                 <>
-                  <div style={s.sectionTitle}>{t("eval.input", "输入")}</div>
-                  <div style={s.detailBlock}>{detail.input}</div>
+                  <div style={s.sectionTitle}>{t("eval.category_breakdown", "分类统计")}</div>
+                  <DataTable
+                    columns={[
+                      { key: "category", label: t("eval.case_category", "类别"), render: (row: { category: string; total: number; passed: number; averageScore: number }) => row.category },
+                    ]}
+                    data={Object.entries(detail.categoryBreakdown).map(([category, v]) => ({ category, ...v }))}
+                    keyFn={(row) => row.category}
+                  />
                 </>
               )}
 
-              {detail.expected != null && (
+              {/* ★ U11：逐用例结果在 results[]（EvalResult），非平铺字段 */}
+              {detail.results && detail.results.length > 0 ? (
                 <>
-                  <div style={s.sectionTitle}>{t("eval.expected", "期望输出")}</div>
-                  <div style={s.detailBlock}>{detail.expected}</div>
+                  <div style={s.sectionTitle}>{t("eval.results", "用例结果")}</div>
+                  <DataTable
+                    columns={[
+                      { key: "caseName", label: t("eval.case_name", "用例"), render: (r: EvalResult) => <strong style={{ color: "var(--text-primary)" }}>{r.caseName || r.caseId}</strong> },
+                      {
+                        key: "taskCompleted", label: t("eval.task_completed", "完成"),
+                        render: (r: EvalResult) => <Badge variant={r.taskCompleted ? "success" : "error"}>{r.taskCompleted ? t("eval.yes", "是") : t("eval.no", "否")}</Badge>,
+                      },
+                      { key: "score", label: t("eval.score", "得分"), render: (r: EvalResult) => <strong style={{ color: scoreColor(r.score) }}>{formatScore(r.score)}</strong> },
+                      { key: "duration", label: t("eval.duration", "耗时"), render: (r: EvalResult) => formatMs(r.durationMs) },
+                      { key: "tokens", label: t("eval.tokens", "Tokens"), render: (r: EvalResult) => <span style={s.monoText}>{r.tokensUsed}</span> },
+                      { key: "error", label: t("eval.error", "错误"), render: (r: EvalResult) => r.error ? <span style={{ color: "var(--error)", fontSize: "12px" }}>{r.error}</span> : "-" },
+                    ]}
+                    data={detail.results}
+                    keyFn={(r) => r.caseId}
+                  />
                 </>
-              )}
-
-              {detail.actual != null && (
-                <>
-                  <div style={s.sectionTitle}>{t("eval.actual", "实际输出")}</div>
-                  <div style={s.detailBlock}>{detail.actual}</div>
-                </>
-              )}
-
-              {detail.output != null && detail.actual == null && (
-                <>
-                  <div style={s.sectionTitle}>{t("eval.output", "输出")}</div>
-                  <div style={s.detailBlock}>{detail.output}</div>
-                </>
+              ) : (
+                <div style={{ marginTop: "10px", color: "var(--text-muted)", fontSize: "12px" }}>{t("eval.no_results", "该运行无逐用例结果数据")}</div>
               )}
             </div>
           ) : (

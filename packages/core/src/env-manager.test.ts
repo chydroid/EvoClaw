@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -39,11 +39,42 @@ describe("EnvManager", () => {
     expect(em.get("MY_TEST_VAR")?.value).toBe("hello");
   });
 
+  it("set 修改已存在的键应刷新 updatedAt（I4）", () => {
+    // ★ I4（2026-12-21 审计）：旧实现保留首次写入的 updatedAt，
+    // 「更新时间」永不变化。修改后必须刷新。
+    const em = new EnvManager(storePath);
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-21T00:00:00.000Z"));
+      const first = em.set("MY_TEST_VAR", "one");
+      expect(first.updatedAt).toBe("2026-12-21T00:00:00.000Z");
+
+      vi.setSystemTime(new Date("2026-12-21T01:00:00.000Z"));
+      const second = em.set("MY_TEST_VAR", "two");
+      expect(second.updatedAt).toBe("2026-12-21T01:00:00.000Z");
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(em.get("MY_TEST_VAR")?.value).toBe("two");
+  });
+
   it("保护 key 不允许经 API 修改", () => {
     const em = new EnvManager(storePath);
     expect(() => em.set("WEB_UI_TOKEN", "x")).toThrow("protected");
     expect(() => em.set("EvoClaw_PORT", "1234")).toThrow("protected");
     expect(em.list().length).toBe(0);
+  });
+
+  it("__proto__ 等危险 key 拒绝写入，不污染原型（2026-12-22 审计修复）", () => {
+    const em = new EnvManager(storePath);
+    // `__proto__` 经普通对象赋值走 setter，会设置原型而非自有属性——
+    // 此前条目静默丢失（list/persist 不可见）且污染 Object.prototype
+    expect(() => em.set("__proto__", "x")).toThrow("unsafe");
+    expect(() => em.set("constructor", "x")).toThrow("unsafe");
+    expect(() => em.set("prototype", "x")).toThrow("unsafe");
+    expect(em.list().length).toBe(0);
+    expect(({} as Record<string, unknown>).x).toBeUndefined();
+    expect(em.delete("__proto__")).toBe(false);
   });
 
   it("delete 删除并清除 process.env", () => {

@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import { c, ICONS, section } from "../utils/colors";
-import { apiRequest, checkServer, serverRequired, DEFAULT_PORT } from "../utils/api";
+import { apiRequest, checkServer, serverRequired, getPort } from "../utils/api";
 
 export function register(program: Command, _shared: (c: Command) => Command, _apply: (o: Record<string, unknown>) => void): void {
   const webhooks = program
@@ -118,7 +118,7 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
         console.log(c("green", `${ICONS.ok()} Gmail webhook listener active`));
         console.log(c("gray", `  Webhook: ${target.id}`));
         console.log(c("gray", `  Path: ${target.path}`));
-        console.log(c("gray", `  Gateway: http://localhost:${DEFAULT_PORT}`));
+        console.log(c("gray", `  Gateway: http://localhost:${getPort()}`));
         console.log(c("gray", "  Listening for Pub/Sub push messages..."));
       } catch (err) {
         console.log(c("red", `${ICONS.error()} Failed to start Gmail listener: ${err instanceof Error ? err.message : String(err)}`));
@@ -153,7 +153,7 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
         if (status === 201 || data?.success) {
           console.log(c("green", `${ICONS.ok()} Webhook added`));
           console.log(c("gray", `  ID: ${id}`));
-          console.log(c("gray", `  Endpoint: http://localhost:${DEFAULT_PORT}${hookPath}`));
+          console.log(c("gray", `  Endpoint: http://localhost:${getPort()}${hookPath}`));
           console.log(c("gray", `  Target: ${url}`));
         } else {
           console.log(c("yellow", `${ICONS.warn()} Response: ${JSON.stringify(data)}`));

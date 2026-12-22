@@ -83,4 +83,17 @@ describe("x_search", () => {
     expect(out.error).toContain("403");
     expect(out.error).toContain("denied");
   });
+
+  it("超长响应（>MAX_RESPONSE_CHARS）完整解析不报废（2026-12-22 审计修复）", async () => {
+    // 修复前先 slice(0, 200000) 再 JSON.parse，截断点落在 JSON 中间必抛
+    // SyntaxError，上游完全有效的响应被整体报废
+    const bigText = "x".repeat(300_000);
+    const out = await executeXSearch("tok", { query: "x" }, fakeFetch({
+      output_text: bigText,
+      citations: [{ url: "https://x.com/a/status/1" }],
+    }));
+    expect(out.success).toBe(true);
+    expect(out.answer.length).toBe(200_000); // 解析后截断，而非解析前
+    expect(out.citations).toHaveLength(1);
+  });
 });

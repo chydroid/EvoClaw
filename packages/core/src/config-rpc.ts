@@ -196,7 +196,15 @@ export class ConfigRPC extends EventEmitter {
     const schema = this.schema.get(path);
     if (!schema) return false;
 
-    return this.set(path, schema.default) !== null;
+    // ★ I3（2026-12-21 审计）：set 返回的是写入值本身，default 为 null 的键
+    // （如可选开关的默认 false/null）重置后返回值即 null，会被 `!== null`
+    // 误判为失败。重置成功与否取决于是否抛错，而非返回值。
+    try {
+      this.set(path, schema.default);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -220,7 +228,9 @@ export class ConfigRPC extends EventEmitter {
       if (typeof obj !== "object" || obj === null) return false;
       let current: Record<string, unknown> = obj as Record<string, unknown>;
       for (let i = 1; i < parts.length; i++) {
-        if (!(parts[i] in current)) return false;
+        // ★ 2026-12-22 审计修复：`in` 走原型链，`toString`/`constructor` 等
+        // 继承属性会误判为存在。改用 Object.hasOwn 只认自有属性。
+        if (!Object.hasOwn(current, parts[i])) return false;
         const val = current[parts[i]];
         // 中间组件必须是对象才能继续穿越；若为 primitive 则路径不可能存在
         if (i < parts.length - 1) {
@@ -261,7 +271,12 @@ export class ConfigRPC extends EventEmitter {
       }
       // setNested() stores values under rootKey (parts[0]), not the full path.
       // Restore under the same key to avoid creating a spurious full-path entry.
-      const restoreKey = change.path.includes(".") ? change.path.split(".")[0] : change.path;
+      // ★ 2026-12-22 审计修复：已注册 schema 的扁平键（键名可含点号）按完整
+      // path 存储，此前一律按 rootKey 恢复，扁平点号键的 undo 静默无效
+      // （恢复到 values["server"]，而 values["server.port"] 仍是旧值）。
+      const restoreKey = this.schema.has(change.path)
+        ? change.path
+        : (change.path.includes(".") ? change.path.split(".")[0] : change.path);
       this.values.set(restoreKey, change.oldValue);
       this.emit("change", { ...change, oldValue: change.newValue, newValue: change.oldValue, timestamp: Date.now(), source: "undo" });
       undone++;
@@ -368,7 +383,8 @@ export class ConfigRPC extends EventEmitter {
 
     let current: Record<string, unknown> = root as Record<string, unknown>;
     for (let i = 1; i < parts.length; i++) {
-      if (!(parts[i] in current)) return null;
+      // ★ 审计：同 has()，`in` 走原型链会误读继承属性（如 `toString` 返回函数）。
+      if (!Object.hasOwn(current, parts[i])) return null;
       const val = current[parts[i]];
       if (i === parts.length - 1) return val as ConfigValue;
       if (typeof val !== "object" || val === null) return null;

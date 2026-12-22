@@ -45,7 +45,10 @@ export default function ACPPage() {
     return <Loading text={t("acp.loading", "加载 ACP 客户端...")} />;
   }
 
-  const connectedCount = agents.filter(a => a.connected !== false).length;
+  // ★ U9（2026-12-21 审计）：服务端返回 status（available/busy/offline），
+  // 无 connected 布尔字段；`connected !== false` 对 undefined 恒 true，
+  // offline 也计为已连接。按 status === "offline" 判定断开。
+  const connectedCount = agents.filter(a => a.status !== "offline").length;
   const totalCapabilities = agents.reduce((sum, a) => sum + (a.capabilities?.length || 0), 0);
 
   return (
@@ -94,7 +97,8 @@ function AcpClientCard({ agent, t }: {
   agent: AcpAgentInfo;
   t: (key: string, fallback?: string) => string;
 }) {
-  const connected = agent.connected !== false;
+  // ★ U9：按服务端 status 判定——offline 为断开，available/busy 为连接。
+  const connected = agent.status !== "offline";
   return (
     <Card>
       <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>

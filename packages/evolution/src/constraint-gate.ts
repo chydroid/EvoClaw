@@ -58,6 +58,25 @@ const STOPWORDS = new Set([
   "generating", "generated", "generate", "monitor", "monitoring", "tracked",
 ]);
 
+/**
+ * ★ S4（2026-12-21 审计）：JS `\w` 仅含 [A-Za-z0-9_]，CJK 属非单词字符，
+ * 原 `split(/\W+/)` 会把纯中文描述切成零术语 → semanticGate 直接硬拒绝
+ * （"No meaningful terms found in description"）。中文无空格分词，采用
+ * 二元组近似（无词典的标准做法）；描述侧与代码侧共用同一提取函数，
+ * 保证两侧口径一致——否则纯中文描述永远匹配不到代码侧术语。
+ */
+const CJK_RUN = /\p{Script=Han}+/gu;
+
+function extractCjkTerms(text: string): string[] {
+  const terms: string[] = [];
+  for (const run of text.match(CJK_RUN) || []) {
+    for (let i = 0; i + 1 < run.length; i++) {
+      terms.push(run.slice(i, i + 2));
+    }
+  }
+  return terms;
+}
+
 export class ConstraintGate {
   private config: ConstraintGateConfig;
 
@@ -150,14 +169,26 @@ export class ConstraintGate {
           }
         }
       }
+      // ★ S4：代码注释/字符串常含中文，与描述侧共用 CJK 二元组口径，
+      // 否则纯中文描述的术语永远匹配不到代码侧，仍会被阈值路径误杀。
+      for (const term of extractCjkTerms(artifact.source)) {
+        codeTerms.add(term);
+      }
     }
 
     // 描述侧术语集：去掉高频通用词（the/and/timeout/error/…）后再比相似度。
     // 否则技术描述里的通用词占满分母，相似度被系统性压低
     // （历史 42 个周期离线复算：74 个候选因此被 semantic gate 误杀）。
+    // ★ S4：ASCII 词用 [a-z0-9_]+ 提取（等价原 \W+ 拆分），CJK 串另走二元组
+    // 提取（\w 不含 CJK，原 split(/\W+/) 会把纯中文描述切成零术语硬拒绝）。
     const descriptionTerms = new Set<string>();
-    for (const word of description.toLowerCase().split(/\W+/).filter((w) => w.length > 2)) {
-      if (!STOPWORDS.has(word)) descriptionTerms.add(word);
+    for (const word of description.toLowerCase().match(/[a-z0-9_]+/g) || []) {
+      if (word.length <= 2) continue;
+      if (STOPWORDS.has(word)) continue;
+      descriptionTerms.add(word);
+    }
+    for (const term of extractCjkTerms(description)) {
+      descriptionTerms.add(term);
     }
 
     if (descriptionTerms.size === 0) {

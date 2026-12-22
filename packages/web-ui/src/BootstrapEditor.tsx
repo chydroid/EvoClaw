@@ -106,13 +106,21 @@ export default function BootstrapEditor() {
     loadFiles();
   }, [loadFiles]);
 
+  // 同步当前文件内容到编辑区（切换文件或初始加载时）
   useEffect(() => {
     if (files[activeFile]) {
       setEditContent(files[activeFile].content);
       setDirty(false);
-      setSaveStatus(null);
     }
   }, [activeFile, files]);
+
+  // ★ U14（2026-12-21 审计）：保存成功提示只在切换文件时清除。
+  // 原实现把 setSaveStatus(null) 放进 [activeFile, files] 依赖的 effect：
+  // 保存成功后 handleSave 先 setFiles 再 setSaveStatus（同批次渲染），
+  // files 变化立即触发该 effect 把刚设置的提示清空，提示一闪而过。
+  useEffect(() => {
+    setSaveStatus(null);
+  }, [activeFile]);
 
   useEffect(() => {
     if (!saveStatus) return;

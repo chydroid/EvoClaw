@@ -29,7 +29,15 @@
  *   `for` 循环里的 `$(wc -c < "$f")` 全部误杀（v32/v33 压测 5 次，每次白烧一轮）。
  */
 
-import { checkDangerousHardline, checkHardlineCore, expandAnsiCQuotes, normalizeCommand } from "./command-guard";
+import {
+  checkDangerousHardline,
+  checkHardlineCore,
+  expandAnsiCQuotes,
+  isForceRm,
+  isRecursiveRm,
+  normalizeCommand,
+  parseRmInvocations,
+} from "./command-guard";
 
 export type ShellRiskLevel = "safe" | "caution" | "critical" | "blocked";
 
@@ -61,18 +69,51 @@ export interface ShellRiskAssessment {
 const INJECTION_RULES: Array<{ id: string; re: RegExp; reason: string }> = [];
 
 /**
+ * rm 删除目标判定（★ 2026-12-21 审计修复 G2：选项解析复用 command-guard 的
+ * parseRmInvocations 单点真相，短/长选项等价；旧正则只认短选项簇，
+ * `rm --recursive --force /` 等长选项组合漏判）。
+ *
+ * 语义与原正则一致：选项簇含 r 或 f（递归或强制）即参与判定。
+ *
+ * @param kind "/" 根目录（目标恰为 /）；"home" 主目录（~ / $HOME 开头）
+ */
+function hasRmDeleteTarget(command: string, kind: "/" | "home"): boolean {
+  for (const inv of parseRmInvocations(command)) {
+    if (!inv.flags.recursive && !inv.flags.force) continue;
+    const t = inv.target;
+    if (!t) continue;
+    const bare = t.replace(/^["']|["']$/g, "");
+    if (kind === "/") {
+      if (bare === "/") return true;
+    } else if (/^(~|\$HOME)(\/|$)/.test(bare)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 规则匹配：兼容正则与判定函数（rm 短/长选项等价集走函数）。
+ */
+function matchRule(re: RegExp | ((command: string) => boolean), command: string): boolean {
+  if (typeof re === "function") return re(command);
+  re.lastIndex = 0;
+  return re.test(command);
+}
+
+/**
  * 不可逆 / 系统级破坏 —— 需人工审批。
  * 覆盖：磁盘级格式化、引导分区写入、系统关机重启、家目录/根目录递归删除、
  * 权限体系篡改、远程脚本直接执行、进程/服务强杀。
  */
-const CRITICAL_RULES: Array<{ id: string; re: RegExp; reason: string }> = [
+const CRITICAL_RULES: Array<{ id: string; re: RegExp | ((command: string) => boolean); reason: string }> = [
   // ── 磁盘与文件系统（不可逆）──
   { id: "fs_format", re: /\bmkfs(\.\w+)?\b|\bfdisk\b|\bformat\s+[a-z]:/i, reason: "格式化磁盘（数据不可恢复）" },
   { id: "raw_disk_write", re: /\bdd\s+[^\n]*of=\/dev\/|\bdd\s+[^\n]*of=[a-z]:/i, reason: "直接向磁盘设备写入（数据不可恢复）" },
   { id: "overwrite_disk_device", re: />\s*\/dev\/(sd|nvme|hd|vd)[a-z0-9]*/i, reason: "覆写磁盘设备文件" },
   // ── 根目录 / 主目录 / 整盘递归删除 ──
-  { id: "rm_rf_root", re: /\brm\s+(-[a-zA-Z]*\s+)*-?[a-zA-Z]*[rf][a-zA-Z]*\s+\/(\s|$)/, reason: "递归强制删除根目录" },
-  { id: "rm_rf_home", re: /\brm\s+(-[a-zA-Z]*\s+)*-?[a-zA-Z]*[rf][a-zA-Z]*\s+(~|\$HOME)(\s|\/|$)/, reason: "递归强制删除用户主目录" },
+  { id: "rm_rf_root", re: (cmd) => hasRmDeleteTarget(cmd, "/"), reason: "递归强制删除根目录" },
+  { id: "rm_rf_home", re: (cmd) => hasRmDeleteTarget(cmd, "home"), reason: "递归强制删除用户主目录" },
   { id: "rm_rf_windows_root", re: /\brmdir\s+\/[sS]\s+\/[qQ]\s+[a-z]:\\?|\bdel\s+\/[sS]\s+\/[qQ]\s+[a-z]:\\?/i, reason: "递归强制删除整盘" },
   { id: "rm_rf_no_preserve", re: /--no-preserve-root/, reason: "使用 --no-preserve-root 删除受保护目录" },
   { id: "powershell_recursive_delete", re: /\b(Remove-Item|rd)\b[^\n]*-[rR][^\n]*-[fF]/, reason: "PowerShell 递归强制删除" },
@@ -94,8 +135,9 @@ const CRITICAL_RULES: Array<{ id: string; re: RegExp; reason: string }> = [
  * 有副作用但可恢复 —— 放行并标记，不阻断自动化。
  * 仅用于让调用方/日志知道这条命令不是纯只读。
  */
-const CAUTION_RULES: Array<{ id: string; re: RegExp; reason: string }> = [
-  { id: "recursive_delete_relative", re: /\brm\s+(-[a-zA-Z]*\s+)*-?[a-zA-Z]*[rf][a-zA-Z]*/, reason: "递归删除（相对路径）" },
+const CAUTION_RULES: Array<{ id: string; re: RegExp | ((command: string) => boolean); reason: string }> = [
+  // ★ 2026-12-21 审计修复 G2：短/长选项等价集（旧正则只认短选项簇）
+  { id: "recursive_delete_relative", re: (cmd) => isRecursiveRm(cmd) || isForceRm(cmd), reason: "递归删除（相对路径）" },
   { id: "package_install", re: /\b(npm|pnpm|yarn|pip|pip3|gem|composer)\s+(install|add|i)\b/i, reason: "安装依赖包" },
   { id: "git_destructive", re: /\bgit\s+(push|reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--\s)/i, reason: "Git 破坏性或远程操作" },
   { id: "git_force_push", re: /\bgit\s+push\b[^\n]*(--force|-f)\b/i, reason: "强制推送" },
@@ -308,7 +350,7 @@ export function assessShellCommand(command: string): ShellRiskAssessment {
 
   // 2. 不可逆破坏 → 需人工审批（归一化后匹配）
   for (const rule of CRITICAL_RULES) {
-    if (rule.re.test(normalized)) {
+    if (matchRule(rule.re, normalized)) {
       return { level: "critical", reason: rule.reason, rule: rule.id, ...floor };
     }
   }
@@ -321,7 +363,7 @@ export function assessShellCommand(command: string): ShellRiskAssessment {
 
   // 3. 有副作用但可恢复 → 放行并标记（归一化后匹配）
   for (const rule of CAUTION_RULES) {
-    if (rule.re.test(normalized)) {
+    if (matchRule(rule.re, normalized)) {
       return { level: "caution", reason: rule.reason, rule: rule.id, ...floor };
     }
   }

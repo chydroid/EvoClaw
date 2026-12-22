@@ -123,6 +123,17 @@ describe("ConfigRPC", () => {
     it("should return false for unregistered key", () => {
       expect(rpc.unset("unknown")).toBe(false);
     });
+
+    it("should return true when resetting a key whose default is null (I3)", () => {
+      // ★ I3（2026-12-21 审计）：default 为 null 的键，set 返回值即 null，
+      // 旧实现 `!== null` 会把成功重置误判为失败。
+      rpc.register("featureFlag", { default: null });
+      rpc.set("featureFlag", "on");
+      expect(rpc.get("featureFlag")).toBe("on");
+
+      expect(rpc.unset("featureFlag")).toBe(true);
+      expect(rpc.get("featureFlag")).toBeNull();
+    });
   });
 
   describe("resetAll", () => {
@@ -238,6 +249,22 @@ describe("ConfigRPC", () => {
   describe("configure", () => {
     it("should update config", () => {
       rpc.configure({ source: "cli" });
+    });
+  });
+
+  describe("undo — 扁平点号键（2026-12-22 审计修复）", () => {
+    it("已注册 schema 的扁平点号键 undo 恢复完整 path，不产生伪条目", () => {
+      // 键名本身含点号的扁平键按完整 path 存储；此前 undo 一律按
+      // rootKey 恢复，values["server.port"] 仍是新值（undo 静默无效）
+      rpc.register("server.port", { default: 3000 });
+      rpc.set("server.port", 8080);
+      expect(rpc.get("server.port")).toBe(8080);
+
+      const undone = rpc.undo(1);
+      expect(undone).toBe(1);
+      expect(rpc.get("server.port")).toBe(3000);
+      // 不得产生伪 rootKey 条目
+      expect(rpc.get("server")).toBeNull();
     });
   });
 });

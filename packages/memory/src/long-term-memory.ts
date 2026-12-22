@@ -128,27 +128,31 @@ export class LongTermMemoryStore implements LongTermMemory {
               // skip malformed rows
             }
           }
-          // sqliteDegraded 为 true 时，SQLite 可能缺失部分条目（saveToSqlite 曾失败），
-          // 不能直接 return：需 fall-through 到 JSON 分支合并条目（以 id 去重，JSON 优先因为可能更新）。
-          if (!this.sqliteDegraded) {
-            process.stdout.write(`[LongTermMemory] Loaded ${this.entries.size} entries from SQLite\n`);
-            return;
-          }
-          process.stdout.write(`[LongTermMemory] SQLite degraded, merging with JSON (SQLite: ${this.entries.size} entries)\n`);
+          // ★ 2026-12-22 审计修复：此前以 `!this.sqliteDegraded` 提前 return——
+          // 但 sqliteDegraded 只在运行期 saveToSqlite 失败时赋值，loadFromDisk
+          // 在构造函数调用时该标志恒为 false，合并分支永远不可达，运行期
+          // 降级期间只落盘 JSON 的条目重启后永久丢失。改为事实驱动：SQLite
+          // 装载后一律 fall-through 合并 JSON（以 id 去重、JSON 覆盖，JSON
+          // 为空/缺失时为无操作；JSON 损坏时由 readJsonArraySafe 隔离 .bak）。
+          process.stdout.write(`[LongTermMemory] Loaded ${this.entries.size} entries from SQLite (will merge with JSON)\n`);
         }
       } catch (err) {
         process.stderr.write(`[LongTermMemory] Failed to load from SQLite: ${err instanceof Error ? err.message : String(err)}\n`);
       }
     }
 
-    // Fallback to JSON file（sqliteDegraded 时为合并路径：JSON 条目以 id 覆盖 SQLite 条目）
+    // Fallback to JSON file（SQLite 已装载时为合并路径：JSON 条目以 id 覆盖 SQLite 条目）
     try {
       if (fs.existsSync(MEMORY_FILE)) {
         // ★ R29（A9）：损坏文件先隔离为 .bak 再以空集启动；loadCorrupted=true
         // 让 saveToDisk fail-closed——绝不把空数组原子写回覆盖原数据。
+        const sqliteLoaded = this.entries.size > 0;
         const data = readJsonArraySafe<MemoryEntry>(MEMORY_FILE);
         if (data === null) {
-          this.loadCorrupted = true;
+          // SQLite 已装载条目时，损坏 JSON 已隔离，条目可由 SQLite 重建写回
+          // （非空覆盖，不违反 R29 的「绝不空写」意图）；仅 JSON 为唯一来源
+          // 时才 fail-closed。
+          this.loadCorrupted = !sqliteLoaded;
         } else {
           for (const item of data) {
             const entry: MemoryEntry = {
@@ -231,12 +235,22 @@ export class LongTermMemoryStore implements LongTermMemory {
   }
 
   async store(entry: MemoryEntry): Promise<MemoryEntry> {
+    // ★ 2026-12-22 审计修复：`entry.createdAt || new Date()` 对 Invalid Date
+    // 不兜底（Invalid Date 为 truthy）——session-archive 传入畸形时间戳即
+    // 产出 Invalid Date，随后 saveToSqlite/saveToDisk 的 toISOString() 抛错，
+    // JSON 落盘全部静默失败且 expire 永不过期（NaN 比较恒 false）。入口校验，
+    // 无效时回退当前时间并告警，与加载侧 parseDateSafe 对称。
+    const now = new Date();
+    const badCreatedAt = entry.createdAt instanceof Date && !Number.isFinite(entry.createdAt.getTime());
     const fullEntry: MemoryEntry = {
       ...entry,
       id: entry.id || randomUUID(),
-      createdAt: entry.createdAt || new Date(),
-      accessedAt: entry.accessedAt || new Date(),
+      createdAt: badCreatedAt ? now : (entry.createdAt || now),
+      accessedAt: entry.accessedAt || now,
     };
+    if (badCreatedAt) {
+      process.stderr.write(`[LongTermMemory] Entry "${fullEntry.id}" had invalid createdAt; replaced with now\n`);
+    }
     this.entries.set(fullEntry.id, fullEntry);
     this.saveToSqlite(fullEntry);
     this.scheduleSave();

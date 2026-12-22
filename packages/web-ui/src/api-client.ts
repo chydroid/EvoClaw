@@ -510,7 +510,9 @@ export const secretsApi = {
   register: (name: string, value: string, ttlMs?: number) =>
     post<SecretEntry>("/api/secrets", { name, value, ttlMs }),
   get: (name: string, requester?: string) =>
-    post<{ value: string }>(`/api/secrets/${encodeURIComponent(name)}/get`, { requester }),
+    // ★ U7（2026-12-21 审计）：服务端 /api/secrets/:name/get 恒定返回掩码值
+    // 并带 masked:true——类型必须透出该标志，弹窗才能明确提示而非误导。
+    post<{ value: string; masked?: boolean }>(`/api/secrets/${encodeURIComponent(name)}/get`, { requester }),
   rotate: (name: string) =>
     post<SecretEntry>(`/api/secrets/${encodeURIComponent(name)}/rotate`),
   revoke: (name: string) =>
@@ -532,6 +534,9 @@ export interface DeadLetter {
   reason: string; attempts: number; maxAttempts: number;
   enqueuedAt: string; lastAttemptAt?: string;
   status: "pending" | "retrying" | "dead";
+  // ★ U25（2026-12-21 审计）：服务端 /api/dlq 映射响应携带 failureType（失败类型，
+  // protocol-adapter.ts:8133），类型筛选以此为准；原接口缺失该字段导致筛选无法对齐。
+  failureType?: string;
 }
 
 export const dlqApi = {
@@ -737,10 +742,13 @@ export const healthApi = {
   check: (name: string) =>
     post<ComponentHealth>(`/api/health/component/${encodeURIComponent(name)}/check`),
   // Observability 健康报告（含组件健康，如 skills:sqlite-store 降级状态）
+  // ★ U18 同族（2026-12-21 审计）：服务端注册的路由是 /health/report（无 /api 前缀，
+  // gateway-server.ts:654），全仓库不存在 /api/health/report 路由，SPA catch-all
+  // 又排除 /api/ 路径——旧路径必 404，ObservabilityPage 组件列表恒空。
   report: () => get<{
     status: "healthy" | "degraded" | "unhealthy";
     components: Array<{ name: string; status: "up" | "down" | "degraded"; message?: string; lastCheck: number }>;
-  }>("/api/health/report"),
+  }>("/health/report"),
 };
 
 // ═══════════════════════════════════════════════
@@ -1206,7 +1214,9 @@ export interface A2ATaskRequest {
 export interface A2ATaskResult {
   taskId: string;
   status: string;
-  result?: unknown;
+  // ★ U8（2026-12-21 审计）：服务端 a2a 任务结果字段是 output（非 result），
+  // 旧类型与渲染读 result → 成功结果区恒不渲染。
+  output?: unknown;
   error?: string;
 }
 
@@ -1226,7 +1236,10 @@ export interface AcpAgentInfo {
   name?: string;
   description?: string;
   capabilities?: string[];
-  connected?: boolean;
+  // ★ U9（2026-12-21 审计）：服务端返回 status（available/busy/offline），
+  // 无 connected 布尔字段——旧类型与 `connected !== false` 判定使离线也
+  // 恒显示「已连接」。
+  status?: "available" | "busy" | "offline";
   connectedAt?: string;
   frontend?: string;
   type?: string;

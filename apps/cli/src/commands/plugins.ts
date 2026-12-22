@@ -140,7 +140,10 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
           console.log(c("yellow", `⚠ Could not toggle plugin`));
         }
       } else {
-        console.log(c("green", `✅ Plugin "${name}" enabled (offline)`));
+        // ★ C6（2026-12-21 审计）：离线分支插件状态并未改变，绿勾是假成功。
+        // 改诚实文案并置退出码 1，避免脚本误判操作完成。
+        console.log(c("yellow", `⚠ Server not running; plugin "${name}" was not enabled (offline, no-op)`));
+        process.exitCode = 1;
       }
     });
 
@@ -157,7 +160,9 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
           console.log(c("yellow", `⚠ Could not toggle plugin`));
         }
       } else {
-        console.log(c("green", `✅ Plugin "${name}" disabled (offline)`));
+        // ★ C6（2026-12-21 审计）：离线分支插件状态并未改变，绿勾是假成功。
+        console.log(c("yellow", `⚠ Server not running; plugin "${name}" was not disabled (offline, no-op)`));
+        process.exitCode = 1;
       }
     });
 
@@ -175,7 +180,9 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
           console.log(c("yellow", `⚠ Could not remove plugin`));
         }
       } else {
-        console.log(c("green", `✅ Plugin "${name}" removed (offline)`));
+        // ★ C6（2026-12-21 审计）：离线分支插件并未被删除，绿勾是假成功。
+        console.log(c("yellow", `⚠ Server not running; plugin "${name}" was not removed (offline, no-op)`));
+        process.exitCode = 1;
       }
     });
 
@@ -200,7 +207,10 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
           console.log(c("yellow", "⚠ Could not check plugin health"));
         }
       } else {
-        console.log(`  ${ICONS.ok()} All plugins loaded successfully (offline)`);
+        // ★ C6（2026-12-21 审计）：离线分支并未检查插件健康，
+        // 「全部加载成功」是未经验证的假成功声明。
+        console.log(c("yellow", "⚠ Server not running; plugin health not checked (offline)"));
+        process.exitCode = 1;
       }
     });
 }

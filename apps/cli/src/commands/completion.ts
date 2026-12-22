@@ -44,7 +44,7 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
   });
 }
 
-function generateCompletion(shell: "bash" | "zsh" | "fish"): string {
+export function generateCompletion(shell: "bash" | "zsh" | "fish"): string {
   const name = "EvoClaw";
   if (shell === "bash") {
     return [
@@ -52,7 +52,7 @@ function generateCompletion(shell: "bash" | "zsh" | "fish"): string {
       "_evoclaw_completion() {",
       "  local cur prev words cword",
       "  _init_completion || return",
-      '  COMPREPLY=($(EvoClaw complete --position "$COMP_CWORD" "${COMP_WORDS[@]}" 2>/dev/null))',
+      '  COMPREPLY=($(EvoClaw complete --position "$COMP_CWORD" -- "${COMP_WORDS[@]}" 2>/dev/null))',
       "}",
       "complete -F _evoclaw_completion " + name,
       "",
@@ -63,7 +63,7 @@ function generateCompletion(shell: "bash" | "zsh" | "fish"): string {
       "# EvoClaw Zsh completion — add this to ~/.zshrc",
       "_evoclaw_completion() {",
       "  local -a completions",
-      '  completions=(${(f)"$(EvoClaw complete --position "$((CURRENT - 1))" "${words[@]}" 2>/dev/null)"})',
+      '  completions=(${(f)"$(EvoClaw complete --position "$((CURRENT - 1))" -- "${words[@]}" 2>/dev/null)"})',
       "  _describe 'values' completions",
       "}",
       "compdef _evoclaw_completion " + name,
@@ -74,7 +74,7 @@ function generateCompletion(shell: "bash" | "zsh" | "fish"): string {
   return [
     "# EvoClaw Fish completion — add this to ~/.config/fish/config.fish",
     "function _evoclaw_completion",
-    "  EvoClaw complete --position (math (count (commandline -poc)) + 1) (commandline -poc) 2>/dev/null",
+    "  EvoClaw complete --position (math (count (commandline -poc)) + 1) -- (commandline -poc) 2>/dev/null",
     "end",
     'complete -c ' + name + ' -f -a "(_evoclaw_completion)"',
     "",

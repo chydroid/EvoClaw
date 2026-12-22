@@ -1,7 +1,7 @@
 import { Command } from "commander";
 import * as readline from "readline";
 import { c, ICONS, section } from "../utils/colors";
-import { apiRequest, checkServer, serverRequired, DEFAULT_PORT, VERSION } from "../utils/api";
+import { apiRequest, checkServer, serverRequired, getPort, VERSION } from "../utils/api";
 
 interface ChatResponse {
   reply?: string;
@@ -175,7 +175,7 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
       }
 
       console.log(c("green", `${ICONS.ok()} ACP bridge connected`));
-      console.log(c("gray", `  URL: ws://localhost:${DEFAULT_PORT}/acp`));
+      console.log(c("gray", `  URL: ws://localhost:${getPort()}/acp`));
       console.log(c("gray", `  Session: ${sessionId}`));
       if (opts.resetSession) {
         console.log(c("gray", "  Session will be reset on first connection"));

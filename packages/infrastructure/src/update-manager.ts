@@ -629,8 +629,45 @@ export class UpdateManager {
     if (pre1 && !pre2) return -1;
     if (!pre1 && pre2) return 1;
     if (pre1 && pre2) {
-      if (pre1 > pre2) return 1;
-      if (pre1 < pre2) return -1;
+      return this.comparePrerelease(pre1, pre2);
+    }
+
+    return 0;
+  }
+
+  /**
+   * ★ I6（2026-12-21 审计）：预发布标签按 semver 规则逐段比较。
+   * 此前直接对整个标签做字典序字符串比较，"beta.10" 会排在 "beta.2" 之前
+   * （'1' < '2'），与语义化版本语义相反。
+   * 规则：以 "." 分段；纯数字段按数值比较，含字母段按字典序比较，
+   * 数字段优先级低于字母段（"1" < "alpha"）；段数少者优先级低。
+   */
+  private comparePrerelease(pre1: string, pre2: string): number {
+    const ids1 = pre1.split(".");
+    const ids2 = pre2.split(".");
+    const len = Math.max(ids1.length, ids2.length);
+
+    for (let i = 0; i < len; i++) {
+      const a = ids1[i];
+      const b = ids2[i];
+
+      // 段数不等：前面的段全部相等时，段数少的版本优先级更低
+      if (a === undefined) return -1;
+      if (b === undefined) return 1;
+
+      const aNum = /^\d+$/.test(a);
+      const bNum = /^\d+$/.test(b);
+
+      if (aNum && bNum) {
+        const na = Number(a);
+        const nb = Number(b);
+        if (na !== nb) return na > nb ? 1 : -1;
+      } else if (aNum !== bNum) {
+        // 数字段优先级低于字母段（semver 2.0.0 规范）
+        return aNum ? -1 : 1;
+      } else if (a !== b) {
+        return a > b ? 1 : -1;
+      }
     }
 
     return 0;

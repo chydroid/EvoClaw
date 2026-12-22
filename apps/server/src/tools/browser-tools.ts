@@ -560,6 +560,17 @@ export function registerBrowserTools(
     } catch {
       return { success: false, error: "Invalid fields JSON array" };
     }
+    // ★ 2026-12-22 审计修复：JSON.parse 只验证语法——`{}`/数字等合法 JSON
+    // 会通过，fillForm 的 for..of 对非可迭代对象抛 TypeError。校验解析
+    // 结果确为数组且元素含字符串 selector/value（与 schema 声明一致）。
+    if (!Array.isArray(fields)) {
+      return { success: false, error: "fields must be a JSON array of {selector, value}" };
+    }
+    for (const f of fields) {
+      if (!f || typeof f !== "object" || typeof f.selector !== "string" || typeof f.value !== "string") {
+        return { success: false, error: "each field must be an object with string selector and value" };
+      }
+    }
     await pwBrowser.fillForm(fields);
     return { success: true, fieldCount: fields.length };
   };

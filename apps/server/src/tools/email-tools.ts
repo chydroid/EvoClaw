@@ -11,7 +11,18 @@ export function registerEmailTools(
   async function handleEmailAddAccount(params: Record<string, unknown>): Promise<unknown> {
     const email = String(params.email || "");
     const password = String(params.password || "");
-    const provider = String(params.provider || "custom") as EmailAccount["provider"];
+    // ★ 2026-12-22 审计修复：此前对 provider 只有类型断言无运行时校验——
+    // 非法值（如 "gmail2"）使 addAccount 读 PROVIDER_DEFAULTS[provider]
+    // 得到 undefined 后抛 TypeError，报错不可读。先白名单校验，非法值明确报错。
+    const PROVIDERS: ReadonlyArray<EmailAccount["provider"]> = ["gmail", "qq", "163", "outlook", "custom"];
+    const providerRaw = String(params.provider || "custom");
+    if (!PROVIDERS.includes(providerRaw as EmailAccount["provider"])) {
+      return {
+        success: false,
+        error: `Unsupported provider "${providerRaw}". Supported: ${PROVIDERS.join(", ")}`,
+      };
+    }
+    const provider = providerRaw as EmailAccount["provider"];
     const displayName = String(params.displayName || "");
     if (!email || !password) {
       return { success: false, error: "email and password are required" };
@@ -89,6 +100,12 @@ export function registerEmailTools(
       rawEmails = JSON.parse(String(params.rawEmails || "[]"));
     } catch {
       return { success: false, error: "rawEmails must be a valid JSON array of email strings" };
+    }
+    // ★ 2026-12-22 审计修复：JSON.parse 只验证语法——`{"a":1}` 等合法 JSON
+    // 对象会通过，`rawEmails.length` 为 undefined 不拦截，for..of 抛
+    // TypeError，模型拿到与真实原因无关的泛化报错。校验解析结果确为数组。
+    if (!Array.isArray(rawEmails)) {
+      return { success: false, error: "rawEmails must be a JSON array of email strings" };
     }
     if (rawEmails.length > 100) {
       return { success: false, error: "rawEmails array too large, maximum 100 items" };

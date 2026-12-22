@@ -227,7 +227,9 @@ export function AnalyticsPage() {
                 {tokenOverview.totalCalls > 0 && (
                   <div style={{ marginTop: "12px" }}>
                     <div style={{ color: "var(--text-muted)", fontSize: "11px", marginBottom: "2px" }}>{t("analytics.cache_hit", "缓存命中率")}</div>
-                    <div style={{ color: "var(--text-primary)", fontSize: "13px" }}>{(tokenOverview.cacheHitRate || 0).toFixed(1)}%</div>
+                    {/* ★ U10（2026-12-21 审计）：cacheHitRate 是 0..1 小数，旧实现漏乘
+                        100，0.92 显示 "0.9%"。与同页 errorRate 口径一致。 */}
+                    <div style={{ color: "var(--text-primary)", fontSize: "13px" }}>{((tokenOverview.cacheHitRate || 0) * 100).toFixed(1)}%</div>
                     <div style={{ color: "var(--text-muted)", fontSize: "11px", marginTop: "4px" }}>
                       {t("analytics.cache_hit_tokens", "命中")}: {tokenOverview.totalCacheHitTokens?.toLocaleString() || 0} · {t("analytics.cache_write_tokens", "写入")}: {tokenOverview.totalCacheWriteTokens?.toLocaleString() || 0}
                     </div>

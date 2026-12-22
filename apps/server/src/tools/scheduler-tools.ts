@@ -315,7 +315,14 @@ export function registerSchedulerTools(
       publish("scheduler.shell_error", { taskId: task.id, error: "cwd must be within workspace" });
       throw new Error("cwd must be within workspace");
     }
-    const timeout = Math.min(Math.max(config.timeout ?? 60000, 1000), 300000); // 1s~5min
+    // ★ 2026-12-22 审计修复：`Math.max("abc", 1000)`/`Math.min(NaN, 300000)`
+    // 均为 NaN，NaN 原样传给 execFile 的 timeout 同步抛 ERR_OUT_OF_RANGE，
+    // 钳制承诺的 [1s,5min] 对非数字/NaN 值完全不生效。先校验有限正数，
+    // 非法值回落 60000（与 delayMs/repeatCount 校验口径一致）。
+    const timeoutRaw = Number(config.timeout);
+    const timeout = Number.isFinite(timeoutRaw) && timeoutRaw > 0
+      ? Math.min(Math.max(timeoutRaw, 1000), 300000) // 1s~5min
+      : 60000;
     // SCHED-WSDUP 修复（2026-10-17 eval10-t06）：shell handler 的 cwd 是
     // data/workspace 本身，但任务命令常写成 "date +%s > data/workspace/x"
     // （相对项目根的输出风格）→ 重定向落到嵌套的 data/workspace/data/

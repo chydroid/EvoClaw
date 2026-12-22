@@ -105,4 +105,25 @@ describe("extractClaimsFromEvidence（跨源核实）", () => {
       expect(claims[0].confidence).toBeGreaterThanOrEqual(claims[claims.length - 1].confidence);
     }
   });
+
+  // ── 2026-12-22 审计修复回归 ──
+  it("含小数的声明不被小数点撕碎（2026-12-22 审计修复）", () => {
+    const content = "本季度净利润增长了12.5%，超出市场预期，创下历史新高。";
+    const sentences = extractClaimSentences(content);
+    // 修复前「.」被当句末，句子被撕成「...增长了12」与「5%，...」两段
+    // 均 <20 字被过滤丢弃，整条声明静默丢失
+    expect(sentences.some((s) => s.includes("12.5%"))).toBe(true);
+  });
+
+  it("同义词改写（增长 vs 上升）不误判为矛盾（2026-12-22 审计修复）", () => {
+    const docs = [
+      makeDoc("src-1", "https://a.com/1", "本季度净利润增长了30%，表现十分强劲超出预期。"),
+      makeDoc("src-2", "https://b.com/2", "本季度净利润上升了30%，表现十分强劲超出预期。"),
+    ];
+    const { claims } = extractClaimsFromEvidence(docs);
+    const target = claims.find((c) => c.status === "contradicted");
+    // 修复前 `!otherHasA && sim > 0.8` 把同义表述判 contradicted 并
+    // 捏造「增长 vs 下降 反向」——B 从未说「下降」
+    expect(target).toBeUndefined();
+  });
 });

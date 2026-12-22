@@ -276,7 +276,10 @@ export default function ChannelConfigPage() {
       fetch(`/api/channels/wechat/pair-status?qrcode=${encodeURIComponent(currentToken)}`)
         .then((res) => res.json())
         .then((data) => {
-          if (data.status === "confirmed") {
+          // ★ U5（2026-12-21 审计）：绑定成功（confirmed 或 binded_redirect）
+          // 都须把启用状态持久化到服务端，否则服务端配置与本地状态不一致，
+          // 重启后通道仍为禁用。统一提取，避免两分支行为漂移。
+          const markConnectedAndEnable = () => {
             setQrStatus("connected");
             stopQrPolling();
             // 自动启用个人微信通道
@@ -295,20 +298,16 @@ export default function ChannelConfigPage() {
                 ),
               }),
             }).catch(() => { console.warn("[ChannelConfig] Failed to save channel config after QR pairing"); });
+          };
+          if (data.status === "confirmed") {
+            markConnectedAndEnable();
           } else if (data.status === "expired") {
             setQrStatus("expired");
             stopQrPolling();
           } else if (data.status === "scaned") {
             // Scanned but not confirmed yet — keep waiting
           } else if (data.status === "binded_redirect") {
-            setQrStatus("connected");
-            stopQrPolling();
-            // 自动启用个人微信通道
-            setChannels((prev) =>
-              prev.map((c) =>
-                c.id === "personal_wechat" ? { ...c, enabled: true } : c
-              )
-            );
+            markConnectedAndEnable();
           }
         })
         .catch(() => {

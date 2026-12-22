@@ -622,9 +622,19 @@ export class ContentGuard {
   // ── Internal ────────────────────────────────────────────
 
   private redact(value: string, type: string): string {
+    // ★ G3（2026-12-21 审计）：旧 email 正则要求 @ 前至少 2 字符、phone 要求
+    // 至少 7 位，1 字符本地部分（a@b.com）与短号码整体不匹配、原样返回，
+    // detectPII 的 matches[].value 携带未脱敏明文，经审计日志形成「脱敏器
+    // 自身泄漏」。放宽下限保留既有多字符行为，仍不匹配时兜底整体替换。
     switch (type) {
-      case "email": return value.replace(/(.{2}).*(@.*)/, "$1***$2");
-      case "phone": return value.replace(/(.{3}).*(.{4})/, "$1****$2");
+      case "email": {
+        const masked = value.replace(/(.{1,2}).*(@.*)/, "$1***$2");
+        return masked === value ? "[REDACTED:email]" : masked;
+      }
+      case "phone": {
+        const masked = value.replace(/(.{1,3}).*(.{4})/, "$1****$2");
+        return masked === value ? "[REDACTED:phone]" : masked;
+      }
       case "ssn": return "***-**-****";
       case "credit_card": return "****-****-****-" + value.slice(-4);
       case "api_key": return value.slice(0, 6) + "..." + value.slice(-4);

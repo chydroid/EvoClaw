@@ -234,7 +234,10 @@ export default function ChannelMessagesPage() {
           return {
             id,
             name,
-            type: (typeof c === "object" ? c.type : undefined) || "feishu",
+            // ★ U1（2026-12-21 审计）：服务端返回裸类型字符串数组（"feishu"/"weixin"），
+            // 字符串条目的 type 就是该字符串本身；旧实现恒回退 "feishu"，
+            // 会话按 "feishu-" 前缀过滤时 weixin 会话恒空。
+            type: typeof c === "string" ? c : (c.type || "feishu"),
             unreadCount: (typeof c === "object" ? c.unreadCount : undefined) || 0,
           };
         });

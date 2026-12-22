@@ -90,13 +90,19 @@ export class EnvManager {
     const k = (key || "").trim();
     if (!k) throw new Error("Env key is required");
     if (isProtected(k)) throw new Error(`Env key "${k}" is protected and cannot be modified via API`);
+    // ★ 2026-12-22 审计修复：`__proto__` 等键经普通对象赋值走 setter，会设置
+    // store 的原型而非自有属性——条目静默丢失（list/persist 不可见）且污染原型。
+    if (k === "__proto__" || k === "constructor" || k === "prototype") {
+      throw new Error(`Env key "${k}" is unsafe and cannot be set`);
+    }
     const now = new Date().toISOString();
-    const existing = this.store[k];
     this.store[k] = {
       value: String(value),
       source: "api",
       readonly: false,
-      updatedAt: existing ? existing.updatedAt : now,
+      // ★ I4（2026-12-21 审计）：修改已存在的键此前保留旧 updatedAt，
+      // 「更新时间」永远停留在首次写入时刻。修改即刷新。
+      updatedAt: now,
     };
     // 同步到 process.env，使其他组件读 process.env 即可见
     process.env[k] = String(value);
@@ -108,6 +114,8 @@ export class EnvManager {
     const k = (key || "").trim();
     if (!k) return false;
     if (isProtected(k)) throw new Error(`Env key "${k}" is protected and cannot be deleted via API`);
+    // ★ 审计：`__proto__` 等键无自有属性，`delete` 删不掉却会返回 true（假成功）。
+    if (k === "__proto__" || k === "constructor" || k === "prototype") return false;
     if (!(k in this.store)) return false;
     delete this.store[k];
     delete process.env[k];

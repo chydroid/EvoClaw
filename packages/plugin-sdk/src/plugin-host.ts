@@ -173,6 +173,16 @@ export class PluginHost {
         }
       }
       this.plugins.set(manifest.id, { plugin, state, hooks });
+
+      // ★ M1（2026-12-21 审计）：委托分支也必须登记本地 hookHandlers——
+      // 生命周期钩子（onInit/onShutdown）核心无对应类型，仅能经本地分发触发，
+      // 旧实现委托分支跳过登记 → 生命周期钩子在生产委托路径恒静默丢失。
+      for (const hook of hooks) {
+        if (!this.hookHandlers.has(hook)) {
+          this.hookHandlers.set(hook, new Set());
+        }
+        this.hookHandlers.get(hook)!.add(manifest.id);
+      }
       return;
     }
 
@@ -208,14 +218,17 @@ export class PluginHost {
     const entry = this.plugins.get(pluginId);
     if (!entry) throw new Error(`Plugin "${pluginId}" not found`);
 
-    if (entry.state.status === PluginStatus.Active) return;
-
-    // When delegating, activation is handled by PluginManager during registerPlugin
+    // ★ M1（2026-12-21 审计）：委托分支必须置于 Active 早退之前——委托注册路径
+    // 已把状态置为 Active，若早退在前，onInit 补发永远不可达。委托路径下
+    // 核心注册流程不触发 SDK 生命周期钩子，此处必须显式补发。
     if (this.pluginManager) {
       entry.state.status = PluginStatus.Active;
       entry.state.loadedAt = new Date();
+      await this.emitHook("onInit", { pluginId });
       return;
     }
+
+    if (entry.state.status === PluginStatus.Active) return;
 
     if (entry.state.status === PluginStatus.Loading) {
       throw new Error(`Plugin "${pluginId}" is already loading`);
@@ -249,6 +262,9 @@ export class PluginHost {
     if (this.pluginManager) {
       try {
         await this.pluginManager.unregisterPlugin(pluginId);
+        // ★ M1（2026-12-21 审计）：委托路径此前不触发 onShutdown；本地分发要求
+        // 状态为 Active，故必须在置 Disabled 之前补发。
+        await this.emitHook("onShutdown", { pluginId });
         entry.state.status = PluginStatus.Disabled;
       } catch (err) {
         entry.state.status = PluginStatus.Error;
@@ -259,6 +275,9 @@ export class PluginHost {
 
     try {
       await entry.plugin.shutdown();
+      // ★ M1：非委托路径同样补发 onShutdown（与委托路径一致，本地分发要求
+      // 状态仍为 Active，故在置 Disabled 之前）。
+      await this.emitHook("onShutdown", { pluginId });
       entry.state.status = PluginStatus.Disabled;
     } catch (err) {
       entry.state.status = PluginStatus.Error;
@@ -282,8 +301,15 @@ export class PluginHost {
   }
 
   async emitHook(hookName: PluginHookName, data?: unknown): Promise<void> {
+    // ★ M1（2026-12-21 审计）：生命周期钩子（onInit/onShutdown）核心无对应
+    // hook type（core PluginHook 联合不含 plugin_init/plugin_shutdown），
+    // SDK_TO_CORE_HOOK_MAP 无映射 → 旧实现委托分支直接 return，本地处理分支
+    // 又不可达，生命周期钩子恒静默丢失。修复：生命周期钩子始终走本地分发；
+    // 其余事件钩子维持委托优先、本地兜底。
+    const isLifecycleHook = hookName === "onInit" || hookName === "onShutdown";
+
     // Delegate to PluginManager when available
-    if (this.pluginManager) {
+    if (this.pluginManager && !isLifecycleHook) {
       const coreHookType = SDK_TO_CORE_HOOK_MAP[hookName];
       if (coreHookType) {
         // 先展开 data 再设置 type，避免用户传入的 data.type 覆盖核心钩子类型
@@ -297,10 +323,15 @@ export class PluginHost {
       return;
     }
 
+    // 本地分发：生命周期钩子始终可达；事件钩子在无 PluginManager 时兜底。
+    // 仅对指定插件触发（生命周期钩子按插件维度触发，不广播给全部 active 插件）。
+    const onlyPluginId = isLifecycleHook ? (data as { pluginId?: string } | undefined)?.pluginId : undefined;
+
     const handlerIds = this.hookHandlers.get(hookName);
     if (!handlerIds) return;
 
     for (const pluginId of handlerIds) {
+      if (onlyPluginId && pluginId !== onlyPluginId) continue;
       const entry = this.plugins.get(pluginId);
       if (!entry || entry.state.status !== PluginStatus.Active) continue;
 

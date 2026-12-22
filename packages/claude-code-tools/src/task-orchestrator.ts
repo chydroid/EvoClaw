@@ -96,6 +96,10 @@ export class TaskOrchestrator {
     config?: Partial<OrchestratorConfig>,
   ) {
     this.config = { ...DEFAULT_ORCHESTRATOR_CONFIG, ...config };
+    // ★ 2026-12-22 审计修复：maxConcurrentTasks 配为 0/负时，主循环
+    // `slice(0, 0)` 派发空批、`Promise.all([])` 立即 resolve，无 sleep 空转
+    // 至 1 小时 deadline（100% CPU、零进度）。构造时钳制到 >= 1。
+    this.config.maxConcurrentTasks = Math.max(1, this.config.maxConcurrentTasks);
     this.decomposer = new TaskDecomposer(registry, eventBus);
     this.dispatcher = new LLMDispatcher(registry, eventBus);
   }
@@ -190,7 +194,9 @@ export class TaskOrchestrator {
         // 已知限制：批处理模式下使用 Promise.all，先完成的任务必须等待同批最慢的任务
         // 完成后才会进入下一次循环补充新任务，并发槽位无法即时回收。
         // 改为逐个 dispatch + 即时补充模式可提升利用率，但会显著增加状态机复杂度与回归风险，暂保持现状。
-        const tasksToRun = readyTasks.slice(0, this.config.maxConcurrentTasks - runningTasks.size);
+        // ★ 2026-12-22 审计修复：钳制负数（runningTasks.size 异常超出槽位时
+        // slice(0, 负数) 会从尾部计数、错误丢掉任务）。
+        const tasksToRun = readyTasks.slice(0, Math.max(0, this.config.maxConcurrentTasks - runningTasks.size));
 
         const dispatchPromises = tasksToRun.map(async (task) => {
           runningTasks.add(task.id);
@@ -299,6 +305,20 @@ export class TaskOrchestrator {
         await Promise.all(dispatchPromises);
       }
 
+      // ★ M3（2026-12-21 审计）：cancel() 中断后剩余未完成任务必须显式记账。
+      // 原实现：超时记账块被 `!cancelled` 守卫排除，取消时剩余 pending 任务
+      // 既不在 completedResults 也不在 failedTasks → failedTasks 为空 →
+      // success 误报 true，剩余任务静默丢弃。修复：取消时将剩余任务记入
+      // failedTasks（错误原因 "Execution cancelled"），并在最终结果中把
+      // success 置为 false。
+      if (cancelled && pendingTasks.size > 0) {
+        for (const [, task] of pendingTasks) {
+          task.status = "cancelled" as TaskStatus;
+          failedTasks.push({ task, error: "Execution cancelled" });
+        }
+        pendingTasks.clear();
+      }
+
       // 总超时检查：deadline 到期后仍有未完成任务则记录警告
       if (Date.now() >= deadline && pendingTasks.size > 0 && !cancelled) {
         process.stderr.write(`[TaskOrchestrator] Execution timed out after 1 hour; ${pendingTasks.size} tasks remaining\n`);
@@ -353,9 +373,12 @@ export class TaskOrchestrator {
       const capabilityAssessment = this.assessCapability(plan, completedResults, failedTasks, Date.now() - startTime);
 
       // ── Final Result ──
+      // ★ M3（2026-12-21 审计）：取消执行不得报告成功——cancel 中断的执行
+      // 未完成全部子任务，success 必须为 false（剩余任务已在上方记入
+      // failedTasks）。
       const result: ExecutionResult = {
         planId: plan.id,
-        success: failedTasks.length === 0,
+        success: !cancelled && failedTasks.length === 0,
         rootTaskId: plan.rootTask.id,
         completedTasks: completedResults,
         failedTasks,
@@ -379,7 +402,10 @@ export class TaskOrchestrator {
         completedTasks: completedResults.length,
         totalTasks: plan.subTasks.length,
         percentComplete: 100,
-        message: result.success ? "任务完成" : `任务部分失败 (${failedTasks.length} 个子任务失败)`,
+        // ★ M3：取消执行的收尾文案如实说明，而非「部分失败」
+        message: cancelled
+          ? `任务已取消 (${failedTasks.length} 个子任务未完成)`
+          : (result.success ? "任务完成" : `任务部分失败 (${failedTasks.length} 个子任务失败)`),
         timestamp: new Date(),
       });
 

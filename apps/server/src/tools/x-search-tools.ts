@@ -143,13 +143,22 @@ export async function executeXSearch(
         error_type: "HttpError",
       };
     }
-    const data = JSON.parse(raw.slice(0, MAX_RESPONSE_CHARS)) as Record<string, unknown>;
+    // ★ 2026-12-22 审计修复：此前先 `slice(0, MAX_RESPONSE_CHARS)` 再
+    // JSON.parse——截断点落在 JSON 中间时必抛 SyntaxError，上游完全有效
+    // 的响应被整体报废。raw 经 response.text() 已完整载入内存，截断应在
+    // 解析后对结果做（answer 提取天然有界），此处解析完整响应。
+    const data = JSON.parse(raw) as Record<string, unknown>;
+    const answer = extractText(data);
+    const cappedAnswer =
+      typeof answer === "string" && answer.length > MAX_RESPONSE_CHARS
+        ? answer.slice(0, MAX_RESPONSE_CHARS)
+        : answer;
     const citations = Array.isArray(data["citations"]) ? (data["citations"] as Citation[]) : [];
     const inline = extractInlineCitations(data);
     const degraded = activeFilters.length > 0 && citations.length === 0 && inline.length === 0;
     return {
       success: true, provider: "xai", tool: "x_search", model, query,
-      answer: extractText(data),
+      answer: cappedAnswer,
       citations, inline_citations: inline, degraded,
       degraded_reason: degraded ? `no citations returned despite filters: ${activeFilters.join(", ")}` : null,
     };

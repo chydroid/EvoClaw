@@ -558,26 +558,27 @@ export function registerWebTools(
       // A2：PDF 直达——旧实现把二进制 PDF 当 HTML 剥标签，得到一堆乱码。
       // 识别 Content-Type 或 %PDF- 魔数，走可选 pdfjs 提取文本；不可用时明确报错。
       const contentType = finalResponse.headers.get("content-type") || "";
+      // ★ 2026-12-22 审计修复：魔数检测与正文解码必须基于**原始字节**。
+      // 旧实现先 `response.text()`（按 UTF-8 解码，≥0x80 的字节被不可逆地
+      // 解成多字节序列/U+FFFD），再 `Buffer.from(bodyText, "latin1")` 重编码
+      // ——PDF 二进制流已被腐蚀，pdfjs 必解析失败，该分支逻辑上永远无法成功。
+      // 改为只读一次 arrayBuffer：Buffer 上检测 %PDF- 魔数（latin1 切片），
+      // 是 PDF 就把原始字节交给 pdfjs；否则按 UTF-8 解码原文
+      // （用 TextDecoder，与 Response.text() 同语义：同样剥离 BOM）。
+      const rawBuf = Buffer.from(await finalResponse.arrayBuffer());
+      const isPdf =
+        contentType.includes("application/pdf") ||
+        rawBuf.subarray(0, 5).toString("latin1") === "%PDF-";
       let rawText: string;
-      if (contentType.includes("application/pdf")) {
+      if (isPdf) {
         clearTimeout(timeout);
         try {
-          rawText = await extractPdfText(Buffer.from(await finalResponse.arrayBuffer()), maxLength);
+          rawText = await extractPdfText(rawBuf, maxLength);
         } catch (err) {
           return { success: false, error: `PDF 提取失败: ${err instanceof Error ? err.message : String(err)}`, url: redirectUrl };
         }
       } else {
-        const bodyText = await finalResponse.text();
-        if (bodyText.startsWith("%PDF-")) {
-          clearTimeout(timeout);
-          try {
-            rawText = await extractPdfText(Buffer.from(bodyText, "latin1"), maxLength);
-          } catch (err) {
-            return { success: false, error: `PDF 提取失败: ${err instanceof Error ? err.message : String(err)}`, url: redirectUrl };
-          }
-        } else {
-          rawText = bodyText;
-        }
+        rawText = new TextDecoder("utf-8").decode(rawBuf);
       }
       clearTimeout(timeout);
       if (format === "html") {
@@ -585,7 +586,8 @@ export function registerWebTools(
       }
 
       // Extract readable text from HTML with full entity decoding
-      const plainText = format === "text" && contentType.includes("application/pdf")
+      // （PDF 走的是 pdfjs 抽出的纯文本，不能再当 HTML 剥标签）
+      const plainText = isPdf
         ? rawText
         : decodeHtmlEntities(
         rawText.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "")
@@ -645,7 +647,19 @@ export function registerWebTools(
           entry.error = String(record.error ?? "fetch failed");
         } else {
           entry.title = record.title ?? url;
-          entry.content = record.text ?? "";
+          // ★ 2026-12-22 审计修复：json/html 格式下 handleWebFetch 返回的
+          // 是 data/html 字段（无 text），此前 `record.text ?? ""` 恒为空串，
+          // 且无 error 键被判成功——整批 success:true 但 content 全空，
+          // 模型拿到空内容无从得知是格式不匹配。按实际字段取内容。
+          if (typeof record.text === "string") {
+            entry.content = record.text;
+          } else if (record.data !== undefined) {
+            entry.content = JSON.stringify(record.data);
+          } else if (typeof record.html === "string") {
+            entry.content = record.html;
+          } else {
+            entry.error = "format 不匹配：响应未包含 text/data/html 内容";
+          }
         }
       } catch (err) {
         entry.error = err instanceof Error ? err.message : String(err);

@@ -1,7 +1,7 @@
 /** status — Service and system status */
 import { Command } from "commander";
 import { c, ICONS, section } from "../utils/colors";
-import { apiRequest, checkServer, DEFAULT_PORT, VERSION } from "../utils/api";
+import { apiRequest, checkServer, getPort, VERSION } from "../utils/api";
 
 interface ServiceInfo {
   name: string;
@@ -80,7 +80,10 @@ export function register(program: Command, _shared: (cmd: Command) => Command, _
         ]);
 
         if (isJson) {
-          const result: Record<string, unknown> = { online: true, port: DEFAULT_PORT };
+          // ★ C7（2026-12-21 审计）：checkServer 探测到真实端口后会 setPort
+          // 更新全局 port，显示须用 getPort()；DEFAULT_PORT 是模块加载时的
+          // 初始快照，服务跑在其他端口时会显示陈旧端口。
+          const result: Record<string, unknown> = { online: true, port: getPort() };
           if (healthRes.status === "fulfilled") result.health = healthRes.value.data;
           if (servicesRes.status === "fulfilled") result.services = servicesRes.value.data;
           if (statusRes.status === "fulfilled") result.system = statusRes.value.data;
@@ -94,14 +97,14 @@ export function register(program: Command, _shared: (cmd: Command) => Command, _
         if (healthRes.status === "fulfilled") {
           const h = healthRes.value.data;
           const healthColor = h.status === "ok" ? "green" : h.status === "degraded" ? "yellow" : "red";
-          console.log(`  ${ICONS.ok()} Server:       ${c("green", "running")} on port ${DEFAULT_PORT}`);
+          console.log(`  ${ICONS.ok()} Server:       ${c("green", "running")} on port ${getPort()}`);
           console.log(`  ${ICONS.arrow()} Health:        ${c(healthColor as never, h.status || "unknown")}`);
           console.log(`  ${ICONS.arrow()} Version:       ${h.version || VERSION}`);
           console.log(`  ${ICONS.arrow()} Uptime:        ${formatUptime(h.uptime || 0)}`);
           console.log(`  ${ICONS.arrow()} Platform:      ${h.platform || "—"}`);
           console.log(`  ${ICONS.arrow()} Node.js:       ${h.nodeVersion || "—"}`);
         } else {
-          console.log(`  ${ICONS.ok()} Server: ${c("green", "running")} on port ${DEFAULT_PORT}`);
+          console.log(`  ${ICONS.ok()} Server: ${c("green", "running")} on port ${getPort()}`);
         }
 
         // System metrics

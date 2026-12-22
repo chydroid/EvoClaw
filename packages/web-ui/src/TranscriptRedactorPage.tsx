@@ -33,21 +33,35 @@ interface RedactionStats {
   severityBreakdown: { critical: number; high: number; medium: number; low: number };
 }
 
+// ★ U13（2026-12-21 审计）：服务端 AuditLogEntry（packages/security/src/
+// transcript-redactor.ts:179）实际结构是 { text, redactions[], totalRedactions,
+// timestamp:number }——原前端自造的 id/patternName/severity/originalMasked/
+// channel/session 字段服务端从不返回，导致整表空白且 React key 恒 undefined。
 interface AuditEntry {
-  id: string;
-  timestamp: string;
-  patternName: string;
-  severity: Severity;
-  originalMasked: string;
-  channel: string;
-  session: string;
+  text: string;
+  redactions: Array<{ pattern: string; severity: string; count: number }>;
+  totalRedactions: number;
+  timestamp: number;
 }
 
+// ★ U21（2026-12-21 审计）：服务端扫描结果 matches 每项为
+// { pattern, severity, count }（gateway-server.ts:2835-2840 别名自
+// RedactionResult.redactions，security/transcript-redactor.ts:40-48），
+// 不含 match/patternName/index——原字段错位致高亮取 m.match 恒 undefined，
+// 高亮失效。
 interface ScanMatch {
-  patternName: string;
+  pattern: string;
   severity: Severity;
-  match: string;
-  index: number;
+  count: number;
+}
+
+/**
+ * ★ U21：高亮依据为命中模式在规则中的替换模板（rules 已在页面加载，
+ * 服务端扫描结果只返回 pattern/severity/count，不含匹配原文）。
+ */
+function replacementsForMatches(matches: ScanMatch[], rules: RedactionRule[]): string[] {
+  const byName = new Map(rules.map((r) => [r.name, r.replacement]));
+  return matches.map((m) => byName.get(m.pattern) ?? "").filter((r) => r !== "");
 }
 
 const SEVERITY_VARIANT: Record<Severity, BadgeVariant> = {
@@ -396,7 +410,7 @@ export default function TranscriptRedactorPage() {
                     margin: 0, padding: 12, background: "var(--bg-input)",
                     border: "1px solid var(--border)", borderRadius: 6,
                     fontSize: 12, color: "var(--text-primary)", whiteSpace: "pre-wrap", wordBreak: "break-all",
-                  }}>{highlightRedacted(testResult.redacted, testResult.matches.map(m => m.match))}</pre>
+                  }}>{highlightRedacted(testResult.redacted, replacementsForMatches(testResult.matches, rules))}</pre>
                 </Card>
               </Section>
 
@@ -409,12 +423,9 @@ export default function TranscriptRedactorPage() {
                       <div key={i} style={{ padding: "8px 0", borderBottom: "1px solid var(--border-light)" }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                           <Badge variant={SEVERITY_VARIANT[m.severity] || "default"}>{m.severity}</Badge>
-                          <code style={{ fontSize: 12, color: "var(--accent)" }}>{m.patternName}</code>
-                          <span style={{ fontSize: 12, color: "var(--text-muted)" }}>@{m.index}</span>
+                          <code style={{ fontSize: 12, color: "var(--accent)" }}>{m.pattern}</code>
+                          <span style={{ fontSize: 12, color: "var(--text-muted)" }}>×{m.count}</span>
                         </div>
-                        <code style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 4, display: "block" }}>
-                          {m.match}
-                        </code>
                       </div>
                     ))}
                   </Card>
@@ -433,29 +444,36 @@ export default function TranscriptRedactorPage() {
           ) : (
             <DataTable<AuditEntry>
               columns={[
+                // ★ U13：服务端 timestamp 为毫秒数字（非 ISO 字符串）
                 { key: "timestamp", label: t("redactor.col.timestamp"), width: "170px", render: a => (
                   <span style={{ fontSize: 12, color: "var(--text-muted)", whiteSpace: "nowrap" }}>
                     {a.timestamp ? new Date(a.timestamp).toLocaleString() : ""}
                   </span>
                 )},
-                { key: "patternName", label: t("redactor.col.name"), render: a => (
-                  <code style={{ fontSize: 12, color: "var(--accent)" }}>{a.patternName}</code>
+                { key: "text", label: t("redactor.col.text"), render: a => (
+                  <code style={{ fontSize: 11, color: "var(--text-primary)" }}>{a.text}</code>
                 )},
-                { key: "severity", label: t("redactor.col.severity"), width: "90px", render: a => (
-                  <Badge variant={SEVERITY_VARIANT[a.severity] || "default"}>{a.severity}</Badge>
+                { key: "totalRedactions", label: t("redactor.col.totalRedactions"), width: "90px", render: a => (
+                  <Badge variant={a.totalRedactions > 0 ? "warning" : "default"}>{a.totalRedactions}</Badge>
                 )},
-                { key: "originalMasked", label: t("redactor.col.originalMasked"), render: a => (
-                  <code style={{ fontSize: 11, color: "var(--text-muted)" }}>{a.originalMasked}</code>
-                )},
-                { key: "channel", label: t("redactor.col.channel"), render: a => (
-                  <Badge variant="default">{a.channel}</Badge>
-                )},
-                { key: "session", label: t("redactor.col.session"), render: a => (
-                  <code style={{ fontSize: 11, color: "var(--text-muted)" }}>{a.session}</code>
+                // ★ U13：逐模式明细（pattern/severity/count 为服务端真实字段）
+                { key: "redactions", label: t("redactor.col.redactions"), render: a => (
+                  a.redactions.length === 0
+                    ? <span style={{ fontSize: 11, color: "var(--text-muted)" }}>-</span>
+                    : (
+                      <div style={{ display: "flex", gap: "4px", flexWrap: "wrap" }}>
+                        {a.redactions.map((r, i) => (
+                          <Badge key={`${r.pattern}-${i}`} variant={SEVERITY_VARIANT[r.severity as Severity] || "default"}>
+                            {r.pattern}×{r.count}
+                          </Badge>
+                        ))}
+                      </div>
+                    )
                 )},
               ]}
               data={audit}
-              keyFn={a => a.id}
+              // ★ U13：服务端条目无 id，用 timestamp+行号保证 React key 稳定
+              keyFn={(a, i) => `${a.timestamp}-${i}`}
             />
           )}
         </Card>

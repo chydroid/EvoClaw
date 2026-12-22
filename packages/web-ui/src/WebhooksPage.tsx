@@ -170,23 +170,28 @@ export function WebhooksPage() {
     setSaving(true);
     try {
       if (editingId) {
+        // ★ U23（2026-12-21 审计）：清空字段必须显式发送空串。
+        // 服务端 PUT /api/webhooks/:id 用 `authToken !== undefined` / `description !== undefined`
+        // 判定是否更新（protocol-adapter.ts:7595-7597）；`|| undefined` 会让清空后的键在 JSON
+        // 序列化时被丢弃，服务端收不到清空意图、保留旧值。空串才是清空语义，服务端照收。
         await webhooksApi.update(editingId, {
           path: form.path.trim(),
           method: form.method,
           action: form.action.trim(),
-          authToken: form.authToken.trim() || undefined,
-          description: form.description.trim() || undefined,
+          authToken: form.authToken.trim(),
+          description: form.description.trim(),
           enabled: form.enabled,
         });
         showToast(t("webhooks.update_ok").replace("{0}", form.id), "success");
       } else {
+        // ★ U23（2026-12-21 审计）：与更新分支一致，空串显式发送（创建时无旧值，行为等价）。
         await webhooksApi.create({
           id: form.id.trim(),
           path: form.path.trim(),
           method: form.method,
           action: form.action.trim(),
-          authToken: form.authToken.trim() || undefined,
-          description: form.description.trim() || undefined,
+          authToken: form.authToken.trim(),
+          description: form.description.trim(),
           enabled: form.enabled,
         });
         showToast(t("webhooks.create_ok").replace("{0}", form.id), "success");

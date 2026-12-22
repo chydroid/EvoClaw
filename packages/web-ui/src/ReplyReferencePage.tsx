@@ -56,6 +56,28 @@ const s: Record<string, React.CSSProperties> = {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
+// ★ U20（2026-12-21 审计）：服务端 /api/reply-refs/:rootId/tree 返回
+// { rootId, nodes: Record<messageId, ReplyNode>, depth, size }（gateway
+// reply-reference.ts:313-340），节点自带 parentId/children，没有 edges，
+// 节点也不是扁平列表的 ReplyRef 形状。原前端按 { nodes, edges } 消费，
+// edges 恒 undefined 且节点字段全错位，根消息引用链列表恒空。
+interface ReplyTreeNode {
+  messageId: string;
+  parentId: string | null;
+  children: string[];
+  depth: number;
+  channel: string;
+  peer?: string;
+  timestamp: number;
+}
+
+interface ReplyTreeData {
+  rootId: string;
+  nodes: Record<string, ReplyTreeNode>;
+  depth: number;
+  size: number;
+}
+
 function truncate(text: string, maxLen = 80): string {
   if (!text) return "-";
   return text.length > maxLen ? text.slice(0, maxLen) + "..." : text;
@@ -83,10 +105,8 @@ export default function ReplyReferencePage() {
   const [chainLoading, setChainLoading] = useState(false);
 
   const [treeModal, setTreeModal] = useState(false);
-  const [treeData, setTreeData] = useState<{
-    nodes: Record<string, ReplyRef>;
-    edges: Array<{ from: string; to: string }>;
-  } | null>(null);
+  // ★ U20：按服务端真实树结构（rootId/nodes/depth/size）保存
+  const [treeData, setTreeData] = useState<ReplyTreeData | null>(null);
   const [treeLoading, setTreeLoading] = useState(false);
 
   // ─── Data loading ─────────────────────────────────────────────────────────
@@ -134,7 +154,9 @@ export default function ReplyReferencePage() {
     setTreeData(null);
     try {
       const data = await replyRefApi.getTree(rootId);
-      setTreeData(data.tree);
+      // ★ U20：api-client 的 getTree 返回类型仍按旧结构声明，实际响应为
+      // 服务端真实树结构（见上方 ReplyTreeData 注释），此处按真实结构消费。
+      setTreeData(data.tree as unknown as ReplyTreeData);
     } catch {
       showToast(t("reply_refs.load_tree_fail"), "error");
     } finally {
@@ -149,47 +171,51 @@ export default function ReplyReferencePage() {
 
   // ─── Tree rendering ──────────────────────────────────────────────────────
 
-  function buildChildrenMap(
-    nodes: Record<string, ReplyRef>,
-    edges: Array<{ from: string; to: string }>,
-  ): Record<string, string[]> {
+  // ★ U20：子节点关系直接取服务端节点自带的 children（无 edges 字段）
+  function buildChildrenMap(nodes: Record<string, ReplyTreeNode>): Record<string, string[]> {
     const map: Record<string, string[]> = {};
-    for (const e of edges) {
-      if (!map[e.from]) map[e.from] = [];
-      map[e.from].push(e.to);
+    for (const [id, node] of Object.entries(nodes)) {
+      if (node.children && node.children.length > 0) map[id] = node.children;
     }
     return map;
   }
 
-  function findRootEdges(edges: Array<{ from: string; to: string }>, nodeIds: Set<string>): string[] {
-    const toSet = new Set(edges.map((e) => e.to));
-    return Array.from(nodeIds).filter((id) => !toSet.has(id));
+  // ★ U20：根节点优先用服务端返回的 rootId，否则取无父节点的节点
+  function findRootNodes(nodes: Record<string, ReplyTreeNode>, rootId?: string): string[] {
+    const nodeIds = Object.keys(nodes);
+    if (rootId && nodeIds.includes(rootId)) return [rootId];
+    const childSet = new Set<string>();
+    for (const node of Object.values(nodes)) {
+      for (const child of node.children) childSet.add(child);
+    }
+    return nodeIds.filter((id) => nodes[id].parentId === null || !childSet.has(id));
   }
 
   function renderTreeNodes(
     nodeIds: string[],
-    nodes: Record<string, ReplyRef>,
+    nodes: Record<string, ReplyTreeNode>,
     childrenMap: Record<string, string[]>,
     depth: number,
+    locale: string,
   ): React.ReactNode[] {
     const results: React.ReactNode[] = [];
     for (const id of nodeIds) {
       const node = nodes[id];
       if (!node) continue;
-      const indent = "\u2502  ".repeat(depth);
-      const prefix = depth > 0 ? "\u251c\u2500 " : "";
       results.push(
         <div key={id} style={{ ...s.treeNode, paddingLeft: `${depth * 20}px` }}>
           <span style={s.treeLabel}>
-            <span style={s.treeAuthor}>{node.author}</span>
-            <span style={s.treeId}>{node.id.slice(0, 8)}</span>
+            <span style={s.treeAuthor}>{node.peer || "-"}</span>
+            <span style={s.treeId}>{node.messageId.slice(0, 8)}</span>
           </span>
-          <div style={{ ...s.treeContent, marginTop: "2px" }}>{truncate(node.content, 100)}</div>
+          <div style={{ ...s.treeContent, marginTop: "2px" }}>
+            [{node.channel}] {formatTs(node.timestamp ? new Date(node.timestamp).toISOString() : "", locale)}
+          </div>
         </div>,
       );
       const children = childrenMap[id];
       if (children && children.length > 0) {
-        results.push(...renderTreeNodes(children, nodes, childrenMap, depth + 1));
+        results.push(...renderTreeNodes(children, nodes, childrenMap, depth + 1, locale));
       }
     }
     return results;
@@ -317,13 +343,15 @@ export default function ReplyReferencePage() {
           ) : (
             <div style={s.treeContainer}>
               {(() => {
-                const nodeIds = new Set(Object.keys(treeData.nodes));
-                const childrenMap = buildChildrenMap(treeData.nodes, treeData.edges);
-                const roots = findRootEdges(treeData.edges, nodeIds);
-                if (roots.length === 0 && nodeIds.size > 0) {
-                  return renderTreeNodes(Array.from(nodeIds), treeData.nodes, childrenMap, 0);
+                // ★ U20：按服务端真实树结构消费——children 来自节点自身，
+                // 根节点优先取 tree.rootId
+                const childrenMap = buildChildrenMap(treeData.nodes);
+                const roots = findRootNodes(treeData.nodes, treeData.rootId);
+                const allIds = Object.keys(treeData.nodes);
+                if (roots.length === 0 && allIds.length > 0) {
+                  return renderTreeNodes(allIds, treeData.nodes, childrenMap, 0, locale);
                 }
-                return renderTreeNodes(roots, treeData.nodes, childrenMap, 0);
+                return renderTreeNodes(roots, treeData.nodes, childrenMap, 0, locale);
               })()}
             </div>
           )}

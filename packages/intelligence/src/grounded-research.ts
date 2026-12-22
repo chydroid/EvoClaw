@@ -59,10 +59,20 @@ export interface ResearchClaim {
  * "据报道"等弱信息句），保留含数字/实体/因果/数量的强信息句。
  */
 export function extractClaimSentences(content: string, maxPerDoc = 12): string[] {
-  const sentences = (content ?? "")
-    .replace(/\s+/g, " ")
+  // ★ 2026-12-22 审计修复：小数点被当作句末标点切分——「增长了12.5%」被
+  // 撕成「...增长了12」与「5%，...」，两段均 <20 字被弱信息过滤丢弃，含
+  // 小数的声明整条静默丢失。切分前把小数保护为占位符，切分后还原。
+  const DECIMAL_RE = /\d+\.\d+/g;
+  const decimals: string[] = [];
+  const protectedText = (content ?? "")
+    .replace(DECIMAL_RE, (m) => {
+      decimals.push(m);
+      return `\u0000D${decimals.length - 1}\u0000`;
+    })
+    .replace(/\s+/g, " ");
+  const sentences = protectedText
     .split(/(?<=[。！？.!?])\s*/)
-    .map((s) => s.trim())
+    .map((s) => s.replace(/\u0000D(\d+)\u0000/g, (_, i) => decimals[Number(i)]).trim())
     .filter((s) => s.length >= 20 && s.length <= 300);
 
   // 过滤弱信息/导语句
@@ -136,8 +146,12 @@ export function verifyClaim(
       const claimHasB = claim.text.includes(b);
       const otherHasA = other.text.includes(a);
       const otherHasB = other.text.includes(b);
-      if ((claimHasA && (otherHasB || (!otherHasA && sim > 0.8))) ||
-          (claimHasB && otherHasA)) {
+      // ★ 2026-12-22 审计修复：删除 `!otherHasA && sim > 0.8` 子句——
+      // 高相似且缺词不等于对方用了反义词（同义词改写同样满足，如
+      // 「增长」vs「上升」，实测 sim 0.854），此前会把同义表述误判为
+      // contradicted 并捏造「增长 vs 下降 反向」的 conflictNote。
+      // 仅当对方文本实际包含配对反义词才判矛盾。
+      if ((claimHasA && otherHasB) || (claimHasB && otherHasA)) {
         contradiction = { withText: other.text, pair: [a, b] };
         break;
       }

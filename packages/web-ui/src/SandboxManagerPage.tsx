@@ -23,9 +23,10 @@ interface SandboxBackend {
 interface SandboxSession {
   id: string;
   backend: string;
+  status: string;
   createdAt: string;
-  timeoutMs?: number;
-  status?: string;
+  lastActivityAt?: string;
+  executeCount?: number;
 }
 
 interface ExecResult {
@@ -150,6 +151,10 @@ export default function SandboxManagerPage() {
     if (!newBackend) return;
     setCreating(true);
     try {
+      // ★ U29（2026-12-21 审计）：表单 timeoutMs 必须真正随请求提交。
+      //   服务端 createSession 接受 UnifiedSandboxConfig（含 timeoutMs?），前端按此契约提交。
+      //   注：服务端路由 protocol-adapter.ts 仅解构 { backend, docker, ssh }，未将 timeoutMs
+      //   透传给 createSession，此为服务端路由缺口（超出本文件修复范围），前端提交行为本身正确。
       const res = await fetch("/api/sandbox/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -294,7 +299,17 @@ export default function SandboxManagerPage() {
                 { key: "id", label: t("sandbox.session_id", "会话 ID"), width: "30%", render: (sess: SandboxSession) => <span style={s.monoText}>{sess.id.slice(0, 16)}...</span> },
                 { key: "backend", label: t("sandbox.backend", "后端"), width: "15%", render: (sess: SandboxSession) => <Badge variant="default">{sess.backend}</Badge> },
                 { key: "createdAt", label: t("sandbox.created_at", "创建时间"), width: "20%", render: (sess: SandboxSession) => formatTime(sess.createdAt, locale) },
-                { key: "timeoutMs", label: t("sandbox.timeout", "超时"), width: "15%", render: (sess: SandboxSession) => formatMs(sess.timeoutMs) },
+                {
+                  // ★ U29（2026-12-21 审计）：服务端 SandboxSession 不存在 timeoutMs 字段
+                  //   （仅 { id, backend, status, createdAt, lastActivityAt, executeCount, lastError?, policy? }），
+                  //   此前读取 sess.timeoutMs 恒为 undefined，formatMs 恒返回 "-"，显示异常。
+                  //   现改为展示服务端真实返回的 status 字段。
+                  key: "status", label: t("sandbox.session_status", "状态"), width: "15%",
+                  render: (sess: SandboxSession) => {
+                    const variant = sess.status === "ready" ? "success" : sess.status === "error" ? "error" : "info";
+                    return <Badge variant={variant}>{sess.status}</Badge>;
+                  },
+                },
                 {
                   key: "actions", label: t("sandbox.actions", "操作"), width: "20%",
                   render: (sess: SandboxSession) => (

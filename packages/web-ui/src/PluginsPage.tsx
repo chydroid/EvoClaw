@@ -218,7 +218,10 @@ export function PluginsPage() {
           hooks: p.hooks || [],
           installedAt: p.registeredAt ? String(p.registeredAt).split("T")[0] : "",
           i18n: {
-            description_zh: p.manifest?.description_zh || undefined,
+            // ★ U19（2026-12-21 审计）：服务端中文描述在插件对象顶层的 i18n 字段
+            //（protocol-adapter.ts:5791 `result.i18n = { description_zh, translatedAt }`），
+            // 不在 manifest 内——原取 `p.manifest.description_zh` 恒 undefined，中文描述永不渲染。
+            description_zh: p.i18n?.description_zh ?? p.manifest?.description_zh ?? undefined,
           },
         }));
         setPlugins(apiPlugins);
@@ -259,11 +262,16 @@ export function PluginsPage() {
     const plugin = plugins.find((p) => p.id === id);
     if (!plugin) return;
     const newStatus = plugin.status === "active" ? "disabled" : "active";
+    // ★ U12（2026-12-21 审计）：POST /api/plugins/:name/toggle 的 wire 格式
+    // 仅接受 "enabled"/"disabled"（protocol-adapter.ts:5909 硬校验，发
+    // "active" 恒 400）。UI 内部状态用 active/disabled/error，发送前必须
+    // 映射到 wire 格式；服务端再转回 active/disabled 落库。
+    const wireStatus = newStatus === "active" ? "enabled" : "disabled";
     try {
       const res = await fetch(`/api/plugins/${encodeURIComponent(plugin.name)}/toggle`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: newStatus }),
+        body: JSON.stringify({ status: wireStatus }),
       });
       const data = await res.json().catch(() => ({ success: false }));
       if (!res.ok || !data.success) {

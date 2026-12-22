@@ -132,9 +132,14 @@ export default function ToolSearchPage() {
                   <EmptyState title={t("ts.no_results", "无匹配工具")} />
                 ) : (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {results.map((r, i) => (
-                      <ToolSearchResultRow key={i} result={r} rank={i + 1} t={t} />
-                    ))}
+                    {/* ★ U28（2026-12-21 审计）：服务端返回 BM25 原始绝对分（idf*tfNorm，非 0..1），
+                        计算结果集最高分作为归一化基准，使分数分级（success/info/warning/default）真正生效。 */}
+                    {(() => {
+                      const maxScore = results.reduce((m, r) => Math.max(m, r.score), 0);
+                      return results.map((r, i) => (
+                        <ToolSearchResultRow key={i} result={r} rank={i + 1} maxScore={maxScore} t={t} />
+                      ));
+                    })()}
                   </div>
                 )}
               </div>
@@ -168,12 +173,18 @@ export default function ToolSearchPage() {
 
 // ─── Sub-components ─────────────────────────────────────────
 
-function ToolSearchResultRow({ result, rank, t }: {
+function ToolSearchResultRow({ result, rank, maxScore, t }: {
   result: ToolSearchResultItem;
   rank: number;
+  maxScore: number;
   t: (key: string, fallback?: string) => string;
 }) {
-  const scorePercent = Math.min(100, Math.round(result.score * 100));
+  // ★ U28（2026-12-21 审计）：BM25 原始分是绝对分值（非 0..1 小数），
+  //   此前 score*100 恒被 clamp 到 100 导致分级全部失效。
+  //   现以结果集最高分为基准归一化到 0..100，使分级阈值真正生效。
+  const scorePercent = maxScore > 0
+    ? Math.min(100, Math.round((result.score / maxScore) * 100))
+    : 0;
   const scoreVariant: "success" | "info" | "warning" | "default" =
     scorePercent >= 75 ? "success" : scorePercent >= 50 ? "info" : scorePercent >= 25 ? "warning" : "default";
 

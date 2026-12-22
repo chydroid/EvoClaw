@@ -184,18 +184,109 @@ export class ConfigDoctor {
 
   /**
    * Attempt to auto-fix fixable issues. Returns count of fixed issues.
+   *
+   * ★ I7（2026-12-21 审计）：此前是空操作桩——对所有 fixable 诊断直接改写
+   * 为 [FIXED]，实际什么都没做，用户误以为配置已修复。现按诊断类型执行
+   * 真实修复，仅在修复实际生效后才标记 [FIXED]：
+   *  - PATH_MISSING：创建缺失的目录；
+   *  - DEPRECATED_KEY / UNKNOWN_CONFIG_KEY：在传入的 config 上重命名键
+   *    （目标键已存在时跳过，避免覆盖丢数据）。
    */
-  autoFix(diagnostics: Diagnostic[]): number {
+  autoFix(diagnostics: Diagnostic[], config?: Record<string, unknown>): number {
     let fixed = 0;
     for (const diag of diagnostics) {
       if (!diag.fixable) continue;
-      // Auto-fix is implementation-specific per diagnostic code
-      // For now, mark as resolved in report
-      diag.severity = "info";
-      diag.message = `[FIXED] ${diag.message}`;
-      fixed++;
+
+      let applied = false;
+      if (diag.code === "PATH_MISSING" && diag.path) {
+        try {
+          fs.mkdirSync(diag.path, { recursive: true });
+          applied = true;
+        } catch {
+          // 创建失败（权限等）不声称已修复
+        }
+      } else if (config && diag.path) {
+        if (diag.code === "DEPRECATED_KEY") {
+          const newKey = this.options.deprecatedKeys?.[diag.path];
+          applied = newKey ? this.renameConfigKey(config, diag.path, newKey, true) : false;
+        } else if (diag.code === "UNKNOWN_CONFIG_KEY") {
+          // 按建议重算最近匹配键，不解析 suggestion 文本，避免文案变更后失配
+          const closest = findClosestKey(diag.path, this.options.knownKeys ?? COMMON_CONFIG_KEYS);
+          applied = closest ? this.renameConfigKey(config, diag.path, closest, true) : false;
+        }
+      }
+
+      if (applied) {
+        diag.severity = "info";
+        diag.message = `[FIXED] ${diag.message}`;
+        fixed++;
+      }
     }
     return fixed;
+  }
+
+  /**
+   * 在（可能嵌套的）配置对象上把 fromPath 重命名为 toPath。
+   * 仅支持同层级重命名；目标键已存在且要求跳过时返回 false。
+   */
+  private renameConfigKey(
+    config: Record<string, unknown>,
+    fromPath: string,
+    toPath: string,
+    skipIfTargetExists: boolean,
+  ): boolean {
+    const fromParts = fromPath.split(".");
+    const toParts = toPath.split(".");
+    if (fromParts.length !== toParts.length) return false;
+
+    // ★ 2026-12-22 审计修复：原型污染防护——`__proto__` 等键经 setNested 会
+    // 写入 Object.prototype（与 config-rpc 同口径拒绝）。
+    for (const p of [...fromParts, ...toParts]) {
+      if (p === "__proto__" || p === "constructor" || p === "prototype") return false;
+    }
+
+    const fromParent = this.resolveParent(config, fromParts.slice(0, -1));
+    const fromLeaf = fromParts[fromParts.length - 1];
+    if (!fromParent || !(fromLeaf in fromParent)) return false;
+
+    if (skipIfTargetExists) {
+      const toParent = this.resolveParent(config, toParts.slice(0, -1));
+      if (toParent && toParts[toParts.length - 1] in toParent) return false;
+    }
+
+    const value = fromParent[fromLeaf];
+    delete fromParent[fromLeaf];
+    // 目标父路径可能尚未存在（如 serwer.port → server.port），逐层创建
+    this.setNested(config, toParts, value);
+    return true;
+  }
+
+  /** 按点号路径写入值，中途缺失的父对象逐层创建。 */
+  private setNested(obj: Record<string, unknown>, parts: string[], value: unknown): void {
+    let cur: Record<string, unknown> = obj;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const next = cur[parts[i]];
+      if (!next || typeof next !== "object" || Array.isArray(next)) {
+        cur[parts[i]] = {};
+      }
+      cur = cur[parts[i]] as Record<string, unknown>;
+    }
+    cur[parts[parts.length - 1]] = value;
+  }
+
+  /** 按点号路径定位父对象；路径不存在或中途遇非对象时返回 null。 */
+  private resolveParent(
+    obj: Record<string, unknown>,
+    parts: string[],
+  ): Record<string, unknown> | null {
+    let cur: unknown = obj;
+    for (const p of parts) {
+      if (!cur || typeof cur !== "object" || Array.isArray(cur)) return null;
+      cur = (cur as Record<string, unknown>)[p];
+    }
+    return cur && typeof cur === "object" && !Array.isArray(cur)
+      ? (cur as Record<string, unknown>)
+      : null;
   }
 
   /**
@@ -311,7 +402,9 @@ export class ConfigDoctor {
     const existingKeys = flattenKeys(config);
 
     for (const key of existingKeys) {
-      if (key in deprecated) {
+      // ★ 2026-12-22 审计修复：`in` 走原型链，`constructor`/`toString` 等继承
+      // 属性会误判为 deprecated 键。改用 Object.hasOwn 只认自有属性。
+      if (Object.hasOwn(deprecated, key)) {
         diagnostics.push({
           severity: "warning",
           code: "DEPRECATED_KEY",
@@ -422,6 +515,7 @@ export class ConfigDoctor {
           severity: "warning",
           code: "PATH_MISSING",
           message: `Required path does not exist: ${p}`,
+          path: p,
           suggestion: `Create the directory: mkdir -p ${p}`,
           fixable: true,
         });

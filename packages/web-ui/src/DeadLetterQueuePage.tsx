@@ -39,11 +39,22 @@ export default function DeadLetterQueuePage() {
   const load = useCallback(async () => {
     try {
       const opts: { status?: string; type?: string } = {};
-      if (statusFilter !== "All") opts.status = statusFilter.toLowerCase();
+      // ★ U24（2026-12-21 审计）：服务端 /api/dlq 的 status 参数仅有 "pending"（unreplayed）
+      // 与 "dead"（replayed）两个分支（protocol-adapter.ts:8112-8114），"retrying" 无服务端分支、
+      // 会被静默忽略并返回全部条目，原 `statusFilter !== "All"` 透传导致 Retrying 筛选恒不生效。
+      // "retrying" 的真实语义=已重放且带重试记录（replayed with retries，见 protocol-adapter.ts:8112
+      // 注释），映射字段中即 status==="dead" 且 attempts>0，由前端客户端侧过滤。
+      if (statusFilter === "Pending" || statusFilter === "Dead") opts.status = statusFilter.toLowerCase();
       if (typeFilter) opts.type = typeFilter;
       const res = await dlqApi.list(opts);
-      setMessages(res.messages);
-      setTotal(res.total);
+      let filtered = res.messages;
+      if (statusFilter === "Retrying") {
+        filtered = filtered.filter((m) => m.status === "dead" && m.attempts > 0);
+      }
+      setMessages(filtered);
+      // ★ U24（2026-12-21 审计）：total 展示当前筛选下的条目数。服务端过滤（Pending/Dead/All）
+      // 时 res.total 即匹配数；Retrying 为客户端侧过滤，须用过滤后条数，否则计数与列表不一致。
+      setTotal(statusFilter === "Retrying" ? filtered.length : res.total);
       setError("");
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : t("dlq.load_fail"));
@@ -98,9 +109,15 @@ export default function DeadLetterQueuePage() {
 
   const pendingCount = messages.filter((m) => m.status === "pending").length;
   const deadCount = messages.filter((m) => m.status === "dead").length;
-  const retryingCount = messages.filter((m) => m.status === "retrying").length;
+  // ★ U24（2026-12-21 审计）：服务端映射从不返回 "retrying" 状态（仅 pending/dead），
+  // 「重试中」=已重放且带重试记录（status==="dead" 且 attempts>0），与筛选语义一致。
+  const retryingCount = messages.filter((m) => m.status === "dead" && m.attempts > 0).length;
 
-  const uniqueTypes = [...new Set(messages.map((m) => m.type))].sort();
+  // ★ U25（2026-12-21 审计）：服务端 /api/dlq 把 ?type 查询参数映射为 failureType 过滤
+  // （protocol-adapter.ts:8111 `query.failureType = String(req.query.type)`），而映射响应里
+  // m.type 实际是 channel —— 原取 m.type 做筛选值与 failureType 永不匹配，类型筛选恒空。
+  // 类型筛选的真实字段是 failureType。
+  const uniqueTypes = [...new Set(messages.map((m) => m.failureType).filter((v): v is string => Boolean(v)))].sort();
 
   return (
     <div style={{ padding: "20px", height: "100%", overflow: "auto", background: "var(--bg-primary)", boxSizing: "border-box" }}>

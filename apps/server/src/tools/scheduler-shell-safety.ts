@@ -8,22 +8,16 @@
  *
  * 此前表内联在 scheduler-tools.ts——monitor 源执行器若再抄一份必然漂移
  * （v36 穿越五规则同族收窄的教训：语义参数面必须单点定义 + 消费侧派生）。
+ *
+ * rm 的递归/强制选项解析（短簇 -rf/-Rf/-fr、长选项 --recursive/--force 任意
+ * 次序与混合）由 @evoclaw/security 的 parseRmInvocations 单点完成，本文件只
+ * 负责**目标**判定——避免选项等价集在多处正则里各自维护而漂移（2026-12-21
+ * 审计 G2/T2：旧正则只认四种固定组合，`rm -r --force /` 等全部漏拦）。
  */
+import { parseRmInvocations } from "@evoclaw/security";
 
 export const SCHED_DANGEROUS_PATTERNS: RegExp[] = [
-  // ★ 2026-12-20 审计修复：引号在 shell 里是语义无操作的（"rm -rf \"$HOME\"" 与
-  //   `rm -rf $HOME` 等价），但旧正则要求目标紧跟裸 `$HOME`/`~/`，引号包裹即绕过。
-  //   在**目标**前允许可选的成对引号。注意：不给裸 `/` 加引号豁免——`rm -rf "/"`
-  //   已由下面的 `/rm\s+-rf\s+\//` 等模式覆盖，而放宽它会让 `echo "rm -rf /"`
-  //   这类**只是打印文字**的普通命令被误拦（实测假阳性）。
-  /rm\s+(-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*|-r\s+-f|-f\s+-r|--recursive\s+--force|--force\s+--recursive)\s+["']?(\$HOME|~|\*|--no-preserve-root)/i,
-  /rm\s+(-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*|-r\s+-f|-f\s+-r)\s+\/(\s|$)/i,
-  /rm\s+-r\s+\//i, /rm\s+-rf\s+\//i, /rm\s+-rf\s+\~/i, /rm\s+-rf\s+\./i, /rm\s+-rf\s+\*/i,
-  // ★ 2026-12-20：引号包裹的根路径 `rm -rf "/"` 必须拦（与裸写等价）。
-  //   上一条 `rm\s+-rf\s+\//` 要求斜杠紧跟空格，引号包裹即绕过。
-  //   只在 rm 标志之后匹配引号+斜杠，不放宽到任意位置——
-  //   否则 `echo "rm -rf /"`（只是打印文字）会被误拦。
-  /rm\s+(?:-[a-zA-Z]*[rf][a-zA-Z]*\s+|--(?:recursive|force)\s+)+["']\/["']?/i,
+  // rm 的选项+目标判定见下方 isSchedulerRmBlocked（共享解析器，不在此重复正则）。
   /del\s+\/S\s+\/Q\s+C:\\/i, /rmdir\s+\/[sS]\s+\/[qQ]/i,
   /Remove-Item\s+[^|;]*(-Recurse|-Force)[^|;]*(-Recurse|-Force)/i,
   /\bpowershell\b.*\b(Stop-Process|Stop-Service|Set-ExecutionPolicy|Invoke-Expression|iex|Start-Process|Remove-Item)\b/i,
@@ -41,6 +35,31 @@ export const SCHED_DANGEROUS_PATTERNS: RegExp[] = [
 ];
 
 /**
+ * rm 递归强制删除判定（2026-12-21 审计 G2/T2 修复）。
+ *
+ * 选项解析复用 parseRmInvocations（短/长选项等价集单点真相）；目标判定沿用
+ * 原表语义，逐条对齐：
+ *  - 根路径（目标以 / 开头）：裸写递归即拦（原 `/rm\s+-r\s+\//` 前缀语义，
+ *    长选项等价）；引号包裹的根：r 或 f 任一即拦（原引号根模式语义）。
+ *  - 其余危险目标（$HOME/${HOME}/~/* /--no-preserve-root/. 开头）：r+f 组合才拦。
+ * 未识别长选项（--verbose 等）视为目标起点，与原正则一致，不扩大拦截面。
+ */
+function isSchedulerRmBlocked(command: string): boolean {
+  for (const inv of parseRmInvocations(command)) {
+    const t = inv.target;
+    if (!t) continue;
+    const quoted = t.startsWith('"') || t.startsWith("'");
+    const bare = t.replace(/^["']|["']$/g, "");
+    if (bare.startsWith("/")) {
+      if (quoted ? inv.flags.recursive || inv.flags.force : inv.flags.recursive) return true;
+    } else if (inv.flags.recursive && inv.flags.force && /^(\$HOME|\$\{HOME\}|~|\*|--no-preserve-root|\.)/.test(bare)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * 命令是否命中危险黑名单（shell handler / create / update / monitorScript 共用口径）。
  *
  * 2026-12-14 修复：多行命令不再因「裸换行」被硬拦。
@@ -52,5 +71,6 @@ export const SCHED_DANGEROUS_PATTERNS: RegExp[] = [
  */
 export function isSchedulerCommandBlocked(command: string | undefined | null): boolean {
   if (!command) return false;
-  return SCHED_DANGEROUS_PATTERNS.some((p) => p.test(command));
+  if (SCHED_DANGEROUS_PATTERNS.some((p) => p.test(command))) return true;
+  return isSchedulerRmBlocked(command);
 }

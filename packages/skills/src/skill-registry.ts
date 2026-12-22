@@ -344,7 +344,9 @@ export class SkillRegistry {
 
   /** 清理过期与超量的缓存条目，防止无界增长 */
   private evictExpiredCacheEntries(): void {
-    if (this.cache.size < SkillRegistry.CACHE_MAX_SIZE) return;
+    // ★ S5（2026-12-21 审计）：旧实现在容量未满时直接返回，TTL 清理永不
+    // 生效——过期条目一直滞留到缓存填满 500 条。改为始终扫描过期条目，
+    // 容量超限时再按最旧优先淘汰。
     const now = Date.now();
     for (const [key, entry] of this.cache) {
       if (now - entry.timestamp >= SkillRegistry.CACHE_TTL) {

@@ -66,6 +66,8 @@ export function parseMarkdown(raw: string): ParsedMarkdown {
 
   // Extract fenced code blocks
   let inBlock = false;
+  let blockFenceChar = "";
+  let blockFenceLen = 0;
   let blockLang = "";
   let blockLines: string[] = [];
   let blockStart = 0;
@@ -75,17 +77,27 @@ export function parseMarkdown(raw: string): ParsedMarkdown {
     const fenceMatch = line.match(/^(`{3,}|~{3,})\s*(\S*)/);
     if (fenceMatch && !inBlock) {
       inBlock = true;
+      blockFenceChar = fenceMatch[1][0];
+      blockFenceLen = fenceMatch[1].length;
       blockLang = fenceMatch[2] || "";
       blockLines = [];
       blockStart = i;
     } else if (fenceMatch && inBlock) {
-      codeBlocks.push({
-        language: blockLang,
-        code: blockLines.join("\n"),
-        startLine: blockStart,
-        endLine: i,
-      });
-      inBlock = false;
+      // ★ I8（2026-12-21 审计）：闭合栅栏必须与开启栅栏同字符类型且长度
+      // 不小于开启长度（CommonMark 规则）。此前任意 ``` / ~~~ 行都会闭合，
+      // 块内的 ~~~ 行（如 markdown 示例文本）会提前截断代码块。
+      const closing = fenceMatch[1];
+      if (closing[0] === blockFenceChar && closing.length >= blockFenceLen) {
+        codeBlocks.push({
+          language: blockLang,
+          code: blockLines.join("\n"),
+          startLine: blockStart,
+          endLine: i,
+        });
+        inBlock = false;
+      } else {
+        blockLines.push(line);
+      }
     } else if (inBlock) {
       blockLines.push(line);
     }

@@ -106,6 +106,55 @@ describe("ContextEngine", () => {
     expect(result.loadedBootstrapFiles).toBeDefined();
   });
 
+  it("容量警告使用生效窗口而非 config 默认值（2026-12-22 审计修复）", () => {
+    // 1M 窗口模型：占用 ~2k tokens（远超 config 默认 128k 的 80%，
+    // 但远低于 1M 的 80%）。修复前用 config.maxContextTokens 计算，
+    // 会误报「999% of limit」；修复后用 effectiveMaxTokens，不告警。
+    const bigWindowEngine = new ContextEngine({
+      workspacePath: "/tmp/test-workspace",
+      maxContextTokens: 1000,
+      reserveTokens: 0,
+      promptMode: "full",
+    });
+    const filler = "字".repeat(2000); // ~2000 tokens（CJK 约 1 token/字）
+    const input = makeInput({
+      systemPrompt: "You are a helpful assistant.",
+      conversationHistory: [{ role: "user", content: filler }],
+      maxContextTokens: 1_000_000,
+    });
+    const result = bigWindowEngine.assembleContext(input);
+    expect(result.warnings.some((w) => w.includes("of limit"))).toBe(false);
+
+    // 不传窗口覆盖时回退 config 值——同一占用应告警（对照，证明窗口生效）
+    const fallbackInput = makeInput({
+      systemPrompt: "You are a helpful assistant.",
+      conversationHistory: [{ role: "user", content: filler }],
+    });
+    const fallbackResult = bigWindowEngine.assembleContext(fallbackInput);
+    expect(fallbackResult.warnings.some((w) => w.includes("of limit"))).toBe(true);
+  });
+
+  it("assembleContext 回填 loadedBootstrapFiles 为本轮实际加载的 bootstrap 文件（2026-12-21 审计修复）", () => {
+    // fs 已整体 mock：让 existsSync 命中、readFileSync 返回内容，
+    // 验证结果元信息不再是恒为空数组的死字段。
+    vi.mocked(fs.existsSync).mockReturnValue(true);
+    vi.mocked(fs.readFileSync).mockReturnValue("# Bootstrap content\n");
+    const engineWithBootstrap = new ContextEngine({
+      workspacePath: "/tmp/test-workspace",
+      bootstrapFiles: ["AGENTS.md", "MISSING.md"],
+    });
+    // MISSING.md 的 readFileSync 抛错 → 跳过但不中断，AGENTS.md 正常加载
+    vi.mocked(fs.readFileSync).mockImplementation((filePath: unknown) => {
+      if (String(filePath).endsWith("MISSING.md")) {
+        throw new Error("ENOENT");
+      }
+      return "# Bootstrap content\n";
+    });
+
+    const result = engineWithBootstrap.assembleContext(makeInput());
+    expect(result.loadedBootstrapFiles).toEqual(["AGENTS.md"]);
+  });
+
   it("token estimation still works", () => {
     expect(engine.estimateTokens("")).toBe(0);
     expect(engine.estimateTokens("hello")).toBe(2);

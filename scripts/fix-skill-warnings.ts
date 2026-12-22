@@ -14,6 +14,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { execFileSync } from "child_process";
+import { pathToFileURL } from "node:url";
 import { SKILLmdParser, SkillValidator } from "../packages/skills/src";
 
 // ── 知识库 ──
@@ -240,7 +241,28 @@ function generateBinaryCommands(warnings: CollectedWarning[]): string[] {
   return result;
 }
 
-function applyEnvFixes(warnings: CollectedWarning[]): void {
+/**
+ * ★ C12（2026-12-21 审计）：收集 .env 中已声明的键名集合。
+ * 原实现用 `existing.includes(`${varName}=`)` 裸子串匹配——.env 里存在
+ * `MY_OPENAI_API_KEY=` 时，检查 `OPENAI_API_KEY=` 也会命中（跨变量名
+ * 误判），真实缺失的键被误认为已存在而跳过追加。修复：逐行解析键名
+ * 精确比较（剥 export 前缀、跳过注释与空行、按首个 = 切分）。
+ */
+export function collectEnvKeys(content: string): Set<string> {
+  const keys = new Set<string>();
+  for (const rawLine of content.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    let key = line.slice(0, eq).trim();
+    if (key.startsWith("export ")) key = key.slice("export ".length).trim();
+    keys.add(key);
+  }
+  return keys;
+}
+
+export function applyEnvFixes(warnings: CollectedWarning[]): void {
   const entries = generateEnvEntries(warnings);
   if (entries.length === 0) {
     console.log("No env vars to fix.");
@@ -253,10 +275,11 @@ function applyEnvFixes(warnings: CollectedWarning[]): void {
     existing = fs.readFileSync(envPath, "utf-8");
   }
 
-  // Find which env vars are already in .env
+  // ★ C12（2026-12-21 审计）：键名精确比较，不再裸子串匹配
+  const existingKeys = collectEnvKeys(existing);
   const newEntries = entries.filter(entry => {
     const varName = entry.split("=")[0];
-    return !existing.includes(`${varName}=`);
+    return !existingKeys.has(varName);
   });
 
   if (newEntries.length === 0) {
@@ -402,7 +425,11 @@ async function main() {
   console.log("");
 }
 
-main().catch(err => {
-  console.error("Fatal error:", err);
-  process.exit(1);
-});
+// 主流程仅直接执行时运行（导出的 collectEnvKeys/applyEnvFixes 供测试导入，
+// 导入时不得触发扫描与写盘）
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch(err => {
+    console.error("Fatal error:", err);
+    process.exit(1);
+  });
+}

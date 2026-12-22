@@ -445,8 +445,19 @@ class EnvSecretManager {
   }
 }
 
-// Sensitive field names for channels
-const CHANNEL_SECRET_FIELDS = ["appId", "appSecret", "verificationToken", "encryptKey"];
+// Sensitive field names for channels — 覆盖全部适配器实际使用的密钥字段。
+// ★ 2026-12-21 审计修复 G1：此前仅 4 个字段，telegram/discord/slack 的 botToken、
+// telegram secretToken、wechat corpSecret/botKey、weibo/dingtalk appKey、
+// dingtalk aesKey、matrix password 等明文回传，且端点免鉴权 → 未授权泄漏。
+// ★ 2026-12-22 审计修复 G1-扩展：清单仍不完整——QQ/wecom 的 `token`、
+// Slack 的 `appToken`/`signingSecret`、Matrix/Weibo/WhatsApp 的 `accessToken`、
+// WhatsApp 的 `verifyToken` 同样明文落盘并回传（PUT 不转 ${VAR}、GET 不掩码）。
+const CHANNEL_SECRET_FIELDS = [
+  "appId", "appSecret", "verificationToken", "encryptKey",
+  "botToken", "secretToken", "corpSecret", "botKey",
+  "appKey", "aesKey", "password",
+  "token", "accessToken", "appToken", "signingSecret", "verifyToken",
+];
 
 export type TaskComplexity = "simple" | "medium" | "complex" | "very_complex";
 
@@ -896,6 +907,13 @@ export class ProtocolAdapter {
     this.envSecrets = new EnvSecretManager();
     this.envSecrets.load();
     this.userSignalStore = new RecentSignalStore();
+
+    // ★ M2（2026-12-21 审计）：订阅 capability-upgrader 的模型切换请求。
+    // 模型状态（savedLLMProviders/currentModelId）由本适配器独占管理，
+    // 升级动作无法经 ServiceRegistry 触达，故经 EventBus 请求、此处执行。
+    this.eventBus.subscribe("claude-code-tools:model-switch-requested", async (event) => {
+      this.handleModelSwitchRequest(event.data as { suggestedCapability?: unknown; reason?: unknown });
+    });
   }
 
   /**
@@ -1225,6 +1243,87 @@ export class ProtocolAdapter {
         p.selectedModel === modelId ||
         (p as Record<string, unknown>).model === modelId,
     );
+  }
+
+  /**
+   * ★ M2（2026-12-21 审计）：执行模型切换——更新目标提供商的 selectedModel
+   * 并重新下发生成器，使切换真正生效。返回 { previous, current }；未找到
+   * 包含该模型的已保存提供商时返回 null。
+   * /api/models/switch（HTTP 路径）与 capability-upgrader 的 model_switch
+   * 升级动作（事件请求路径）共用此方法，保证两条路径行为一致。
+   */
+  switchModel(modelId: string): { previous: string; current: string } | null {
+    const provider = this.findProviderForModel(modelId);
+    if (!provider) return null;
+
+    const previous = this.currentModelId;
+    const updated = (this.savedLLMProviders || []).map((p) =>
+      p.id === provider.id
+        ? { ...p, selectedModel: modelId, enabled: true }
+        : p,
+    );
+    this.savedLLMProviders = updated;
+    this.persistLLMProviders(updated);
+    this.applyLLMProviders(this.resolveLLMProviders(updated));
+    this.currentModelId = modelId;
+    if (this.configRpcStore) {
+      this.configRpcStore.set("llm.currentModel", modelId);
+    }
+    return { previous, current: modelId };
+  }
+
+  /**
+   * ★ M2（2026-12-21 审计）：解析 capability-upgrader 模型切换请求的目标
+   * 模型。suggestedCapability 是能力档位（如 "high"），不是模型标识——
+   * 在已保存的已启用提供商中排除当前模型所属提供商，取 order 最高者
+   * （运行时按 order 升序取首个为当前模型，order 最高即「更强大」的备选）
+   * 的已选模型。无可用备选时返回 null，如实报告不可用而非虚构切换。
+   */
+  resolveCapabilitySwitchTarget(): string | null {
+    const providers = (this.savedLLMProviders || []).filter((p) => p.enabled !== false);
+    if (providers.length === 0) return null;
+
+    const current = this.currentModelId;
+    // ★ 2026-12-22 审计修复：排除条件补上 models 数组——与 findProviderForModel
+    // 同口径。此前只比较 selectedModel/model，当当前模型属于某提供商的 models
+    // 数组而其 selectedModel 是另一模型时，该提供商不被排除，升级动作会切到
+    // 「当前提供商的另一模型」而非「其他提供商的更强大备选」，违背设计意图。
+    const candidates = providers.filter(
+      (p) =>
+        p.selectedModel !== current &&
+        p.model !== current &&
+        !(Array.isArray(p.models) && (p.models as string[]).includes(current)),
+    );
+    if (candidates.length === 0) return null;
+
+    const ordered = [...candidates].sort(
+      (a, b) => Number(a.order ?? 0) - Number(b.order ?? 0),
+    );
+    const pick = ordered[ordered.length - 1];
+    const modelId = (pick.selectedModel as string) || (pick.model as string);
+    return modelId || null;
+  }
+
+  /**
+   * ★ M2（2026-12-21 审计）：处理 capability-upgrader 的模型切换请求
+   * （事件 "claude-code-tools:model-switch-requested"）。模型状态由本适配器
+   * 独占管理，故在此消费并执行真实切换；失败仅记日志，不影响升级流程。
+   */
+  private handleModelSwitchRequest(data: { suggestedCapability?: unknown; reason?: unknown }): void {
+    try {
+      const target = this.resolveCapabilitySwitchTarget();
+      if (!target) return;
+      const result = this.switchModel(target);
+      if (result) {
+        process.stdout.write(
+          `[ProtocolAdapter] Model switch requested by capability-upgrader (capability=${String(data.suggestedCapability)}): ${result.previous || "(none)"} → ${result.current}\n`,
+        );
+      }
+    } catch (err) {
+      process.stderr.write(
+        `[ProtocolAdapter] Model switch request failed: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    }
   }
 
   /** Resolve ${VAR} references in channel configs for runtime use */
@@ -4490,7 +4589,11 @@ export class ProtocolAdapter {
           if (apiKey && !apiKey.includes("****")) {
             if (this.envSecrets.isRef(apiKey)) {
               const resolved = this.envSecrets.resolve(apiKey);
-              hasApiKey = !!(resolved && typeof resolved === "string" && !resolved.includes("****"));
+              hasApiKey =
+                !!resolved &&
+                typeof resolved === "string" &&
+                resolved !== apiKey &&
+                !resolved.includes("****");
             } else {
               hasApiKey = true;
             }
@@ -4562,7 +4665,11 @@ export class ProtocolAdapter {
           if (apiKey && !apiKey.includes("****")) {
             if (this.envSecrets.isRef(apiKey)) {
               const resolved = this.envSecrets.resolve(apiKey);
-              hasApiKey = !!(resolved && typeof resolved === "string" && !resolved.includes("****"));
+              hasApiKey =
+                !!resolved &&
+                typeof resolved === "string" &&
+                resolved !== apiKey &&
+                !resolved.includes("****");
             } else {
               hasApiKey = true;
             }
@@ -4619,7 +4726,11 @@ export class ProtocolAdapter {
           if (apiKey && !apiKey.includes("****")) {
             if (this.envSecrets.isRef(apiKey)) {
               const resolved = this.envSecrets.resolve(apiKey);
-              hasApiKey = !!(resolved && typeof resolved === "string" && !resolved.includes("****"));
+              hasApiKey =
+                !!resolved &&
+                typeof resolved === "string" &&
+                resolved !== apiKey &&
+                !resolved.includes("****");
             } else {
               hasApiKey = true;
             }
@@ -4667,8 +4778,9 @@ export class ProtocolAdapter {
     });
 
     app.get("/api/config/channels", (_req: Request, res: Response) => {
-      // Channel secrets are now ${VAR} references — safe to return directly
-      // Add has* flags so frontend knows which secrets are configured
+      // ★ 2026-12-21 审计修复 G1：所有敏感字段一律掩码回传（配置了则返回 "****"），
+      // 绝不回传明文或 ${VAR} 引用值；has* 标志供前端判断是否已配置。
+      // 前端约定：回传 "****" 时服务端保留原引用，保存闭环不破坏。
       const channels = (this.savedChannels || []).map((ch: Record<string, unknown>) => {
         const result = { ...ch };
         for (const field of CHANNEL_SECRET_FIELDS) {
@@ -4678,12 +4790,25 @@ export class ProtocolAdapter {
           if (val && !val.includes("****")) {
             if (this.envSecrets.isRef(val)) {
               const resolved = this.envSecrets.resolve(val);
-              configured = !!(resolved && typeof resolved === "string" && !resolved.includes("****"));
+              // ★ 2026-12-22 审计修复：resolve 对未命中的 ${VAR} 回落为引用本身
+              //（见 EnvSecretManager.resolve），此前据此判 configured=true——
+              // 引用了但 .env 未设置的字段被报「已配置」且掩码回传 "****"，
+              // 前端显示假状态掩盖配置缺失。须确认解析结果确为实际值（与原
+              // 引用不同）才算已配置。
+              configured =
+                !!resolved &&
+                typeof resolved === "string" &&
+                resolved !== val &&
+                !resolved.includes("****");
             } else {
               configured = true;
             }
           }
           (result as Record<string, unknown>)[hasKey] = configured;
+          if (configured) {
+            // 掩码回传：不暴露明文，也不暴露 .env 变量名
+            (result as Record<string, unknown>)[field] = "****";
+          }
         }
         return result;
       });
@@ -8845,28 +8970,17 @@ export class ProtocolAdapter {
           res.status(400).json({ error: "modelId is required" });
           return;
         }
-        const provider = this.findProviderForModel(modelId);
-        if (!provider) {
+        // ★ M2（2026-12-21 审计）：切换逻辑抽为 switchModel()，与
+        // capability-upgrader 的 model_switch 升级动作（事件请求路径）共用，
+        // 保证两条路径行为一致。
+        const result = this.switchModel(modelId);
+        if (!result) {
           res.status(404).json({
             error: `未找到包含模型 "${modelId}" 的已保存提供商配置；请先在 LLM 配置页保存该模型所属提供商后再切换`,
           });
           return;
         }
-        const previous = this.currentModelId;
-        // 更新该 provider 的 selectedModel 并重新下发生成器，使切换真正生效
-        const updated = (this.savedLLMProviders || []).map((p) =>
-          p.id === provider.id
-            ? { ...p, selectedModel: modelId, enabled: true }
-            : p,
-        );
-        this.savedLLMProviders = updated;
-        this.persistLLMProviders(updated);
-        this.applyLLMProviders(this.resolveLLMProviders(updated));
-        this.currentModelId = modelId;
-        if (this.configRpcStore) {
-          this.configRpcStore.set("llm.currentModel", modelId);
-        }
-        res.json({ previous, current: modelId });
+        res.json(result);
       } catch (err) {
         this.handleError(err, res, "Failed to switch model");
       }

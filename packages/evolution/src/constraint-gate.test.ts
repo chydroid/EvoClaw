@@ -159,6 +159,78 @@ describe("ConstraintGate", () => {
     expect(semanticResult!.reason).toContain("No description");
   });
 
+  it("semanticGate passes for pure-Chinese description matching Chinese code comments (S4)", async () => {
+    // ★ S4 回归：`\W` 不含 CJK，纯中文描述原被切成零术语硬拒绝。
+    // 修复后中文按二元组提取，描述与代码注释共享术语口径。
+    const candidate = makeCandidate({
+      proposedChanges: {
+        description: "天气预报数据处理",
+        codeChanges: [],
+        configChanges: {},
+      },
+      codeArtifacts: [
+        {
+          name: "weather-processor",
+          language: "typescript",
+          source: "// 天气预报数据处理模块\nconst weather = getData();",
+          tests: "",
+          dependencies: [],
+        },
+      ],
+    });
+    const result = await gate.validate(candidate);
+    const semanticResult = result.results.find((r) => r.gateName === "semantic");
+    expect(semanticResult!.passed).toBe(true);
+  });
+
+  it("semanticGate fails pure-Chinese description via threshold, not hard reject (S4)", async () => {
+    // ★ S4：中文术语可提取后，无关描述应走阈值路径（below threshold），
+    // 而非 "No meaningful terms found" 硬拒绝。
+    const candidate = makeCandidate({
+      proposedChanges: {
+        description: "量子物理模拟计算",
+        codeChanges: [],
+        configChanges: {},
+      },
+      codeArtifacts: [
+        {
+          name: "weather-processor",
+          language: "typescript",
+          source: "// 天气数据处理模块\nconst weather = getData();",
+          tests: "",
+          dependencies: [],
+        },
+      ],
+    });
+    const result = await gate.validate(candidate);
+    const semanticResult = result.results.find((r) => r.gateName === "semantic");
+    expect(semanticResult!.passed).toBe(false);
+    expect(semanticResult!.reason).toContain("below threshold");
+    expect(semanticResult!.reason).not.toContain("No meaningful terms");
+  });
+
+  it("semanticGate handles mixed Chinese/English description (S4)", async () => {
+    const candidate = makeCandidate({
+      proposedChanges: {
+        description: "weather 数据 forecast 处理",
+        codeChanges: [],
+        configChanges: {},
+      },
+      codeArtifacts: [
+        {
+          name: "weather-processor",
+          language: "typescript",
+          source: "const weather = getData(); // 数据 forecast 处理",
+          tests: "",
+          dependencies: [],
+        },
+      ],
+    });
+    const result = await gate.validate(candidate);
+    const semanticResult = result.results.find((r) => r.gateName === "semantic");
+    expect(semanticResult!.passed).toBe(true);
+  });
+
   it("compatibilityGate passes when interfaces are valid", async () => {
     const candidate = makeCandidate();
     const result = await gate.validate(candidate);

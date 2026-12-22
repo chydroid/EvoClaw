@@ -14,9 +14,17 @@ const MAX_PDF_PAGES = 50;
 const MAX_PDF_CHARS = 200_000;
 
 interface PdfJsModule {
+  // ★ 2026-12-22 审计修复：pdfjs 的 getDocument() 返回的是 **加载任务**
+  // （PDFDocumentLoadingTask），真正的文档对象在 `task.promise` 上。
+  // 旧实现把 task 当文档用：`pdf.numPages` 恒为 undefined →
+  // `Math.min(undefined, 50)` 得 NaN → 页循环一次都不执行 → 拼接结果为空 →
+  // 恒定抛出「PDF 中没有可提取的文本（可能是扫描件）」。
+  // 也就是说：web_fetch 的 PDF 提取路径对**任何** PDF 都必然失败。
   getDocument(params: { data: Uint8Array; disableWorker?: boolean; standardFontDataUrl?: string }): {
-    numPages: number;
-    getPage(pageNo: number): Promise<{ getTextContent(): Promise<{ items: Array<{ str?: string }> }> }>;
+    promise: Promise<{
+      numPages: number;
+      getPage(pageNo: number): Promise<{ getTextContent(): Promise<{ items: Array<{ str?: string }> }> }>;
+    }>;
   };
 }
 
@@ -59,7 +67,9 @@ export async function extractPdfText(buffer: Buffer, charLimit: number): Promise
   if (!pdfjs) {
     throw new Error("PDF 提取需要 pdfjs-dist（可安装 pdfjs-dist@5 或升级到 Node >=22.13 后重试）");
   }
-  const pdf = pdfjs.getDocument({ data: new Uint8Array(buffer), disableWorker: true });
+  // ★ 2026-12-22 审计修复：必须 await task.promise 拿到真正的文档对象，
+  // 否则 numPages 恒为 undefined，页循环永不执行（详见 PdfJsModule 注释）。
+  const pdf = await pdfjs.getDocument({ data: new Uint8Array(buffer), disableWorker: true }).promise;
   const pages = Math.min(pdf.numPages, MAX_PDF_PAGES);
   const chunks: string[] = [];
   for (let pageNo = 1; pageNo <= pages; pageNo++) {

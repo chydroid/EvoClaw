@@ -74,8 +74,17 @@ export class AuthProvider {
     const publicPrefixes = [
       "/api/config/llm",      // LLM config needed for UI bootstrap
       "/api/config/avatars",  // Avatar config needed for UI
-      "/api/config/channels", // Channel config needed for UI
-      "/api/events",          // SSE event stream (has its own auth via query param)
+      // ★ 2026-12-21 审计修复 G1：/api/config/channels 已移出免鉴权白名单。
+      // 该端点返回通道配置（含敏感字段的掩码与 has* 标志），不再属于
+      // "non-sensitive" 范畴；前端同源请求自动携带 web_ui_token cookie，
+      // 未认证访问（如直接 curl）将被拒绝，杜绝未授权读取通道凭据元信息。
+      // ★ 2026-12-22 审计修复：/api/events、/api/events/snapshot 已移出。
+      // 此前注释称「SSE event stream (has its own auth via query param)」，
+      // 但该端点是事件账本 JSON 查询（EventLedger 记录 tool_call 参数与
+      // tool_result 内容），实现中并无 query token 校验，免鉴权白名单导致
+      // 未认证即可读全量事件流。WebUI（同源 cookie）与 CLI hooks（authHeaders
+      // 携带 web_ui_token）均带凭证，移出后无回归。
+      // "/api/events",          // 已移出（见上）
       "/api/marketplace/skills/", // 技能市场详情只读端点（GET /api/marketplace/skills/:slug/details）
       // 注意：/api/skills 已从此处移除。保留 publicExactPaths 中的 /api/skills
       // 仅允许 GET 列表免认证；所有子路径（install/delete/config/curate 等

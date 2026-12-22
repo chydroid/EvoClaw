@@ -74,13 +74,22 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
     .option("--json", "Print machine-readable JSON result")
     .option("--force", "Allow re-running install/build even when already up to date")
     .action(async (action: string | undefined, opts: Record<string, unknown>) => {
-      const channel = (CHANNELS.includes(String(opts.channel) as UpdateChannel)
-        ? String(opts.channel)
+      const requestedChannel = String(opts.channel);
+      if (!CHANNELS.includes(requestedChannel as UpdateChannel)) {
+        // ★ C8（2026-12-21 审计）：非法 channel 此前静默回退 stable，
+        // 用户误以为在按指定通道更新。改显式警告后再回退。
+        console.log(c("yellow", `⚠ 非法更新通道 "${requestedChannel}"（可选：${CHANNELS.join(", ")}）；回退至 stable`));
+      }
+      const channel = (CHANNELS.includes(requestedChannel as UpdateChannel)
+        ? requestedChannel
         : "stable") as UpdateChannel;
       const updater = makeUpdater(channel);
 
       if (action && !["status", "receipt", "rollback"].includes(action)) {
+        // ★ C8（2026-12-21 审计）：未知子命令此前仅红字后返回，进程退出码
+        // 仍为 0，脚本/CI 误判调用成功。置退出码 1。
         console.log(c("red", `未知 update 子命令：${action}（status / receipt / rollback）`));
+        process.exitCode = 1;
         return;
       }
 

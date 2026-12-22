@@ -15,11 +15,28 @@ const tokenEstimateCache = new Map<string, number>();
 const TOKEN_CACHE_MAX = 500;
 
 /**
+ * FNV-1a 32 位哈希（无符号）。
+ *
+ * ★ 2026-12-22 审计修复：缓存键此前只取内容前缀（长文本 1000 字符、
+ * 消息 200 字符）+ 长度，同前缀不同内容会碰撞，命中缓存返回**另一段
+ * 内容**的估算值（上下文分子、CONTEXT_OVERFLOW 判定随之失真）。
+ * 键中追加全量内容的哈希，碰撞概率降至 2^-32。
+ */
+function fnv1a(str: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+/**
  * 估算文本的 token 数量（带缓存）。
  *
- * 缓存键 = 前 1000 字符 + 总长度。
- * 对于长文本，前缀相同但长度不同的内容不会误命中
- * （因为缓存键包含总长度）。
+ * 缓存键 = 前 1000 字符 + 总长度 + 全量内容哈希。
+ * 对于长文本，前缀相同但内容不同的文本不会误命中
+ * （键含全量哈希，不再仅凭前缀+长度）。
  *
  * @param text 要估算的文本
  * @returns 估算的 token 数量
@@ -39,9 +56,9 @@ export function estimateTokensCached(text: string): number {
     return estimate;
   }
 
-  // 长文本缓存前缀 + 长度
+  // 长文本缓存前缀 + 长度 + 全量哈希（★ 审计：仅前缀+长度会碰撞）
   const prefix = text.slice(0, 1000);
-  const key = `l:${prefix}:${text.length}`;
+  const key = `l:${prefix}:${text.length}:${fnv1a(text)}`;
   const cached = tokenEstimateCache.get(key);
   if (cached !== undefined) return cached;
   cacheSet(key, estimate);
@@ -71,7 +88,12 @@ export function estimateCjkAware(text: string): number {
 /**
  * 估算消息数组的 token 数量（带缓存）。
  *
- * 缓存键 = 消息数量 + 所有消息内容的前缀拼接。
+ * 缓存键 = 消息数量 + 所有消息内容的前缀拼接 + 全量内容哈希。
+ *
+ * ★ 2026-12-22 审计修复：键此前只取每条内容前 200 字符，同前缀不同
+ * 内容（如被剪枝/截断的同前缀工具结果）会碰撞，命中缓存返回另一批
+ * 内容的估算值。键中追加全量内容的增量 FNV-1a 哈希，碰撞概率降至
+ * 2^-32。哈希在首次遍历中增量计算，不增加额外遍历。
  */
 export function estimateMessagesTokensCached(
   messages: Array<{ role: string; content: string | unknown }>,
@@ -79,18 +101,25 @@ export function estimateMessagesTokensCached(
   if (!messages || messages.length === 0) return 0;
 
   const parts: string[] = [];
+  const contents: string[] = [];
+  let fullHash = 0x811c9dc5;
   for (const m of messages) {
     const contentStr = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '');
+    contents.push(contentStr);
     parts.push(`${m.role}:${contentStr.slice(0, 200)}`);
+    // 增量 FNV-1a：避免拼接全量内容占内存
+    for (let i = 0; i < contentStr.length; i++) {
+      fullHash ^= contentStr.charCodeAt(i);
+      fullHash = Math.imul(fullHash, 0x01000193);
+    }
   }
-  const key = `m:${messages.length}:${parts.join('|')}`;
+  const key = `m:${messages.length}:${parts.join('|')}:${fullHash >>> 0}`;
 
   const cached = tokenEstimateCache.get(key);
   if (cached !== undefined) return cached;
 
   let total = 0;
-  for (const m of messages) {
-    const contentStr = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '');
+  for (const contentStr of contents) {
     total += 2 + Math.ceil(contentStr.length / 3);
   }
   cacheSet(key, total);

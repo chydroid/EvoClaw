@@ -137,6 +137,8 @@ export function CanvasGraphPage() {
   // Undo/Redo 快照
   const undoStackRef = useRef<CanvasSnapshotEntry[]>([]);
   const redoStackRef = useRef<CanvasSnapshotEntry[]>([]);
+  // ★ U2：拖拽开始时捕获的拖拽前基线（拖拽结束时入栈，避免 stale closure no-op）
+  const dragStartEntryRef = useRef<CanvasSnapshotEntry | null>(null);
   const [undoCount, setUndoCount] = useState(0);
   const [redoCount, setRedoCount] = useState(0);
 
@@ -284,8 +286,16 @@ export function CanvasGraphPage() {
       }
     }
     if (dragStateRef.current) {
-      // 节点拖拽结束：commit 一次最终状态（暂停历史记录 → 恢复并 commit）
-      pushUndoSnapshot();
+      // 节点拖拽结束：把拖拽开始时捕获的基线入栈。
+      // ★ U2（2026-12-21 审计）：旧实现经 [] 依赖的 stale closure 调用
+      // pushUndoSnapshot，其捕获的 snapshot 为首渲染的 null → 静默 no-op，
+      // 拖拽永远不记撤销快照、撤销跳回更早的基线。现改为拖拽开始时捕获
+      // 拖拽前状态、结束时经稳定的 commitUndoEntry 入栈。
+      const entry = dragStartEntryRef.current;
+      if (entry) {
+        commitUndoEntry(entry);
+        dragStartEntryRef.current = null;
+      }
       dragStateRef.current = null;
       if (dragFrameRef.current) {
         cancelAnimationFrame(dragFrameRef.current);
@@ -307,6 +317,16 @@ export function CanvasGraphPage() {
       initialNodeX: pos.x,
       initialNodeY: pos.y,
     };
+    // ★ U2：拖拽开始时捕获拖拽前基线（snapshot 经 ref 镜像取最新值），
+    // 拖拽结束时入栈——撤销可精确回到本次拖拽之前的状态。
+    const snap = snapshotRef.current;
+    if (snap) {
+      dragStartEntryRef.current = {
+        nodes: [...snap.nodes],
+        edges: [...snap.edges],
+        positions: new Map(nodePositions),
+      };
+    }
     // pointerCapture 保证拖出元素仍接收事件
     try { (e.currentTarget as HTMLElement).setPointerCapture((e as unknown as PointerEvent).pointerId); } catch { /* ignore */ }
   }, [nodePositions]);
@@ -392,18 +412,23 @@ export function CanvasGraphPage() {
     return ops;
   }, []);
 
-  const pushUndoSnapshot = useCallback(() => {
-    if (!snapshot) return;
-    undoStackRef.current.push({
-      nodes: [...snapshot.nodes],
-      edges: [...snapshot.edges],
-      positions: new Map(nodePositions),
-    });
+  /** 撤销栈入栈账务（稳定引用，供 stale-closure 的事件回调安全调用） */
+  const commitUndoEntry = useCallback((entry: CanvasSnapshotEntry) => {
+    undoStackRef.current.push(entry);
     if (undoStackRef.current.length > 50) undoStackRef.current.shift();
     setUndoCount(undoStackRef.current.length);
     redoStackRef.current = [];
     setRedoCount(0);
-  }, [snapshot, nodePositions]);
+  }, []);
+
+  const pushUndoSnapshot = useCallback(() => {
+    if (!snapshot) return;
+    commitUndoEntry({
+      nodes: [...snapshot.nodes],
+      edges: [...snapshot.edges],
+      positions: new Map(nodePositions),
+    });
+  }, [snapshot, nodePositions, commitUndoEntry]);
 
   /** 将反向 ops 应用到后端；成功时返回后端最新状态，失败返回 null */
   const applyReverseOps = useCallback(async (ops: Array<Record<string, unknown>>): Promise<CanvasSnapshot | null> => {

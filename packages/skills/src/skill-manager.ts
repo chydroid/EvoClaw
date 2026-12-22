@@ -683,9 +683,10 @@ export class SkillManager {
       const mediumFindings = securityResult.findings.filter(f => f.severity === "medium");
 
       if (criticalFindings.length > 0) {
-        // Roll back: uninstall the skill
-        this.skills.delete(skill.id);
-        this.lifecycle.deactivate(skill);
+        // ★ S2（2026-12-21 审计）：此处原为「回滚：卸载技能」的死代码——
+        // 安全扫描在注册之前执行（this.skills.set 在下方 706 行），技能从未
+        // 入册，delete 不存在的键与 deactivate 未激活的技能都是空操作。
+        // 直接拒绝安装即可，无需回滚。
         const criticalDescs = criticalFindings.map(f => `[${f.type}] ${f.description} (${f.location})`).join("; ");
         throw new Error(`Security scan rejected skill "${skill.name}": critical findings: ${criticalDescs}`);
       }

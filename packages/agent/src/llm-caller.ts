@@ -5910,9 +5910,17 @@ export async function tryCallLLM(
           // ★ P0-5：裁剪结果写回 conversationHistory（仅替换 history 切片内的条目）
           if (historyEndIdx > historyStartIdx) {
             const fullHistory = deps.conversationHistory.get(sessionId);
-            if (fullHistory && fullHistory.length > 0) {
+            // ★ 2026-12-22 审计修复：CE 装配后 history 可能被 compact /
+            // 合成消息改变长度，此时切片偏移映射错位——写回会把裁剪内容
+            // 落到错误条目。以 CE 装配时的长度快照校验，不一致则跳过本轮写回
+            // （CE 重新装配时会用新快照再次触发）。
+            const ceResult = deps.contextEngineResult;
+            if (
+              fullHistory && fullHistory.length > 0 &&
+              !(ceResult && fullHistory.length !== ceResult.assemblyHistoryLength)
+            ) {
               const sliceLen = historyEndIdx - historyStartIdx;
-              const offset = deps.contextEngineResult ? Math.max(0, fullHistory.length - sliceLen) : 0;
+              const offset = ceResult ? Math.max(0, fullHistory.length - sliceLen) : 0;
               let changed = false;
               const updated: typeof fullHistory = fullHistory.map((entry, i) => {
                 const j = i - offset;
@@ -5973,11 +5981,17 @@ if (deps.contextPruningManager && !prunerNoop) {
           // ★ P0-5：剪枝结果写回 conversationHistory（仅替换 history 切片内的条目）。
           if (historyEndIdx > historyStartIdx) {
             const fullHistory = deps.conversationHistory.get(sessionId);
-            if (fullHistory && fullHistory.length > 0) {
+            // ★ 2026-12-22 审计修复：同第一处写回——CE 装配后 history 长度
+            // 若已变化（compact/合成消息），偏移映射错位，跳过本轮写回。
+            const ceResult2 = deps.contextEngineResult;
+            if (
+              fullHistory && fullHistory.length > 0 &&
+              !(ceResult2 && fullHistory.length !== ceResult2.assemblyHistoryLength)
+            ) {
               const sliceLen = historyEndIdx - historyStartIdx;
               // CE 截断保留 history 尾部 → 切片对应 fullHistory 的后缀；
               // 非 CE 路径切片即完整 history（offset=0）。
-              const offset = deps.contextEngineResult ? Math.max(0, fullHistory.length - sliceLen) : 0;
+              const offset = ceResult2 ? Math.max(0, fullHistory.length - sliceLen) : 0;
               let changed = false;
               const updated: typeof fullHistory = fullHistory.map((entry, i) => {
                 const j = i - offset;
@@ -10485,8 +10499,12 @@ if (deps.contextPruningManager && !prunerNoop) {
         let contextTokensEstimated = false;
         if (!(contextTokens > 0)) {
           try {
+            // ★ A2（2026-12-21 审计）：估算对象必须是 conversationMessages 而非
+            // messages——后者是工具循环**前**的请求快照（组装阶段赋值），工具轮
+            // 新增的消息只进 conversationMessages，用旧快照会让含大体积工具
+            // 结果的会话上下文分子系统性偏低。
             contextTokens = estimateMessagesTokensCached(
-              messages.map((m) => ({ role: String(m.role), content: m.content == null ? null : String(m.content) }))
+              conversationMessages.map((m) => ({ role: String(m.role), content: m.content == null ? null : String(m.content) }))
             );
             contextTokensEstimated = contextTokens > 0;
           } catch { /* 估算不可用时保持 0 */ }
