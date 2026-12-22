@@ -331,3 +331,16 @@
 
 ## 经验教训
 - 可观测性/分析页修复（2026-12-09）：① /api/health 无 metrics 字段致 Analytics HTTP 卡片永久空态 → gateway 挂 observability.getHealthReport().metrics（totalRequests/errorRate/p50/p90/p99/activeSessions）；② i18n key 冲突 analytics.unavailable 被系统与 HTTP 两卡共用 → 新增 analytics.http_unavailable(_desc)；③ 代币→词元（zh i18n 7 键 + AnalyticsPage fallback/注释）；④ Spans tab React #31 崩溃：后端 RecordedSpan status={code} 对象 / kind=数字 与前端 TracingSpan 字符串契约不符 → gateway normalizeWebSpans 归一（code 0/1/2→unset/ok/error，OTel SpanKind 1-5→名称，durationMs→duration），三个 tracing 端点统一过归一化；⑤ 追踪页会话 ID 不可辨：startTrace 附 sessionTitle（SessionManager.loadSessionMeta）+ messageExcerpt（≤50字），TraceRow 显示；⑥ 缺 observability.tab.spans i18n 键已补；⑦ 进化引擎 completed 周期闭环钩子 resolveLearningEntriesForCompletedCycle（failureLogs 前缀/targetSkill/triggerEvent 匹配，≤5 条）。8901 tests 绿，服务已重启（127.0.0.1:27789）。未提交，等用户确认。
+
+### v0.93.4 全面审计（2026-12-22）— 已提交并推送 main/tag
+
+- **PDF 提取全链失效（此前误判为"疑似"，本轮取证确认）**：`extractPdfText` 把 pdfjs `getDocument()` 返回的 `PDFDocumentLoadingTask` 当文档用 —— `task.numPages === undefined` → `Math.min(undefined,50)` = NaN → 页循环从不执行 → **每个 PDF** 恒报"扫描件无文本"。治本：`await task.promise`。教训：第三方库的 loader/handle 与 document 是两个对象，读 API 前先确认"哪个对象带 numPages"。
+- **魔数检测前不得做文本解码**：先 `response.text()`（UTF-8）再 `Buffer.from(text,"latin1")` 重编码会不可逆腐蚀 ≥0x80 字节，二进制流（FlateDecode PDF）整条链废掉。约定：**内容类型/魔数检测必须基于原始 `arrayBuffer`**；文本解码推迟到确认非二进制之后（`TextDecoder("utf-8")` 与 `Response.text()` 同语义）。
+- **Vitest 跨文件全局污染（测试基础设施级陷阱）**：`vi.spyOn(globalThis,"fetch")` 注册进 `@vitest/spy` 的**进程级** `mocks` Set；配置为 `pool:"forks"` + `singleFork:true` + `fileParallelism:false` 时跨文件存活，后续任一文件的 `vi.restoreAllMocks()` 会把 spy 捕获的"原值"（其实是**前文件的 beforeEach mock**）装回 `globalThis.fetch`，令后续文件的路由测试收到伪造响应（401 期望变 200）。
+  - 实测：`vi.stubGlobal` 用独立 `_stubsGlobal` Map，**不**以此方式泄漏；只有 `vi.spyOn` + `restoreAllMocks` 会。
+  - 禁忌：**不要在 `vitest.setup.ts` 加全局 fetch 还原守卫** —— 37 个用模块级 `vi.stubGlobal("fetch", mockFetch)` 的既有测试会被 setup 的 `beforeEach` 覆盖而全红。治本要改源头文件（本轮改为普通 `callCount` 计数器），不改全局 setup。
+- **shell 护栏绕过族（收窄规则的通用教训）**：① 尾界正则未纳入重定向符 → `rm -rf />/dev/null` 绕过硬线地板（`_RM_TAIL` 纳入 `>` `<`）；② 参数解析未处理粘连值与无参 flag → `bash -c` 载荷丢失（`-creboot` 当成 `-c reboot` 的粘连、`-u` 误当带参）；③ **同一规则在多层守卫各写一份正则 → 长选项组合必漏**。治本：`parseRmInvocations` 单点解析，四层守卫共用（规则类型扩为 `RegExp | 函数` 时需分派）。
+- **WebUI 字段错位族 U1–U27**：前端类型/渲染与服务端实际字段错位（status 取值域、cacheHitRate 0..1 未乘 100、失败类型过滤参数映射、EvalRun 聚合结构、插件 i18n 顶层字段等）。教训：新增前端字段时先对服务端实际返回做一次实测取值，不要照抄另一层的同名类型。
+- **配置写入的三类原语级缺陷**：数组路径按字符串索引访问（`obj["0"]` 而非 `obj[0]`）；JSON.parse 只验语法不验形状；`__proto__` 走 setter 污染原型（须安全赋值）；原型链 `in` 判断误纳 `toString`/`constructor`。
+- **验证**：`pnpm build → pnpm typecheck → pnpm test` 全绿 **9664 passed / 14 skipped（557 文件）**，0 失败、0 unhandled error。
+- **夹具必须真实可解析**：手写假 PDF（`%PDF-1.7\n%\xe2\xe3\xcf\xd3...`）触发 pdfjs `InvalidPDFException` unhandled rejection，且"夹具坏了"极易被误读成"修复无效"。本轮用 Python zlib 造最小 FlateDecode PDF（正文 `PDFMAGICOK`），可同时证明旧字节序抽出空文本 / 新字节序抽出 `PDFMAGICOK`。
