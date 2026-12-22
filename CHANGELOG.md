@@ -2,6 +2,39 @@
 
 本文件是 EvoClaw **唯一**的版本变更记录。
 
+## [0.93.4] - 2026-12-22
+
+**全面审计修复：安全护栏绕过族 / PDF 提取失效 / Web 批量抓取空内容 / WebUI 字段错位族 / CLI 与配置可靠性**
+
+### 根因
+
+本轮以多代理分域审计覆盖 111 个文件（18 个包/应用），只修有取证确认的缺陷，不修「疑似」。核心根因分族：
+
+- **PDF 提取全链失效**：`extractPdfText` 把 pdfjs 的 `getDocument()` 加载任务当文档用（`task.numPages` 为 `undefined` → 页循环不执行 → 恒定报「扫描件无文本」）；且魔数检测前的 `text()` UTF-8 解码 + `latin1` 重编码会不可逆腐蚀二进制流，魔数分支逻辑上永远走不通。
+- **web_fetch extract 返回空内容**：`format=json/html` 时上游返回 `data/html` 字段（无 `text`），旧实现 `record.text ?? ""` 恒空串却报成功，模型拿到空内容无从判断是格式不匹配。
+- **Vitest 跨文件全局污染**：`vi.spyOn(globalThis, "fetch")` 把 spy 注册进进程级注册表（`singleFork` 下跨文件存活），后续文件一次 `vi.restoreAllMocks()` 就把 spy 的「原值」（其实是前文件的 beforeEach mock）装回全局，令网关路由测试收到伪造 HTML 响应（401 期望变 200）。
+- **shell 护栏绕过族**：`rm -rf />/dev/null` 因尾界不含重定向符绕过硬线地板；`bash -c` 粘连值（`-creboot`）与 `-u`（无参 flag）解析错误导致载荷丢失；`rm` 长短选项等价集在四层守卫各自用正则、长选项组合一律漏判。
+- **WebUI 字段错位族（U1–U27）**：前端类型/渲染与服务端实际字段错位（status 取值、cacheHitRate 0..1 未乘 100、失败类型过滤参数映射、EvalRun 聚合结构、插件 i18n 顶层字段等），导致页面显示错误或操作无效。
+- **CLI/配置可靠性**：数组路径按字符串索引访问、JSON.parse 只验语法不验形状、未知 action 未拦截、provider 只做类型断言无运行时校验、配置写入 `__proto__` 走 setter 污染原型、原型链 `in` 判断误纳 `toString`/`constructor` 等键。
+
+### 改动
+
+- **PDF 提取治本（`web-pdf.ts` / `web-tools.ts`）**：`await task.promise` 取真正文档对象；魔数检测与正文解码统一基于原始 `arrayBuffer`（Buffer latin1 切片检测 `%PDF-`，非 PDF 用 `TextDecoder` 保持与 `Response.text()` 同语义）；PDF 抽取文本不再当 HTML 剥标签；回归夹具为含 ≥0x80 字节 + FlateDecode 压缩流的最小可解析 PDF（取证：旧字节序抽出空文本，新字节序抽出 `PDFMAGICOK`）。
+- **web_fetch extract 内容兜底**：按 `text`/`data`/`html` 实际字段填充 `entry.content`，三者皆无则显式报「format 不匹配」错误，不再报成功却给空内容。
+- **测试隔离**：`web-fetch-extract.test.ts` 用普通调用计数替代 `vi.spyOn(globalThis, "fetch")`，根除进程级 spy 注册表污染；删除全部临时诊断插桩，4 个受害网关测试文件在全量运行中恢复全绿。
+- **安全护栏**：`_RM_TAIL` 纳入 `>` `<`；`bash -c` 粘连载荷与 `-u` 无参语义修正；抽出 `parseRmInvocations` 单点解析短/长/混合选项，供危险/破坏/谨慎三层与 cron 黑名单共用（F1 单点真相教训）；CJK `\b` 死代码、裸词误拦家族一并收窄。
+- **WebUI**：U1–U27 字段错位族逐项对齐服务端契约（EvalRun 聚合、DLQ 状态/类型映射、组件健康 `up`、插件 i18n、缓存命中率百分比、拖拽 stale closure、API Key 掩码等）。
+- **CLI/配置/服务端**：数组路径按数值索引访问；schema 扁平键按完整键名匹配；`__proto__` 走安全赋值；配置写入拒绝未知 action；provider 运行时校验；`Math.max/min` 入参钳制；XLSX/DOCX 等文档工具 shape 校验统一口径。
+- **上下文与缓存**：CE 装配后 history 长度快照写回；警告预算使用生效窗口 `effectiveMaxTokens`；token 估算缓存、skill 编排、报告生成、调度器等模块同族修正。
+
+### 验证
+
+- `pnpm build → pnpm typecheck → pnpm test` 全绿：**9664 passed / 14 skipped（557 文件）**，0 失败、0 unhandled error；改动文件 eslint 0 错误（1 条预存 warning 不在本轮改动范围）。
+- 新增/扩展回归覆盖：PDF 魔数原始字节提取（含二进制腐蚀对照夹具）、extract json/html 内容填充、fetch spy 跨文件隔离、shell 重定向/粘连 `-c`/长选项 rm 绕过、WebUI 字段契约、CLI 配置原型污染等。
+- 最小复现实测：FlateDecode PDF 夹具经旧字节序抽出空文本、新字节序抽出 `PDFMAGICOK`；`vi.spyOn` 泄漏复现文件对证实 `restoreAllMocks()` 会复活前文件 mock，替换为计数器后 4 个网关受害文件在全量运行中全绿。
+
+## [Unreleased]
+
 > 本项目遵循语义化版本。记录每次代码修改、功能调整及系统变更的详细内容，按时间倒序排列。  
 > **版本号升级规则（自 v0.60.1 起）**：正常迭代只递增最后一位 patch 号（如 `0.86.1 → 0.86.2`）；  
 > 仅在发生破坏性变更或重大里程碑时才递增 minor / major 位。  
