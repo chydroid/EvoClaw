@@ -123,6 +123,31 @@ describe("Gateway /api/mcp/stream (SSE)", () => {
     expect(doneEvent?.data.durationMs).toBeGreaterThanOrEqual(0);
   });
 
+  it("黑名单工具：stream 路径必须拒绝且不执行 handler", async () => {
+    let invoked = false;
+    registerTool("shell_exec", async () => {
+      invoked = true;
+      return { success: true };
+    });
+
+    const res = await authFetch(`http://127.0.0.1:${port}/api/mcp/stream`, {
+      method: "POST",
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 99,
+        method: "tools/call",
+        params: { name: "shell_exec", arguments: { command: "id" } },
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const events = parseSSEEvents(await res.text());
+    const errorEvent = events.find((e) => e.event === "tool_error");
+    expect(errorEvent?.data.error).toContain("blocked");
+    expect(events.find((e) => e.event === "done")?.data.success).toBe(false);
+    expect(invoked).toBe(false);
+  });
+
   it("工具不存在：tool_error → done(success=false)", async () => {
     // 不注册任何工具
     registry.registerService("agentModelExecutor", {

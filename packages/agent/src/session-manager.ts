@@ -127,6 +127,14 @@ const DEFAULT_CONFIG: Partial<SessionConfig> = {
 export class SessionManager {
   private config: SessionConfig;
   private activeLocks = new Map<string, SessionLock>();
+  /** 缓存键：agentId::sessionId（同 sessionId 跨 agent 不串味）。 */
+  private static cacheKey(agentId: string, sessionId: string): string {
+    return `${agentId}::${sessionId}`;
+  }
+
+  /** 会话元数据缓存。**键必须含 agentId**——同一 sessionId 可被多个 agent 使用
+   *  （客户端自选 id 常见），只按 sessionId 索引会让 A 的元数据被 B 读走并
+   *  写回 A 的目录（跨 agent 元数据串味 + 计数错乱）。 */
   private sessionCache = new Map<string, SessionInfo>();
   private pendingCompactions = new Set<string>();
   /** sessionCache 最大条目数。Bug 4.2 修复：原 Map 无上限，长运行进程
@@ -150,10 +158,13 @@ export class SessionManager {
     predecessorSessionId?: string;
   }): SessionInfo {
     const sessionId = options?.sessionId ?? this.generateSessionId();
-    // R23H：穿越防线——自定义 sessionId 的归一化目录必须仍在 sessionsDir 之内
-    // （与 JSONL 层 sessionFilePath 的 sanitize 双门同口径；防 `..` 建目录/写文件出界）
-    if (options?.sessionId && this.resolveSessionDir(agentId, sessionId) === null) {
-      throw new Error(`Invalid session ID: "${sessionId}"（路径逃逸会话目录，拒绝创建）`);
+    // R23H：穿越防线——agentId 与自定义 sessionId 的归一化目录必须仍在
+    // sessionsDir 之内（与 JSONL 层 sessionFilePath 的 sanitize 双门同口径；
+    // 防 `..` 建目录/写文件出界）。agentId **无条件**校验：它同样来自
+    // 请求体（POST /api/sessions 的 agentId），只在给了 sessionId 时校验
+    // 会漏掉「只传 agentId」的穿越形态。
+    if (this.resolveSessionDir(agentId, sessionId) === null) {
+      throw new Error(`Invalid session path: agentId="${agentId}" sessionId="${sessionId}"（路径逃逸会话目录，拒绝创建）`);
     }
     const now = new Date().toISOString();
 
@@ -193,7 +204,7 @@ export class SessionManager {
     }
 
     // Cache
-    this.cacheSession(sessionId, session);
+    this.cacheSession(agentId, sessionId, session);
 
     process.stdout.write(`[SessionManager] Created session ${sessionId} for agent "${agentId}"\n`);
     return session;
@@ -222,7 +233,7 @@ export class SessionManager {
   /** Load session metadata */
   loadSessionMeta(agentId: string, sessionId: string): SessionInfo | null {
     // Check cache first
-    const cached = this.sessionCache.get(sessionId);
+    const cached = this.sessionCache.get(SessionManager.cacheKey(agentId, sessionId));
     if (cached) return cached;
 
     const metaPath = this.getSessionMetaPath(agentId, sessionId);
@@ -230,7 +241,7 @@ export class SessionManager {
 
     try {
       const data = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
-      this.cacheSession(sessionId, data);
+      this.cacheSession(agentId, sessionId, data);
       return data as SessionInfo;
     } catch (err) {
       // 元数据损坏时记录到 stderr，避免静默吞错
@@ -245,13 +256,14 @@ export class SessionManager {
    * 利用 Map 的插入顺序实现 LRU：set 已存在的 key 会更新值但不改变顺序，
    * 因此仅在新增 key 时检查并淘汰。
    */
-  private cacheSession(sessionId: string, session: SessionInfo): void {
-    const wasNew = !this.sessionCache.has(sessionId);
-    this.sessionCache.set(sessionId, session);
+  private cacheSession(agentId: string, sessionId: string, session: SessionInfo): void {
+    const key = SessionManager.cacheKey(agentId, sessionId);
+    const wasNew = !this.sessionCache.has(key);
+    this.sessionCache.set(key, session);
     if (wasNew && this.sessionCache.size > SessionManager.MAX_SESSION_CACHE_SIZE) {
       // Map 保持插入顺序，删除第一个（最旧）条目
       const oldestKey = this.sessionCache.keys().next().value;
-      if (oldestKey !== undefined && oldestKey !== sessionId) {
+      if (oldestKey !== undefined && oldestKey !== key) {
         this.sessionCache.delete(oldestKey);
       }
     }
@@ -262,7 +274,7 @@ export class SessionManager {
     this.withLock(session.agentId, session.sessionId, () => {
       session.updatedAt = new Date().toISOString();
       this.writeSessionMeta(session);
-      this.cacheSession(session.sessionId, session);
+      this.cacheSession(session.agentId, session.sessionId, session);
     });
   }
 
@@ -274,7 +286,7 @@ export class SessionManager {
     await this.withLockAsync(session.agentId, session.sessionId, () => {
       session.updatedAt = new Date().toISOString();
       this.writeSessionMeta(session);
-      this.cacheSession(session.sessionId, session);
+      this.cacheSession(session.agentId, session.sessionId, session);
     });
   }
 
@@ -310,7 +322,7 @@ export class SessionManager {
         deleteFlatSessionTranscript(this.config.sessionsDir, sessionId);
 
         // Remove from cache
-        this.sessionCache.delete(sessionId);
+        this.sessionCache.delete(SessionManager.cacheKey(agentId, sessionId));
 
         process.stdout.write(`[SessionManager] Deleted session ${sessionId} for agent "${agentId}"\n`);
         return true;
@@ -354,7 +366,7 @@ export class SessionManager {
 
         this.rmdirRecursive(sessionDir);
         deleteFlatSessionTranscript(this.config.sessionsDir, sessionId);
-        this.sessionCache.delete(sessionId);
+        this.sessionCache.delete(SessionManager.cacheKey(agentId, sessionId));
 
         process.stdout.write(`[SessionManager] Deleted session ${sessionId} for agent "${agentId}"\n`);
         return true;

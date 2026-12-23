@@ -129,12 +129,32 @@ describe("AuthProvider", () => {
     expect(mockNext).not.toHaveBeenCalled();
   });
 
-  it("should allow config sub-paths without auth", async () => {
+  it("should allow config sub-paths without auth (GET only)", async () => {
     const auth = new AuthProvider(jwtSecret, registry);
-    const req = mockRequest({ path: "/api/config/llm" });
+    const req = mockRequest({ path: "/api/config/llm", method: "GET" });
     const res = mockResponse();
     await auth.authenticate(req, res, mockNext);
     expect(mockNext).toHaveBeenCalled();
+  });
+
+  it("should reject unauthenticated config writes (PUT/POST)", async () => {
+    const auth = new AuthProvider(jwtSecret, registry);
+    for (const method of ["PUT", "POST"]) {
+      const req = mockRequest({ path: "/api/config/llm", method });
+      const res = mockResponse();
+      await auth.authenticate(req, res, mockNext);
+      expect(res.status).toHaveBeenCalledWith(401);
+    }
+  });
+
+  it("should let channel webhooks and /hooks/* through global auth (own signature check applies)", async () => {
+    const auth = new AuthProvider(jwtSecret, registry);
+    for (const path of ["/api/channels/whatsapp/webhook", "/api/channels/slack/webhook", "/hooks/gmail/notify"]) {
+      const req = mockRequest({ path, method: "POST" });
+      const res = mockResponse();
+      await auth.authenticate(req, res, mockNext);
+      expect(mockNext).toHaveBeenCalled();
+    }
   });
 
   it("should allow static files without auth", async () => {

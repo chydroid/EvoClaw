@@ -58,6 +58,25 @@ describe("process-tree-killer", () => {
       bash.unref();
     });
 
+    it("force 模式同样先信号已快照的后代，避免 reparent 后遗留孤儿", async () => {
+      const bash = spawn("bash", ["-c", "sleep 30 & sleep 30 & wait"], {
+        stdio: "ignore",
+        detached: true,
+      });
+      const bashPid = bash.pid!;
+      await new Promise((r) => setTimeout(r, 200));
+
+      const r = await killProcessTree(bashPid, {
+        force: true,
+        killSettleMs: 300,
+      });
+
+      expect(r.success).toBe(true);
+      expect(r.survivors?.length ?? 0).toBe(0);
+      expect(r.killedPids.length >= 3).toBe(true);
+      bash.unref();
+    });
+
     it("detects genuine survivors via injected isAlive stub", async () => {
       // 桩：pid 恒存活 → settle 复查后仍存活 → fail-closed
       const r = await killProcessTree(424242, {

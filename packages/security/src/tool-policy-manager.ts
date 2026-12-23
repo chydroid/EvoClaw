@@ -194,10 +194,10 @@ export class ToolPolicyManager {
     policy: AgentToolPolicy
   ): ToolAccessDecision | null {
     if (policy.mode === "allowlist") {
-      if (policy.tools.includes("*")) return { allowed: true };
-      if (policy.tools.includes(toolName)) return { allowed: true };
-
-      // Check category-level permissions
+      // ★ 类别否决必须先于 "*" / 显式 include 判定：否则
+      // {mode:"allowlist", tools:["*"], allowShell:false} 会让 shell 工具
+      // 在第一个分支直接放行，allow* 系列开关全部失效（denylist 分支已有
+      // 同款顺序修正，这里补齐）。
       const category = getToolCategory(toolName);
       if (category === "shell" && policy.allowShell === false) {
         return { allowed: false, reason: "Shell access denied", requiresApproval: true };
@@ -212,6 +212,8 @@ export class ToolPolicyManager {
         return { allowed: false, reason: "Browser access denied" };
       }
 
+      if (policy.tools.includes("*")) return { allowed: true };
+      if (policy.tools.includes(toolName)) return { allowed: true };
       return { allowed: false, reason: `Tool "${toolName}" not in allowlist` };
     }
 

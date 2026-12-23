@@ -461,22 +461,37 @@ export class HumanApprovalManager {
     pending.decidedAt = Date.now();
     if (modifiedArgs) pending.modifiedArgs = modifiedArgs;
 
-    // Add trust rule if requested
+    // ★ 安全：信任规则必须锚定到**用户批准的参数**，而非原始待审批参数。
+    // 非阻塞 HITL 返回的 pendingApproval 不会自动替换模型下一轮重试的参数，
+    // 若此处用 pending.toolArgs 建信任，用户把危险命令改成安全命令后，模型
+    // 原样重发危险命令反而会被 isTrusted 放行——等于批准了用户没批准的操作。
+    const approvedArgs = modifiedArgs ?? pending.toolArgs;
     if (trustFuture) {
-      // 永久信任：该工具的后续调用全部免审批（用户显式 opt-in）
-      this.addTrustRule({
-        toolName: pending.toolName,
-        trustedBy: decidedBy,
-        createdAt: Date.now(),
-        expiresAt: 0, // never expires
-      });
+      if (modifiedArgs) {
+        // 用户改过参数后选「永久信任」：只信任改后的参数，原参数不继承。
+        this.addTrustRule({
+          toolName: pending.toolName,
+          argsHash: stableHash(approvedArgs),
+          trustedBy: decidedBy,
+          createdAt: Date.now(),
+          expiresAt: 0, // never expires（仅限该参数组合）
+        });
+      } else {
+        // 永久信任：该工具的后续调用全部免审批（用户显式 opt-in）
+        this.addTrustRule({
+          toolName: pending.toolName,
+          trustedBy: decidedBy,
+          createdAt: Date.now(),
+          expiresAt: 0, // never expires
+        });
+      }
     } else {
       // ★ P0 一次性批准语义：非阻塞 HITL 的「批准」必须能让下一轮重试真正放行。
-      // 只信任「同一工具 + 完全相同参数」5 分钟——误放行面最小；否则同一个
+      // 只信任「同一工具 + 完全相同（经批准的）参数」5 分钟——误放行面最小；否则同一个
       // 待审批调用会在每次重试时重新弹出，形成孤儿审批循环。
       this.addTrustRule({
         toolName: pending.toolName,
-        argsHash: stableHash(pending.toolArgs),
+        argsHash: stableHash(approvedArgs),
         trustedBy: decidedBy,
         createdAt: Date.now(),
         expiresAt: Date.now() + 5 * 60 * 1000,

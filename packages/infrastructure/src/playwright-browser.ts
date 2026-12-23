@@ -847,6 +847,11 @@ export class PlaywrightBrowser {
   async newTab(url?: string): Promise<string> {
     await this.ensureLaunched();
 
+    // 先完成 SSRF 校验再创建/登记标签页，避免被拦截的 URL 留下空白僵尸标签并抢占 activeTabId。
+    if (url) {
+      await this.assertSafeUrl(url);
+    }
+
     const page = await this.context!.newPage();
     this.registerDialogHooks(page);
     this.registerSsrfRedirectGuard(page);
@@ -862,8 +867,6 @@ export class PlaywrightBrowser {
     this.activeTabId = tabId;
 
     if (url) {
-      // SSRF 检查：与 navigate() 一致，防止新标签页访问内网/元数据端点。
-      await this.assertSafeUrl(url);
       await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
     }
 

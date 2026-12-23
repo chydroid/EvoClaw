@@ -162,10 +162,11 @@ describe("GatewayServer", () => {
       const address = (gateway as any).server.address();
       const port = typeof address === "object" && address ? address.port : 0;
 
-      // 1. PUT 写入 botByAgent
+      // 1. PUT 写入 botByAgent（状态变更端点要求鉴权，见 auth-provider 只读白名单收紧）
+      const token = (gateway as any).authProvider.generateToken("test-user", ["admin"]);
       const putRes = await fetch(`http://127.0.0.1:${port}/api/config/avatars`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({ avatars: { botByAgent: { coder: "assets/images/coder.png" } } }),
       });
       expect(putRes.status).toBe(200);
@@ -192,7 +193,7 @@ describe("GatewayServer", () => {
       // 5. 原型污染键被过滤
       const putRes2 = await fetch(`http://127.0.0.1:${port}/api/config/avatars`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({ avatars: { botByAgent: { "__proto__": "evil", admin: "assets/images/admin.png" } } }),
       });
       const putBody2 = await putRes2.json();

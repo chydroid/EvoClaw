@@ -253,9 +253,38 @@ export class LocalSandboxBackend implements ISandboxBackend {
 
       let stdout = "";
       let stderr = "";
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
       let timedOut = false;
       let truncated = false;
       let killLaunched = false;
+
+      // 对齐 maxOutputBytes 的字节语义：先按字节计数与截断，再按 UTF-8 字符边界解码，
+      // 防止中文输出（每字符 3 字节）突破上限 3 倍，以及 Buffer.subarray 截在码点中间产生 U+FFFD。
+      const appendOutput = (
+        current: string,
+        usedBytes: number,
+        chunk: Buffer
+      ): { text: string; usedBytes: number; exceeded: boolean } => {
+        const remaining = Math.max(0, opts.maxOutputBytes - usedBytes);
+        if (remaining <= 0) return { text: current, usedBytes, exceeded: true };
+        const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+        // 截断可能落在多字节 UTF-8 字符中间：回退到完整字符边界，
+        // 否则 Buffer.toString("utf8") 会将残留首字节编码为 U+FFFD（3 字节），
+        // 反而使最终字节数超过 maxOutputBytes。
+        let cut = slice.length;
+        if (chunk.length > remaining) {
+          // 从尾部回退到最近一个 UTF-8 字符起始字节（非 continuation byte 0b10xxxxxx），
+          // 丢弃被截断的半个字符，避免 U+FFFD 导致字节数反超上限。
+          while (cut > 0 && (slice[cut - 1] & 0xc0) === 0x80) cut--;
+          if (cut > 0) cut--; // 同时丢弃该字符的前导字节
+        }
+        return {
+          text: current + slice.subarray(0, cut).toString("utf-8"),
+          usedBytes: usedBytes + cut,
+          exceeded: chunk.length > remaining,
+        };
+      };
 
       // R24A 举一反三：击杀整棵进程组（detached spawn 后 child.pid 即组 id）——
       // 直接 child.kill 只杀顶层，孙进程（bash -c 派生的 python/sort）变孤儿。
@@ -275,23 +304,23 @@ export class LocalSandboxBackend implements ISandboxBackend {
       };
 
       child.stdout?.on("data", (chunk: Buffer) => {
-        if (stdout.length + chunk.length > opts.maxOutputBytes) {
-          stdout += chunk.subarray(0, opts.maxOutputBytes - stdout.length);
+        const next = appendOutput(stdout, stdoutBytes, chunk);
+        stdout = next.text;
+        stdoutBytes = next.usedBytes;
+        if (next.exceeded) {
           truncated = true;
           killGroup();
-          return;
         }
-        stdout += chunk.toString("utf-8");
       });
 
       child.stderr?.on("data", (chunk: Buffer) => {
-        if (stderr.length + chunk.length > opts.maxOutputBytes) {
-          stderr += chunk.subarray(0, opts.maxOutputBytes - stderr.length);
+        const next = appendOutput(stderr, stderrBytes, chunk);
+        stderr = next.text;
+        stderrBytes = next.usedBytes;
+        if (next.exceeded) {
           truncated = true;
           killGroup();
-          return;
         }
-        stderr += chunk.toString("utf-8");
       });
 
       child.stdout?.on("error", (err: Error) => {

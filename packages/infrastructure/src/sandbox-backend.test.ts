@@ -132,6 +132,19 @@ describe("LocalSandboxBackend", () => {
     expect(result.error).toContain("truncated");
   });
 
+  it("maxOutputBytes 对 UTF-8 中文按字节截断且不产生 U+FFFD", async () => {
+    // 每字符 3 字节，100 字节上限最多容纳 33 个完整汉字
+    const result = await backend.execute(
+      ["node", "-e", "process.stdout.write('中'.repeat(1000))"],
+      { timeoutMs: 5000, workdir: os.tmpdir(), maxOutputBytes: 100 },
+    );
+
+    expect(Buffer.byteLength(result.stdout, "utf8")).toBeLessThanOrEqual(100);
+    expect(result.stdout).not.toContain("�");
+    expect(result.stdout).toBe("中".repeat(33));
+    expect(result.error).toContain("truncated");
+  });
+
   it("SandboxPolicy allowedPaths 越界拒绝", async () => {
     const policy: SandboxPolicy = {
       ...RESTRICTIVE_POLICY,

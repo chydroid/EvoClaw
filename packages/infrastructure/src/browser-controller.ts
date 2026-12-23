@@ -486,8 +486,12 @@ export class BrowserController {
         fetchOpts.body = new URLSearchParams(formData.fields).toString();
       }
 
+      // 用 URL 对象拼接 GET 查询参数，避免 action 已带 ?q=1 时产生 ?q=1?page=2
+      const submitUrl = new URL(url);
+      for (const [k, v] of Object.entries(formData.fields)) submitUrl.searchParams.set(k, String(v));
+
       let response = await fetch(
-        method === "post" ? url : `${url}?${new URLSearchParams(formData.fields).toString()}`,
+        method === "post" ? url : submitUrl.toString(),
         fetchOpts
       );
 

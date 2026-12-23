@@ -286,14 +286,102 @@ export class SandboxExecutor {
           module: { exports: {} },
           require: (id: unknown) => {
             const name = String(id);
-            if (name in safeModules) return safeModules[name];
+            if (name in safeModules) return contextProjectedModules[name];
             throw new Error(`require is not allowed in sandbox for "${name}"`);
           },
           __dirname: tmpDir,
           __filename: path.join(tmpDir, "sandbox.js"),
         };
 
-        const context = vm.createContext(sandbox);
+        // ★ 安全：vm 上下文绝不能共享宿主 realm 的内建构造器。
+        // 旧实现把宿主 Object/Array/JSON/Math/Date/Promise/Buffer 与宿主函数
+        // （setTimeout/require/console.log）直接塞进 sandbox，沙箱代码通过
+        // `setTimeout.constructor("return process")()` 等拿到宿主 Function 构造器，
+        // 实测可读宿主 process.pid/cwd/fs（完整逃逸）。
+        // 修法：只注入宿主函数/普通数据；所有内建构造器由 context 自身 realm 提供，
+        // 注入的函数包装成 context realm 函数（__proto__ 指向沙箱 Function.prototype），
+        // 并禁用 codeGeneration（Function/eval/Wasm）。这样沙箱内任意
+        // *.constructor("...") 用的是沙箱 Function 且被 codeGeneration 拒绝。
+        const concreteSandbox = sandbox as Record<string, unknown>;
+        // require 只返回 context realm 投影后的白名单模块，不能返回 safeModules 宿主本体。
+        const contextProjectedModules: Record<string, unknown> = {};
+        const context = vm.createContext(
+          {
+            console: {},
+            process: { env: {}, cwd: undefined },
+            module: { exports: {} },
+            exports: {},
+            __dirname: tmpDir,
+            __filename: path.join(tmpDir, "sandbox.js"),
+            ...safeModules,
+          },
+          {
+            codeGeneration: { strings: false, wasm: false },
+          }
+        );
+
+        // 在 context realm 中构造包装函数：其 __proto__ 是沙箱 Function.prototype，
+        // 宿主函数只存于闭包，沙箱无法通过 .constructor 触达宿主 realm。
+        const wrapHostFn = vm.runInContext(
+          "(fn) => function wrapped(...args) { return fn.apply(undefined, args); }",
+          context
+        ) as (fn: (...args: never[]) => unknown) => (...args: unknown[]) => unknown;
+        const wrapModuleFn = wrapHostFn;
+
+        const seen = new WeakMap<object, unknown>();
+        const toContextSafe = <T>(value: T): T => {
+          if (typeof value === "function") {
+            // 只信任 context realm 的 Function.prototype：其余（含宿主 Function.prototype、
+            // 其它 vm realm）一律用 context realm 包装，杜绝 .constructor 逃逸。
+            const contextFnProto = vm.runInContext("Function.prototype", context);
+            return (Object.getPrototypeOf(value as object) === contextFnProto
+              ? value
+              : wrapModuleFn(value as (...args: never[]) => unknown)) as T;
+          }
+          if (value === null || typeof value !== "object") return value;
+          if (seen.has(value as object)) return seen.get(value as object) as T;
+          if (ArrayBuffer.isView(value)) {
+            const ctorName = value.constructor.name;
+            const RealmCtor = vm.runInContext(ctorName, context) as new (src: unknown) => unknown;
+            const copy = new RealmCtor(value);
+            seen.set(value as object, copy);
+            return copy as T;
+          }
+          if (Array.isArray(value)) {
+            const arr = vm.runInContext("[]", context) as unknown[];
+            seen.set(value as object, arr);
+            for (const item of value) arr.push(toContextSafe(item));
+            return arr as T;
+          }
+          const obj = vm.runInContext("({})", context) as Record<string, unknown>;
+          seen.set(value as object, obj);
+          for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+            obj[k] = toContextSafe(v);
+          }
+          return obj as T;
+        };
+
+        // 只能通过 context 内的 globalThis 赋值（createContext 后宿主对象
+        // 与 context global 的代理不会自动同步新增属性），把投影结果写回全局。
+        const setGlobal = vm.runInContext(
+          "(k, v) => { globalThis[k] = v; }",
+          context
+        ) as (key: string, value: unknown) => void;
+
+        // 只投影白名单模块与宿主函数/纯数据；不注入宿主 realm 内建构造器
+        // （Object/Array/JSON/Math/Date/Promise/Buffer/Error/RegExp/...），
+        // 它们均由 context 自身 realm 提供，杜绝跨 realm 原型链逃逸。
+        for (const [key, value] of Object.entries(safeModules)) {
+          contextProjectedModules[key] = toContextSafe(value);
+        }
+        for (const [key, value] of Object.entries(concreteSandbox)) {
+          if (typeof value === "function" || (value !== null && typeof value === "object")) {
+            setGlobal(key, toContextSafe(value));
+          }
+        }
+        for (const [key, value] of Object.entries(contextProjectedModules)) {
+          setGlobal(key, value);
+        }
 
         // vitest 微 shim：候选测试代码由 LLM 生成且默认 `import {describe,it,expect} from "vitest"`。
         // 沙箱没有模块系统，把 import 语句剥掉并注入同形 shim，让测试逻辑真正跑起来；

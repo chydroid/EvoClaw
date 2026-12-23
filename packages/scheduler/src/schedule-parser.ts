@@ -29,6 +29,8 @@
  * 转成 createTask 的 cronExpression/runAt/repeatCount 既有原语，调度层触发机制零改动。
  */
 
+import { resolveZonedWallClockMs, zoneOffsetMs } from "./zone-offset";
+
 /** 解析成功结果的判别联合（kind 即「该往哪个既有原语走」）。 */
 export type ParsedNlSchedule =
   | { kind: "cron"; cronExpression: string; display: string }
@@ -298,30 +300,21 @@ export function naturalDayTimeToCron(rest: string): string | null {
 // ─── 时区感知（一次性定点：naive 墙上钟按任务时区读，纯 Intl 无三方依赖）──────
 const DEFAULT_SCHEDULER_TZ = "Asia/Shanghai";
 
-function zoneOffsetMsForZone(tz: string, probeUtc: number): number {
-  const dtf = new Intl.DateTimeFormat("en-US", {
-    timeZone: tz, hour12: false,
-    year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit",
-  });
-  const parts = dtf.formatToParts(new Date(probeUtc));
-  const get = (type: Intl.DateTimeFormatPartTypes): number =>
-    Number(parts.find((p) => p.type === type)?.value ?? 0);
-  const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour") % 24, get("minute"), get("second"));
-  return asUtc - probeUtc;
-}
-
 /** 任务时区（回落 EVOCLAW_TIMEZONE / Asia/Shanghai；非法名由调用方 catch）。 */
 function effectiveZone(timezone?: string): string {
   return timezone || process.env.EVOCLAW_TIMEZONE || DEFAULT_SCHEDULER_TZ;
 }
 
-/** 任务时区墙上钟 y/m/d + hour:minute → 绝对时刻 ms（同 resolveOneShotRunAtMs 语义）。 */
+/**
+ * 任务时区墙上钟 y/m/d + hour:minute → 绝对时刻 ms（同 resolveOneShotRunAtMs 语义）。
+ *
+ * 探针点必须是**墙上钟当 UTC**，不能是「当天 12:00 UTC」锚点——DST 切换日两者
+ * 取到的偏移段不同（12:00 锚点会落到切换后的偏移段），导致结果差 1 小时，
+ * 且与同函数内 ISO 写法、与调度层 resolveOneShotRunAtMs 三方不一致。
+ */
 function wallClockToMs(year: number, month: number, day: number, hour: number, minute: number, zone: string): number {
-  // 探测锚点取当天 12:00 UTC，避免 DST 边界取错偏移段
-  const anchor = Date.UTC(year, month - 1, day, 12, 0, 0);
   const naiveAsUtc = Date.UTC(year, month - 1, day, hour, minute, 0);
-  return naiveAsUtc - zoneOffsetMsForZone(zone, anchor);
+  return resolveZonedWallClockMs(naiveAsUtc, zone);
 }
 
 function delayDisplay(delayMs: number): string {
@@ -361,7 +354,7 @@ export function parseNlSchedule(input: string, nowMs: number, timezone?: string)
         return { ok: false, error: `Invalid timestamp "${original}" ${SCHED_INVALID_HINT}` };
       }
       try {
-        ms = naiveAsUtc - zoneOffsetMsForZone(effectiveZone(timezone), naiveAsUtc);
+        ms = naiveAsUtc - zoneOffsetMs(effectiveZone(timezone), naiveAsUtc);
       } catch {
         ms = Date.parse(normalized); // 时区名非法 → host 本地（与既有 runAt 回落同语义）
       }

@@ -71,6 +71,12 @@ export interface PromptDefinition {
 
 // ─── MCPProtocolHandler ──────────────────────────────────────────────────────
 
+/** 危险工具黑名单：禁止通过 MCP 暴露/调用（同步与 stream 两条路径共用，防漂移）。 */
+export const MCP_BLOCKED_TOOLS = new Set([
+  "shell_exec", "process_manage", "execute_code", "file_delete", "file_write",
+  "video",
+]);
+
 export class MCPProtocolHandler {
   private readonly serverName: string;
   private readonly serverVersion: string;
@@ -81,12 +87,6 @@ export class MCPProtocolHandler {
   private readonly promptProvider:
     | ((name: string, args: Record<string, string>) => Array<{ role: string; content: { type: string; text: string } }>)
     | null;
-
-  /** 危险工具黑名单：禁止通过 MCP 暴露/调用 */
-  private static readonly MCP_BLOCKED_TOOLS = new Set([
-    "shell_exec", "process_manage", "execute_code", "file_delete", "file_write",
-    "video",
-  ]);
 
   constructor(options: {
     serverName?: string;
@@ -161,14 +161,14 @@ export class MCPProtocolHandler {
       return [];
     }
     const tools = this.toolRegistry.listTools();
-    return tools.filter(t => !MCPProtocolHandler.MCP_BLOCKED_TOOLS.has(t.name));
+    return tools.filter(t => !MCP_BLOCKED_TOOLS.has(t.name));
   }
 
   async handleToolCall(
     name: string,
     args: Record<string, unknown>,
   ): Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean }> {
-    if (MCPProtocolHandler.MCP_BLOCKED_TOOLS.has(name)) {
+    if (MCP_BLOCKED_TOOLS.has(name)) {
       return {
         content: [
           { type: "text", text: `Tool "${name}" is blocked over MCP for security` },

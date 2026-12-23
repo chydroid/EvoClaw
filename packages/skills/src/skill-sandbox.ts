@@ -6,7 +6,7 @@ import {
   type SkillExecutionResult,
   type SandboxPolicy,
 } from "@evoclaw/core";
-import { Script, createContext } from "vm";
+import { Script, createContext, runInContext, type Context } from "node:vm";
 import { spawn } from "child_process";
 import * as path from "path";
 import * as fs from "fs";
@@ -637,8 +637,85 @@ export class SkillSandbox {
     policy: SandboxPolicy
   ): Promise<unknown> {
     const code = SkillSandbox.preprocessCode(rawCode);
-    const sandbox = this.createSandboxContext(skill, params, policy);
-    const context = createContext(sandbox);
+    // ★ 安全：vm 上下文绝不能共享宿主 realm 的内建构造器。
+    // 旧实现把宿主 Object/Array/JSON/Math/Date/Promise/Buffer 与宿主函数
+    // （require/console.log）直接塞进 sandbox，恶意脚本可通过
+    // `require.constructor("return process")()` 拿到宿主 Function 构造器
+    // 并完整逃逸（实测可读宿主 process/fs）。
+    // 修法：先只创建空 context，再把宿主对象/函数递归投影进 context realm
+    // （包装函数 __proto__ 指向沙箱 Function.prototype），内建构造器由 context
+    // 自身提供，并禁用 codeGeneration（Function/eval/Wasm）。
+    const context = createContext({}, { codeGeneration: { strings: false, wasm: false } });
+    // 语义级禁用 eval：codeGeneration 选项只阻止字符串代码编译，但 typeof eval
+    // 仍为 "function"，与既有沙箱集成测试契约（hasEval===false）不符。
+    runInContext(
+      "Object.defineProperty(globalThis, 'eval', { value: undefined, writable: false, configurable: false });",
+      context
+    );
+    const sandbox = this.createSandboxContext(skill, params, policy, context);
+    const wrapHostFn = runInContext(
+      "(fn) => function wrapped(...args) { return fn.apply(undefined, args); }",
+      context
+    ) as (fn: (...args: never[]) => unknown) => (...args: unknown[]) => unknown;
+    const setGlobal = runInContext(
+      "(k, v) => { globalThis[k] = v; }",
+      context
+    ) as (key: string, value: unknown) => void;
+    const contextFnProto = runInContext("Function.prototype", context);
+    const seen = new WeakMap<object, unknown>();
+    const toContextSafe = <T>(value: T): T => {
+      // 以 context realm 的 Function.prototype 为准；任何其它 realm 的函数
+      // （包括宿主 assert.ok/path.join 这类带宿主属性的函数）都包装一层。
+      if (typeof value === "function") {
+        // 只信任 contextFnProto，其余一律强制包一层（不用 === Function.prototype 判断，
+        // 因 vitest 等宿主环境的 Function.prototype 与 Node 默认 realm 可能不同）。
+        return (Object.getPrototypeOf(value as object) === contextFnProto
+          ? value
+          : wrapHostFn(value as (...args: never[]) => unknown)) as T;
+      }
+      if (value === null || typeof value !== "object") return value;
+      if (seen.has(value as object)) return seen.get(value as object) as T;
+      if (ArrayBuffer.isView(value)) {
+        const ctorName = value.constructor.name;
+        const RealmCtor = runInContext(ctorName, context) as new (src: unknown) => unknown;
+        const copy = new RealmCtor(value);
+        seen.set(value as object, copy);
+        return copy as T;
+      }
+      if (Array.isArray(value)) {
+        const arr = runInContext("[]", context) as unknown[];
+        seen.set(value as object, arr);
+        for (const item of value) arr.push(toContextSafe(item));
+        return arr as T;
+      }
+      const obj = runInContext("({})", context) as Record<string, unknown>;
+      seen.set(value as object, obj);
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        obj[k] = toContextSafe(v);
+      }
+      return obj as T;
+    };
+    // require 返回投影后的白名单模块，不能返回宿主模块本体（否则
+    // require('assert').ok.constructor 仍可逃逸）。
+    const projectedSafeBuiltins: Record<string, unknown> = {};
+    const safeRequire = sandbox.require as (id: string) => unknown;
+    const projectedRequire = toContextSafe((id: string): unknown => {
+      const mod = safeRequire(id);
+      const cacheKey = `builtin:${id}`;
+      if (!projectedSafeBuiltins[cacheKey]) {
+        projectedSafeBuiltins[cacheKey] = toContextSafe(mod);
+      }
+      return projectedSafeBuiltins[cacheKey];
+    });
+    for (const [key, value] of Object.entries(sandbox)) {
+      if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+        if (value !== undefined) setGlobal(key, value);
+      } else if (key === "require") {
+        setGlobal("require", projectedRequire);
+      } else {
+        setGlobal(key, toContextSafe(value));
+      }
+    }
 
     const wrappedCode = this.wrapCode(code, policy);
 
@@ -714,7 +791,8 @@ export class SkillSandbox {
   private createSandboxContext(
     skill: Skill,
     params: Record<string, unknown>,
-    policy: SandboxPolicy
+    policy: SandboxPolicy,
+    context: Context
   ): Record<string, unknown> {
     const sandbox: Record<string, unknown> = {
       _result: undefined,
@@ -726,28 +804,30 @@ export class SkillSandbox {
 
       console: this.createSandboxConsole(),
 
-      JSON: {
-        parse: JSON.parse.bind(JSON),
-        stringify: JSON.stringify.bind(JSON),
-      },
-
-      Math,
-      Date,
-      parseInt,
-      parseFloat,
-      isNaN,
-      isFinite,
-      String,
-      Number,
-      Boolean,
-      Array,
-      Object,
-      Map,
-      Set,
-      RegExp,
-      Error,
-      Promise,
-      Buffer,
+      // 内建构造器与内建函数一律取自 context realm，禁止跨 realm 注入宿主 Function 构造器。
+      JSON: runInContext("JSON", context),
+      Math: runInContext("Math", context),
+      Date: runInContext("Date", context),
+      parseInt: runInContext("parseInt", context),
+      parseFloat: runInContext("parseFloat", context),
+      isNaN: runInContext("isNaN", context),
+      isFinite: runInContext("isFinite", context),
+      String: runInContext("String", context),
+      Number: runInContext("Number", context),
+      Boolean: runInContext("Boolean", context),
+      Array: runInContext("Array", context),
+      Object: runInContext("Object", context),
+      Map: runInContext("Map", context),
+      Set: runInContext("Set", context),
+      RegExp: runInContext("RegExp", context),
+      Error: runInContext("Error", context),
+      Promise: runInContext("Promise", context),
+      Function: runInContext("Function", context),
+      // 兼容技能脚本常用的 Buffer：投影为 context realm 的 Uint8Array 外观，
+      // 不直接注入宿主 Buffer 构造器（否则 .constructor 可逃逸），
+      // 同时保留 from/alloc/allocUnsafe/byteLength/concat/isBuffer 与
+      // toString("base64"/"hex"/"utf8") 等常用能力。
+      Buffer: this.createSandboxBufferFacade(context),
 
       setTimeout: undefined,
       setInterval: undefined,
@@ -770,7 +850,6 @@ export class SkillSandbox {
       WebSocket: undefined,
 
       eval: undefined,
-      Function: undefined,
     };
 
     if (policy.allowNetwork && (policy.allowedHosts || []).length > 0) {
@@ -796,6 +875,99 @@ export class SkillSandbox {
    * 这里白名单仅放行纯计算内置模块；fs / child_process / os / module /
    * worker_threads / http 等可触达宿主文件系统、子进程、模块系统的一律拒绝。
    */
+  /**
+   * 沙箱 Buffer 兼容外观：返回 context realm 的 Uint8Array，并挂上 base64/hex 等编码方法。
+   * 所有宿主数据先经 Uint8Array 复制进 context realm，宿主构造器/函数不会泄漏进沙箱。
+   */
+  private createSandboxBufferFacade(context: Context): Record<string, unknown> {
+    const setGlobal = runInContext(
+      "(k, v) => { globalThis[k] = v; }",
+      context
+    ) as (key: string, value: unknown) => void;
+    const wrapHostFn = runInContext(
+      "(fn) => function wrapped(...args) { return fn.apply(undefined, args); }",
+      context
+    ) as (fn: (...args: never[]) => unknown) => (...args: unknown[]) => unknown;
+    const contextFnProto = runInContext("Function.prototype", context);
+    const contextObjProto = runInContext("Object.prototype", context);
+    const toContextSafe = <T>(value: T): T => {
+      if (typeof value === "function") {
+        return (Object.getPrototypeOf(value as object) === contextFnProto
+          ? value
+          : wrapHostFn(value as (...args: never[]) => unknown)) as T;
+      }
+      if (value === null || typeof value !== "object") return value;
+      if (Object.getPrototypeOf(value as object) === contextObjProto) return value as T;
+      if (ArrayBuffer.isView(value)) {
+        const RealmCtor = runInContext("Uint8Array", context) as new (src: unknown) => unknown;
+        const copy = new RealmCtor(value);
+        setGlobal("__bufferFacadeValue", copy);
+        return runInContext("__bufferFacadeValue", context) as T;
+      }
+      if (Array.isArray(value)) return value.map((item) => toContextSafe(item)) as T;
+      const obj = runInContext("({})", context) as Record<string, unknown>;
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        obj[k] = toContextSafe(v);
+      }
+      return obj as T;
+    };
+    const enc = (bytes: Uint8Array, encoding = "utf8"): string => {
+      const e = String(encoding).toLowerCase();
+      if (e === "base64" || e === "base64url") {
+        const b64 = Buffer.from(bytes).toString("base64");
+        return e === "base64url" ? b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") : b64;
+      }
+      return Buffer.from(bytes).toString(e === "hex" ? "hex" : "utf8");
+    };
+    const toBytes = (input: unknown, encoding?: string): Uint8Array => {
+      if (typeof input === "string") {
+        return new Uint8Array(Buffer.from(input, encoding === "latin1" ? "latin1" : "utf8"));
+      }
+      if (ArrayBuffer.isView(input)) {
+        return new Uint8Array(Buffer.from(input.buffer, input.byteOffset, input.byteLength));
+      }
+      if (input instanceof ArrayBuffer) return new Uint8Array(input);
+      if (Array.isArray(input)) return new Uint8Array(input.map((n) => Number(n) & 0xff));
+      return new Uint8Array(Buffer.from(String(input)));
+    };
+    const decorate = (bytes: Uint8Array): unknown => {
+      const view = toContextSafe(bytes) as unknown as Record<string, unknown>;
+      const indexOf = toContextSafe((needle: unknown) =>
+        Buffer.from(bytes).indexOf(Buffer.from(toBytes(needle)))
+      ) as (needle: unknown) => number;
+      view.toString = toContextSafe((encoding?: string) => enc(bytes, encoding));
+      view.toJSON = toContextSafe(() => ({ type: "Buffer", data: Array.from(bytes) }));
+      view.equals = toContextSafe((other: unknown) => {
+        const b = other instanceof Uint8Array ? other : toBytes(other);
+        return Buffer.from(bytes).equals(Buffer.from(b));
+      });
+      view.indexOf = indexOf;
+      view.includes = toContextSafe((needle: unknown) => indexOf(needle) >= 0);
+      view.subarray = toContextSafe((start?: number, end?: number) => decorate(bytes.subarray(start, end)));
+      view.slice = toContextSafe((start?: number, end?: number) => decorate(bytes.slice(start, end)));
+      return view;
+    };
+    const facade: Record<string, unknown> = {
+      from: toContextSafe((input: unknown, encoding?: string) => decorate(toBytes(input, encoding))),
+      alloc: toContextSafe((size: number, fill?: unknown) => {
+        const bytes = Buffer.alloc(Math.max(0, Number(size) || 0));
+        if (fill !== undefined) bytes.fill(typeof fill === "string" ? toBytes(fill)[0] : Number(fill) || 0);
+        return decorate(bytes);
+      }),
+      allocUnsafe: toContextSafe((size: number) => decorate(Buffer.allocUnsafe(Math.max(0, Number(size) || 0)))),
+      byteLength: toContextSafe((input: unknown, encoding?: string) =>
+        typeof input === "string" ? Buffer.byteLength(input, encoding === "latin1" ? "latin1" : "utf8") : toBytes(input).byteLength
+      ),
+      isBuffer: toContextSafe((value: unknown) => value instanceof Uint8Array),
+      isEncoding: toContextSafe((encoding: string) => Buffer.isEncoding(String(encoding))),
+      concat: toContextSafe((list: unknown[], totalLength?: number) => {
+        const parts = (Array.isArray(list) ? list : []).map((item) => Buffer.from(toBytes(item)));
+        return decorate(totalLength === undefined ? Buffer.concat(parts) : Buffer.concat(parts, totalLength));
+      }),
+    };
+    return Object.assign(runInContext("({})", context) as Record<string, unknown>, facade);
+  }
+
   private createSafeRequire(): (id: string) => unknown {
     const SAFE_BUILTINS = new Set([
       "assert", "buffer", "crypto", "events", "stream", "string_decoder",

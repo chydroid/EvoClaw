@@ -14,6 +14,7 @@ import type { SchedulerExecutionStore } from "./execution-log-store";
 import { CredentialGuard } from "./credential-guard";
 import { sanitizePersistedError } from "./sanitize-persisted-error";
 import { isValidIanaTimezone } from "./cron-protocol-conformance";
+import { resolveZonedWallClockMs } from "./zone-offset";
 import {
   resolveGraceMs,
   resolveCatchUp,
@@ -125,26 +126,6 @@ const PENDING_SLOT_TTL_MS = 300_000;
 // 一次性任务 naive 墙上钟戳按任务固定时区读；带偏移（Z / ±HH:MM）戳为绝对时刻不受影响。
 const DEFAULT_SCHEDULER_TZ = "Asia/Shanghai";
 
-/** IANA 时区在 probeUtc 时刻相对 UTC 的偏移（ms，东为正）。纯 Intl，无三方依赖。 */
-function zoneOffsetMs(tz: string, probeUtc: number): number {
-  const dtf = new Intl.DateTimeFormat("en-US", {
-    timeZone: tz,
-    hour12: false,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-  const parts = dtf.formatToParts(new Date(probeUtc));
-  const get = (type: Intl.DateTimeFormatPartTypes): number =>
-    Number(parts.find((p) => p.type === type)?.value ?? 0);
-  // en-US hour12:false 个别 ICU 构建午夜回 "24"，% 24 归零
-  const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour") % 24, get("minute"), get("second"));
-  return asUtc - probeUtc;
-}
-
 /**
  * R23A：解析一次性任务 runAt（治本 naive 戳按 host 本地时区误读）。
  * - 带偏移 / Z（绝对时刻，如 2026-12-04T18:30:00Z）：直接 parse，时区不介入。
@@ -175,7 +156,7 @@ export function resolveOneShotRunAtMs(runAt: string, zone?: string): number {
     // 两个 DST corner（每年各 1h 窗口）取标准语义：
     //   不存在墙上钟（gap）→ 按后段偏移平移（= Java/Python ZonedDateTime gap-shift）
     //   歧义墙上钟（fall-back 两次出现）→ 取较早一次（fold=0）
-    return naiveAsUtc - zoneOffsetMs(tz, naiveAsUtc);
+    return resolveZonedWallClockMs(naiveAsUtc, tz);
   } catch {
     return Date.parse(trimmed);
   }

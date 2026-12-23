@@ -596,10 +596,12 @@ async modifyFile(relativePath: string, content: string): Promise<{ path: string;
       throw new Error(`Access denied: path outside base directory`);
     }
 
-    // 防符号链接逃逸：realpath 解析后再次校验
+    // 防符号链接逃逸：realpath 解析后再次校验（basePath 自身也可能是 symlink，
+    // 如 macOS 的 /var → /private/var，故需以 realpath(basePath) 为基准）。
+    const realBase = await fsSync.promises.realpath(normalizedBase);
     try {
       const real = await fsSync.promises.realpath(normalizedFull);
-      if (!real.startsWith(normalizedBase + path.sep) && real !== normalizedBase) {
+      if (!real.startsWith(realBase + path.sep) && real !== realBase) {
         throw new Error(`Access denied: symlink escapes base directory`);
       }
     } catch (err: unknown) {
@@ -609,7 +611,7 @@ async modifyFile(relativePath: string, content: string): Promise<{ path: string;
         try {
           const parentDir = path.dirname(normalizedFull);
           const realParent = await fsSync.promises.realpath(parentDir);
-          if (!realParent.startsWith(normalizedBase + path.sep) && realParent !== normalizedBase) {
+          if (!realParent.startsWith(realBase + path.sep) && realParent !== realBase) {
             throw new Error(`Access denied: parent symlink escapes base directory`);
           }
         } catch (parentErr: unknown) {

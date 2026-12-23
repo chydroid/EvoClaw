@@ -70,8 +70,20 @@ export class AuthProvider {
       return next();
     }
 
+    // ── 外部平台回调 / 入站 webhook：由各端点自身的签名或 token 校验把关 ──
+    // 这些请求来自第三方服务器，不带 EvoClaw 的 cookie/JWT；全局认证会先
+    // 返回 401，使签名校验根本没机会执行（WhatsApp/DingTalk 纯 webhook 入站
+    // 通道永久失联，/hooks/* 全部不可用）。只豁免精确 webhook 路径与 /hooks/
+    // 前缀，管理端点 /api/webhooks 仍走正常鉴权。
+    if (/^\/api\/channels\/[^/]+\/webhook$/.test(req.path) || req.path === "/hooks" || req.path.startsWith("/hooks/")) {
+      return next();
+    }
+
     // ── Public path prefixes (read-only, non-sensitive) ──
-    const publicPrefixes = [
+    // 注意：以下前缀只允许安全读方法；PUT/POST/DELETE 等状态变更必须鉴权。
+    // 此前 /api/config/llm 的 PUT 未认证即可写入 providers 与 apiKey 到 .env，
+    // 属未授权配置篡改 + 密钥注入。WebUI 同源请求自动携带 cookie，无回归。
+    const publicReadPrefixes = [
       "/api/config/llm",      // LLM config needed for UI bootstrap
       "/api/config/avatars",  // Avatar config needed for UI
       // ★ 2026-12-21 审计修复 G1：/api/config/channels 已移出免鉴权白名单。
@@ -91,7 +103,8 @@ export class AuthProvider {
       // 状态变更操作）必须认证，否则未认证攻击者可安装恶意技能实现 RCE。
     ];
 
-    if (publicPrefixes.some(p => req.path === p || req.path.startsWith(p + "/"))) {
+    if (["GET", "HEAD"].includes(req.method) &&
+        publicReadPrefixes.some(p => req.path === p || req.path.startsWith(p + "/"))) {
       return next();
     }
 

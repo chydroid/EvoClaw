@@ -481,8 +481,11 @@ export async function killProcessTree(
         if (c !== pid && (await alive(c))) sendSignal(c, "SIGKILL");
       }
     } else {
-      // force：直接 SIGKILL（先快照已知后代再一并信号）
-      sendSignal(pid, "SIGKILL");
+      // force：先快照已知后代再一并 SIGKILL；
+      // 不能杀完父进程才扫描 /proc，否则父死后子进程已 reparent，快照为空。
+      for (const c of seen) {
+        if (c !== pid && (await alive(c))) sendSignal(c, "SIGKILL");
+      }
       if (options.recursive !== false) {
         for (const c of await getChildPidsPosix(pid)) {
           if (!seen.has(c)) {
@@ -491,6 +494,7 @@ export async function killProcessTree(
           }
         }
       }
+      sendSignal(pid, "SIGKILL");
     }
 
     // 4) 幸存者复查（Hermes _post_kill_survivors 语义）：

@@ -2485,7 +2485,7 @@ export class AgentModelExecutor {
     // Register a fresh abort controller for this session so callers can
     // invoke abortSession(sessionId) at any time to cancel in-flight LLM
     // fetches and stop the tryCallLLM loop at the next round boundary.
-    this.registerSessionAbortController(sessionId);
+    const controller = this.registerSessionAbortController(sessionId);
 
     try {
     // P1-1 Bot Mode：注册当前会话的 agentId，供 getLLMCallerDeps 按 agent 过滤 skills prompt
@@ -3951,9 +3951,11 @@ export class AgentModelExecutor {
       this._currentTraceIds.delete(sessionId);
       // 清除会话级上下文引擎结果，避免跨会话泄漏
       this._contextEngineResults.delete(sessionId);
-      // Clean up the per-session abort controller so a subsequent chat() in
-      // the same session starts with a fresh (non-aborted) signal.
-      this.clearSessionAbortController(sessionId);
+      // 仅当登记的仍是本轮 controller 时才清除：重叠 chat()（客户端重发 /
+      // cancel 后立刻新发 / durable resume 与旧 turn 收尾重叠）会让旧 turn 的
+      // finally 无条件 delete 掉新 turn 的 controller，使新 turn 不可取消、
+      // isSessionBusy() 误报空闲、round-boundary 中止检查失效。
+      this.clearSessionAbortController(sessionId, controller);
     }
   }
 
@@ -5141,9 +5143,11 @@ export class AgentModelExecutor {
     return controller;
   }
 
-  /** Clear abort controller after chat completes (called from chatInner). */
-  private clearSessionAbortController(sessionId: string): void {
-    this.sessionAbortControllers.delete(sessionId);
+  /** Clear abort controller after chat completes, only if it still belongs to this turn. */
+  private clearSessionAbortController(sessionId: string, controller: AbortController): void {
+    if (this.sessionAbortControllers.get(sessionId) === controller) {
+      this.sessionAbortControllers.delete(sessionId);
+    }
   }
 
   // ── 超长任务：可持久化、可恢复的执行 ───────────────────────────────────────

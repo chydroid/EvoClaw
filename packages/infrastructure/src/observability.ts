@@ -530,7 +530,11 @@ export class Observability {
   private labelString(labels: MetricLabel[]): string {
     if (labels.length === 0) return "";
     const sorted = [...labels].sort((a, b) => a.key.localeCompare(b.key));
-    return "{" + sorted.map((l) => `${l.key}="${l.value.replace(/"/g, '\\"')}"`).join(",") + "}";
+    // Prometheus 文本格式：反斜杠、换行、双引号均需转义，
+    // 否则含 \n 的标签值可注入伪造指标行（如伪造 health=up）。
+    const escapeLabel = (s: string) =>
+      s.replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/"/g, '\\"');
+    return "{" + sorted.map((l) => `${escapeLabel(l.key)}="${escapeLabel(l.value)}"`).join(",") + "}";
   }
 
   private parseLabelKey(key: string): MetricLabel[] {

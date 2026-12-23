@@ -51,6 +51,36 @@ describe("SessionManager", () => {
       expect(session.sessionId).toBe("my-custom-id");
     });
 
+    it("拒绝 agentId 路径穿越（含未给 sessionId 形态），不在 sessionsDir 外建目录", () => {
+      const outside = path.join(config.sessionsDir, "..", "pwned-agent");
+      expect(() => sm.createSession("../../pwned-agent")).toThrow(/路径逃逸/);
+      expect(fs.existsSync(outside)).toBe(false);
+    });
+
+    it("同一 sessionId 跨 agent 不串味：B 的回合不写进 A 的元数据", () => {
+      const a = sm.createSession("agent-1", { sessionId: "shared-id" });
+      const b = sm.createSession("agent-2", { sessionId: "shared-id" });
+      expect(a.agentId).toBe("agent-1");
+      expect(b.agentId).toBe("agent-2");
+
+      sm.appendTurn("agent-2", "shared-id", {
+        turnIndex: 0,
+        role: "user",
+        content: "only B",
+        timestamp: new Date().toISOString(),
+      });
+
+      const metaA = sm.loadSessionMeta("agent-1", "shared-id")!;
+      const metaB = sm.loadSessionMeta("agent-2", "shared-id")!;
+      expect(metaA.agentId).toBe("agent-1");
+      expect(metaB.agentId).toBe("agent-2");
+      expect(metaA.turnCount).toBe(0);
+      expect(metaB.turnCount).toBe(1);
+      // 元数据写入必须落在各自 agent 的目录
+      expect(fs.existsSync(path.join(config.sessionsDir, "agent-1", "shared-id", "session.json"))).toBe(true);
+      expect(fs.existsSync(path.join(config.sessionsDir, "agent-2", "shared-id", "session.json"))).toBe(true);
+    });
+
     it("should create session with predecessor", () => {
       const session = sm.createSession("agent-1", { predecessorSessionId: "old-session" });
       expect(session.predecessorSessionId).toBe("old-session");

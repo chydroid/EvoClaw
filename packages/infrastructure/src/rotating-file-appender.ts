@@ -111,9 +111,22 @@ export class RotatingFileAppender {
       this.state.rotateFailureTime !== null &&
       Date.now() - this.state.rotateFailureTime < ROTATE_FAILURE_COOLDOWN_MS;
     if (!inCooldown && this.state.currentSize + byteLength > this.config.maxFileSize) {
-      this.rotate();
+      if (this.config.sync) {
+        this.rotate();
+      } else {
+        // 异步滚动需等待旧流 finish 才能 rename；触发滚动的本行也必须进 pendingBuffer，
+        // 否则会被写进已 end() 的旧流或提前进入待重命名的文件，造成顺序错乱/丢行。
+        this.state.pendingBuffer.push(line);
+        this.rotate();
+        return;
+      }
     }
 
+    this.writeLine(line, byteLength);
+  }
+
+  /** 将一行写入当前文件（调用前需确保当前未在滚动）。 */
+  private writeLine(line: string, byteLength: number): void {
     if (this.config.sync) {
       try {
         fs.appendFileSync(this.config.filePath, line, { encoding: "utf8" });
@@ -147,6 +160,37 @@ export class RotatingFileAppender {
   rotate(): void {
     if (this.state.rotating) return;
     this.state.rotating = true;
+    if (!this.config.sync && this.state.stream) {
+      // 异步流 end() 只是把剩余缓冲排入队列，finish 才代表数据真正落盘；
+      // 若立刻 rename，窗口中仍可能写入旧 inode，造成日志丢失或顺序错乱。
+      // 注意：end 回调触发时 this.state.rotating 仍为 true，因此要把待写入内容
+      // 分组逐个 writeLine 而不是递归调用 append（递归 append 会互相抢 streaming 顺序）。
+      const stream = this.state.stream;
+      this.state.stream = null;
+      stream.end(() => {
+        try {
+          this.performRotate();
+        } finally {
+          this.state.rotating = false;
+        }
+        const buffered = this.state.pendingBuffer;
+        this.state.pendingBuffer = [];
+        // 按同步文件写入语义逐个回放：每行都按当前容量判断是否需要滚动，
+        // 这样 2000 行突发写入也能与逐行同步写入得到相同的滚动结果。
+        for (const line of buffered) {
+          this.append(line);
+        }
+      });
+      return;
+    }
+    try {
+      this.performRotate();
+    } finally {
+      this.state.rotating = false;
+    }
+  }
+
+  private performRotate(): void {
     try {
       // 关闭当前流
       if (this.state.stream) {
@@ -200,17 +244,8 @@ export class RotatingFileAppender {
       // 重新打开流
       this.state.currentSize = 0;
       this.openStream();
-    } finally {
-      this.state.rotating = false;
-    }
-    // 滚动完成后写入缓存的日志（此时 rotating=false，append 可正常写入；
-    // 若缓存内容再次触发滚动，rotate() 会串行处理，无重入风险）
-    if (this.state.pendingBuffer.length > 0) {
-      const buffered = this.state.pendingBuffer;
-      this.state.pendingBuffer = [];
-      for (const line of buffered) {
-        this.append(line);
-      }
+    } catch {
+      // performRotate 内部已逐项捕获并上报，这里仅保留结构完整性
     }
   }
 

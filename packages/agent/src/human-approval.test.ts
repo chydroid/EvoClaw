@@ -77,6 +77,46 @@ describe("HumanApprovalManager — HITL 非阻塞审批登记", () => {
     expect(manager.requiresApproval("file_delete", { path: "/tmp/b.txt" })).toBe(true);
   });
 
+  it("修改参数批准：信任只锚定修改后的参数，原始危险参数仍须审批", () => {
+    setActiveSecurityLevel("normal");
+    manager = new HumanApprovalManager();
+    const originalArgs = { command: "rm -rf /tmp/important" };
+    const modifiedArgs = { command: "echo safe" };
+    const pending = makePending({
+      toolName: "file_delete",
+      toolArgs: originalArgs,
+      riskLevel: "critical",
+    });
+    manager.registerPendingApproval(pending);
+
+    expect(manager.approve(pending.id, "tester", false, modifiedArgs)).toBe(true);
+    expect(manager.getApproval(pending.id)?.status).toBe("modified");
+    expect(manager.getApproval(pending.id)?.modifiedArgs).toEqual(modifiedArgs);
+    // 模型原样重发危险命令不得借「修改后的批准」免审
+    expect(manager.requiresApproval("file_delete", originalArgs)).toBe(true);
+    // 经批准的安全参数放行
+    expect(manager.requiresApproval("file_delete", modifiedArgs)).toBe(false);
+  });
+
+  it("修改参数 + trustFuture=true：仅永久信任修改后的参数，原参数不继承", () => {
+    setActiveSecurityLevel("normal");
+    manager = new HumanApprovalManager();
+    const originalArgs = { command: "rm -rf /tmp/important" };
+    const modifiedArgs = { command: "echo safe" };
+    const pending = makePending({
+      toolName: "file_delete",
+      toolArgs: originalArgs,
+      riskLevel: "critical",
+    });
+    manager.registerPendingApproval(pending);
+
+    expect(manager.approve(pending.id, "tester", true, modifiedArgs)).toBe(true);
+    expect(manager.requiresApproval("file_delete", originalArgs)).toBe(true);
+    expect(manager.requiresApproval("file_delete", modifiedArgs)).toBe(false);
+    expect(manager.getTrustRules().filter((r) => r.toolName === "file_delete"))
+      .toEqual([expect.objectContaining({ argsHash: stableHash(modifiedArgs), expiresAt: 0 })]);
+  });
+
   it("trustFuture=true 时登记永久工具级信任", () => {
     setActiveSecurityLevel("normal");
     manager = new HumanApprovalManager();

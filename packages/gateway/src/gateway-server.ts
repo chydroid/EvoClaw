@@ -24,6 +24,7 @@ import { ProtocolHandler } from "./ws-protocol";
 import { WSServerTransport } from "./ws-server-transport";
 import type { ChannelManager } from "./channel-manager";
 import { VoiceService } from "./voice/voice-service";
+import { MCP_BLOCKED_TOOLS } from "./mcp-protocol-handler";
 
 export interface GatewayConfig {
   port: number;
@@ -1385,6 +1386,21 @@ export class GatewayServer {
           toolName,
           timestamp: Date.now(),
         });
+
+        // 安全：MCP 黑名单必须与同步路径共用同一集合——stream 是默认 MCP
+        // 工具调用路径，此前绕过 MCPProtocolHandler 直接调 handler，使
+        // shell_exec / execute_code / file_write 等危险工具在 MCP 通道全网放行。
+        // 模块级 import 的静态集合，两条路径共用且不受 SSR 下 require 波动影响。
+        if (MCP_BLOCKED_TOOLS.has(toolName)) {
+          sendEvent("tool_error", {
+            callId,
+            error: `Tool "${toolName}" is blocked over MCP for security`,
+            timestamp: Date.now(),
+          });
+          sendEvent("done", { callId, success: false, durationMs: Date.now() - startTime });
+          res.end();
+          return;
+        }
 
         // 通过 registry 直接查找工具（独立于 MCPProtocolHandler）
         const executor = this.registry.resolveService<any>("agentModelExecutor");

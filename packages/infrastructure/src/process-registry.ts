@@ -468,7 +468,9 @@ export class ProcessRegistry {
 
     // 进程树终止 + 幸存者验证（grace 上限 2s；无真实 pid 时跳过复查）。
     // killOpts 透传（测试注入 isAlive stub / 缩短 settle）。
-    const pid = session.process.pid ?? session.pid;
+    // 已确认进程退出（ESRCH/ENOENT）时不再 killProcessTree：
+    // PID 可能已被系统复用，对已退出会话执行整树击杀会误杀无关进程。
+    const pid = alreadyExited ? undefined : session.process.pid ?? session.pid;
     if (pid) {
       const tree = await killProcessTree(pid, {
         gracePeriodMs: killOpts?.gracePeriodMs ?? 2000,
