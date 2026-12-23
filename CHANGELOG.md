@@ -2,6 +2,33 @@
 
 本文件是 EvoClaw **唯一**的版本变更记录。
 
+## [0.93.5] - 2026-12-22
+
+**全面审计修复：沙箱跨 realm 逃逸 / 未授权配置篡改与 webhook 阻断 / 审批信任升级 / 异步日志滚动 / DST 时区口径**
+
+### 根因
+
+本轮 8 路分域审计逐条独立取证，只修已确认的缺陷，不修疑似。核心根因分族：
+
+- **vm 沙箱跨 realm 逃逸**：`SkillSandbox` 与 `SandboxExecutor` 把宿主 realm 的内建构造器/函数（含 `Object/JSON/Error/Buffer/require/console.log`）直接注入 vm context，恶意脚本借 `require.constructor("return process")()` 等向量拿到宿主 `Function` 构造器并完整逃逸。
+- **网关鉴权与 MCP 封禁缺口**：全局 auth 把 `/api/channels/*/webhook`、`/hooks/*` 第三方回调一并 401，签名校验永不可达；公共前缀不区分 HTTP 方法，未认证 `PUT /api/config/llm` 可写入 providers 与 apiKey；`/api/mcp/stream` 未复用同步 `/api/mcp` 的危险工具封禁集，绕过审批执行 `shell_exec`/`file_write`。
+- **审批信任升级**：`approve(modifiedArgs)` 用原始危险参数而非用户修改后的参数生成信任规则，篡改后勾选「信任后续」反而放行原危险调用。
+- **异步滚动与进程树**：`RotatingFileAppender` 异步 `stream.end()` 后立刻 `renameSync`，未等 `finish`，且触发滚动的本行未进 `pendingBuffer`；`force` 模式先杀父进程再扫 `/proc`，子进程 reparent 后快照为空。
+- **时区与路径安全**：DST 切换日「当天 12:00 UTC」锚点与「墙上钟当 UTC」探针取到不同偏移段，CJK 相对日词与 ISO 写法最多差 1 小时；新建会话路径穿越校验被 `if (exists)` 包裹，`sessionCache` 仅以 sessionId 为键造成跨 agent 串味。
+
+### 改动
+
+- **沙箱治本**：context-realm 全量投影 + `codeGeneration:{strings:false,wasm:false}` + 语义级禁 `eval`；`SkillSandbox` 补 context-realm `Buffer` 兼容外观（保留 base64/hex/utf8 与 `from/alloc/byteLength/concat`，不泄漏宿主构造器），既有技能与集成测试全恢复。新增 39 条逃逸向量回归（evolution 25 + skills 20，含 6 条 Buffer 逃逸）。
+- **网关/安全**：webhook 精确豁免 + 公共前缀限 GET/HEAD + MCP 同步/流式共享 `MCP_BLOCKED_TOOLS` + `ToolPolicyManager` 分类 deny 前置到通配之前；同步更新 `gateway-server.test.ts` 两处 avatars PUT 加 Bearer token。
+- **会话/执行**：`approve(modifiedArgs)` 信任规则基于 `approvedArgs`；重叠 `chat()` 的 abort controller 按实例身份清理；`createSession` 无条件校验 agentId，`sessionCache` 改 `agentId::sessionId` 复合键；`zone-offset.ts` 统一 DST 偏移求值。
+- **基础设施**：异步滚动等 `finish` 后 rename 并按序回放缓存；force 击杀先快照后代；UTF-8 字节精确截断；symlink base realpath 比较；Prometheus 标签转义；GET 表单查询参数用 URL 拼接；已退出进程不再 kill 防 PID 复用误杀；SSRF 校验前置到标签页创建前。
+
+### 验证
+
+- `pnpm build → pnpm typecheck → pnpm test` 全绿：**9719 passed / 14 skipped（563 文件）**，0 失败、0 unhandled error；改动文件 `npx eslint` 0 errors（47 warnings 均为既有）。
+- 新增回归：DST 切换日 4 例、审批修改参数 2 例、abort controller 归属 1 例、MCP 流式封禁 4 例、策略白名单 3 例、异步日志滚动 2000 行 1 例、UTF-8 字节截断 1 例、force 进程树 1 例、沙箱逃逸 45 例。
+- 实测：2000 行突发异步写入回放后连续无缺口、末行完整、≤maxFiles；UTF-8 中文 100 字节上限实测 99 字节且无 U+FFFD；完整审计取证与修复计划见 `scratch-audit-20261223.md`。
+
 ## [0.93.4] - 2026-12-22
 
 **全面审计修复：安全护栏绕过族 / PDF 提取失效 / Web 批量抓取空内容 / WebUI 字段错位族 / CLI 与配置可靠性**
