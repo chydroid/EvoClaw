@@ -2,6 +2,33 @@
 
 本文件是 EvoClaw **唯一**的版本变更记录。
 
+## [0.93.7] - 2026-12-24
+
+**全面审计修复：测试流水线假绿 / 配置热重载整份拒绝与 env 覆盖丢失 / 跨会话与工具聚合串味 / webhook 与 SSRF 绕过族 / 沙箱与进程管道挂起 / CLI 令牌外泄与契约错位**
+
+### 根因
+
+在 v0.93.6 之上再做一轮 8 路并行分域深度审计，逐条读全调用链取证，仅修已确认的真 bug（P0 5 项、P1 30+ 项、P2 20+ 项），疑似与设计取舍一律记入候选不擅改。核心根因分族：
+
+- **测试流水线假绿**：`scripts/vitest-runner.mjs` 结尾 `process.exit(vitest ? 0 : 1)` 恒为 0——`startVitest` 在任何结果下都返回 ctx 对象，失败测试只置 `process.exitCode=1` 却被 `process.exit(0)` 覆盖，本地/CI 失败用例全部以退出码 0 通过。
+- **配置热重载与密钥面**：`ConfigWatcher` 对整份 config.json 施加 CONFIG_SCHEMA 的 strict 校验，生产配置天然含 server/auth/other 等非 schema 顶层键 → 每次热重载 100% 判非法并 markDegraded、配置永不生效；`loadFromFile`/`applyReloadedConfig` 以 defaultConfig 重建却不重放 `loadFromEnv`，先 env 后文件的启动顺序下 port 回退 27788、jwtSecret 回退 dev secret；config-rpc 读取端点原样返回 jwtSecret/apiKey；LKG 快照含明文 jwtSecret 且 0644；`Semaphore` 缩容再扩容清零超发计数 → 同时放行超过上限。
+- **会话/工具串味与聚合**：`chatInner` 每轮用磁盘 transcript 覆盖内存历史却不回写，压缩/重置在下一轮被回滚；写锁按 sessionId 索引但存储按 agentId/sessionId 隔离，跨 agent 同名会话互锁并 `sleepSync` 自旋；todo/process/delegate 会话键恒 "web-ui" 致所有普通会话共享存储；流式 tool_call 缺 index 被并成一个（参数 JSON 拼坏）、缺 id 重复；幂等缓存跨会话/跨工作区跳过写入且失败结果也缓存；取消被当作 provider 故障记账并派发半截工具。
+- **网关/安全绕过族**：webhook 主机名尾点与无 DNS 解析绕过 SSRF 黑名单、元数据端点可达；MCP outputSchema 校验失败降级重发写工具 → 双执行、重放把缓存缺失工具当只读；redactor 私钥只遮头行、JWT 被 generic_api_key 截断；rm 多操作数只查首个、`${HOME}` 未展开；shell heredoc/herestring 载体逃逸硬线；channel 入站安全链整体绕过、/api/bootstrap 与 /api/status 明文暴露；error-classifier 措辞表先于状态码分支把 5xx 误判 billing/payload/model_not_found。
+- **沙箱/进程/基础设施挂起与损坏**：`CrossProcessLock.pollWait` 定时器 unref 致仅等锁进程静默 exit 0；`validatePath` 父目录 ENOENT 即放行 → symlink 多级新目录逃逸；浏览器全局 cookie 罐跨站泄漏；沙箱 python/node 解释器参数错（`-e`/`-c` 当执行）、孙进程持管道超时后永久挂起、UTF-8 截断差一、逐 chunk `toString` 损坏多字节；Logger 循环引用爆栈、SENSITIVE_KEYS 大小写变体漏脱敏；完成通知取走不标记致 finished 会话永不回收。
+- **CLI/前端可靠性**：CLI SSE 连接前失败 status 永不 settle、`--no-color` 无效、apiRequest 绝对/协议相对 URL 把令牌发往任意主机、models list 迭代不存在字段必崩、models set 契约错位静默无效、/api/chat 默认 10s 超时、mcp-server ESM 用 `__dirname` 启动即崩；WebUI 回复链/邮件/扫描器/密钥/运维字段错位。
+
+### 改动
+
+- **P0**：`scripts/vitest-runner.mjs` 继承 `process.exitCode`；`config-schema.ts` 新增 `validateConfigFile`（逐顶层段校验，非 schema 顶层键放行、仅拼写错误拦截）；`channel-manager.ts` 入站统一走安全链；`auth-provider.ts` 移出 `/api/bootstrap` `/api/status`；`nativeFetch` 流式非 2xx 也把错误体推进 body stream。
+- **P1**：`config.ts` 抽 `applyEnvOverrides` 重建后重放 + `isSensitiveLeafKey`/`maskSensitiveValue` 掩码读取 + LKG 脱敏 0600；`concurrency.ts` 弃 excessPermits 双计数改仅跟踪 active；`llm-dispatcher.ts`/`task-decomposer.ts` anthropic 走 `/v1/messages` + 超时贯穿 body；`llm-caller.ts` 取消不记账不派发半截工具、tool_call 按 index/id 聚合、幂等缓存键加 sessionId+workspace 且仅成功入库；`error-classifier.ts` 5xx 路由先于 4xx 措辞表；`provider-skip-list.ts` 键改 `provider::model`；`webhook-manager.ts` 主机名归一 + DNS 投递/重定向校验（可注入 fail-closed）；`mcp-client-transport.ts` `isSafeToReplayTool` 白名单；`redact.ts` 私钥整块 + JWT 优先；`command-guard.ts`/`shell-command-risk.ts`/`scheduler-shell-safety.ts` rm 多操作数与 heredoc 逃逸；infrastructure 18 项（锁/DNS 校验/cookie 隔离/解释器参数/强制结算/截断/StringDecoder/日志循环/大小写脱敏/通知消费等）；server/cli/mcp 14 项（会话键 ALS/todo、workspace 空串、isError 透传、SSE settle、no-color、URL 守卫、models 契约、审批口径、submitAfter 审批、超时、library 配置）；WebUI 字段错位族 U1–U27 收口。
+- **P2**：`workboard.ts` 补 blocked 列；`skill-manager.ts` 跳过 `"****"` 掩码值不覆盖真实凭据；`SecretsManagerPage` 密钥一次显示；`OpsPage` failover pid/成功率/重置；guardrails 单跳 `../` 与数组 paths 校验；reply-chain/email 归一化。
+
+### 验证
+
+- `pnpm build → pnpm typecheck → pnpm test` 全绿：**9892 passed / 14 skipped（587 文件）**，0 失败、0 unhandled error；改动文件 `npx eslint` 0 errors（余下 2 errors 为 HEAD 既有：`llm-caller.ts` 字面 BOM、`protocol-adapter.ts` 多余 try/catch）。
+- 各域修复均带「失败先行」回归（去掉修复则红、加回则绿）：vitest 退出码、配置热重载/掩码/env 重放、Semaphore 超发、anthropic URL、流式 tool_call 聚合、幂等缓存、5xx 路由、webhook SSRF、MCP 重放、redactor、锁静默退出、路径穿越、cookie 隔离、沙箱强制结算、通知回收、CLI URL 守卫等。
+- 修复过程另揪出并修正一处跨文件污染：流 D 新增测试 `vi.stubGlobal("fetch")` 未撤销泄漏假 fetch，令 gateway kanban 契约测试全量跑 4 红；`afterEach` 加 `vi.unstubAllGlobals()` 后全绿（全仓仅此一处缺 unstub）。完整取证台账见 `scratch-audit-20261224.md`。
+
 ## [0.93.6] - 2026-12-24
 
 **全面审计修复：流式超时与取消失活 / webhook 原始字节验签 / 输出 PII 明文 / 未分类工具策略绕过 / HITL 超时审批循环 / 技能安装审批短路**
