@@ -88,7 +88,12 @@ export class WorkspaceManager {
    * - 成功后同步 executor + bootstrap，并广播 WORKSPACE_SWITCHED。
    */
   switchTo(dirInput: string): SwitchResult {
-    const resolved = path.resolve(dirInput || "");
+    // ★ 2026-12-24 审计修复（P1-4）：path.resolve("") 返回 cwd（恒非空），
+    //   下方 `if (!resolved)` 是死码 → 空串会静默切到进程 cwd。此处先拒绝空/空白输入。
+    if (typeof dirInput !== "string" || dirInput.trim() === "") {
+      return { success: false, dir: "", error: "Empty directory path" };
+    }
+    const resolved = path.resolve(dirInput);
     if (!resolved) {
       return { success: false, dir: "", error: "Empty directory path" };
     }

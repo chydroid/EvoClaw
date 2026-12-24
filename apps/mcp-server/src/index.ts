@@ -7,7 +7,8 @@ import {
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { readFileSync } from "fs";
-import { resolve } from "path";
+import { resolve, dirname } from "path";
+import { fileURLToPath } from "url";
 import { parseSSEChunk, type SSEEvent } from "./sse-parser.js";
 
 const GATEWAY_URL = process.env.EVOCLAW_GATEWAY_URL || "http://localhost:27788";
@@ -17,6 +18,9 @@ const DEBUG = process.env.EVOCLAW_MCP_DEBUG === "true";
 const DISABLE_STREAM = process.env.EVOCLAW_MCP_DISABLE_STREAM === "true";
 
 // 从根 package.json 动态读取版本号，避免硬编码漂移
+// ★ ESM 无 __dirname：编译产物是 ESM（package.json type: module），直接用
+//   __dirname 会在启动时抛 ReferenceError。改用 import.meta.url 推导。
+const __dirname = dirname(fileURLToPath(import.meta.url));
 function readVersion(): string {
   const candidates = [
     resolve(__dirname, "../../../package.json"),
@@ -293,15 +297,29 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const result = await callGateway("tools/call", {
     name,
     arguments: args || {},
-  }) as { content?: Array<{ type: string; text?: string }> };
+  });
+  return toMcpToolResult(result);
+});
 
-  // MCP 标准返回格式：content 数组
+/**
+ * 把 Gateway 同步结果映射为 MCP tools/call 返回体。
+ *
+ * ★ 2026-12-24 审计修复（P1-5）：Gateway 的工具失败在同步结果上带
+ *   isError:true（见 mcp-protocol-handler handleToolCall），此前只转发
+ *   content、把 isError 丢掉，客户端会把失败当成功。此处如实透传。
+ */
+export function toMcpToolResult(result: unknown): {
+  content: Array<{ type: string; text?: string }>;
+  isError?: boolean;
+} {
+  const r = result as { content?: Array<{ type: string; text?: string }>; isError?: boolean } | undefined;
   return {
     // ★ 2026-12-22 审计修复：JSON.stringify(undefined) 返回 undefined，
     // 违反 MCP content.text 必须为 string 的约定。
-    content: result?.content || [{ type: "text", text: result === undefined ? "" : JSON.stringify(result) }],
+    content: r?.content || [{ type: "text", text: result === undefined ? "" : JSON.stringify(result) }],
+    ...(r?.isError === true ? { isError: true } : {}),
   };
-});
+}
 
 // ── 启动 ──
 const transport = new StdioServerTransport();

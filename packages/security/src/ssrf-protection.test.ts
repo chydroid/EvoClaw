@@ -212,6 +212,12 @@ describe("SSRFProtection", () => {
       expect(isMetadataEndpoint("metadata.google.internal")).toBe(true);
       expect(isMetadataEndpoint("example.com")).toBe(false);
     });
+
+    it("★ F-7：元数据端点匹配大小写无关且剥离绝对 FQDN 尾点", () => {
+      expect(isMetadataEndpoint("Metadata.Google.Internal")).toBe(true);
+      expect(isMetadataEndpoint("metadata.google.internal.")).toBe(true);
+      expect(isMetadataEndpoint("METADATA.GOOGLE.INTERNAL.")).toBe(true);
+    });
   });
 });
 describe("CGNAT + 本地主机后缀 + 代码 URL 预扫（★ 2026-12 R16 hermes 对齐）", () => {

@@ -50,6 +50,9 @@ describe("WebhookManager (outgoing)", () => {
       new Response(JSON.stringify({ ok: true }), { status: 200 })
     );
     wm = new WebhookManager("test-signing-key");
+    // F-7：投递前的主机解析校验默认走真实 DNS；本套件用假域名，注入放行器保持
+    // 原有投递语义（DNS 校验自身在下方专门用例中覆盖）。
+    wm.setHostValidator(async () => null);
   });
 
   afterEach(() => {
@@ -232,6 +235,52 @@ describe("WebhookManager (outgoing)", () => {
     expect(wm.listWebhooks()).toHaveLength(0);
     expect(wm.getStats().totalWebhooks).toBe(0);
   });
+
+  // ── ★ 审计 2026-12-24（F-7）：SSRF 尾点绕过 + 域名解析校验 ──────────────
+  it("★ F-7：绝对 FQDN 尾点（localhost. / 127.0.0.1. / 元数据域）注册被拒", () => {
+    expect(wm.register(makeConfig({ id: "a", url: "http://localhost./hook" }))).toBe(false);
+    expect(wm.register(makeConfig({ id: "b", url: "http://127.0.0.1./hook" }))).toBe(false);
+    expect(wm.register(makeConfig({ id: "c", url: "http://10.0.0.1./hook" }))).toBe(false);
+    expect(wm.register(makeConfig({ id: "d", url: "http://metadata.google.internal./x" }))).toBe(false);
+    expect(wm.register(makeConfig({ id: "e", url: "http://169.254.169.254./latest" }))).toBe(false);
+  });
+
+  it("★ F-7：尾点归一化后公网主机仍可注册（不误伤）", () => {
+    expect(wm.register(makeConfig({ id: "ok", url: "https://example.com./hook" }))).toBe(true);
+  });
+
+  it("★ F-7：域名解析到内网地址 → 投递被阻断，不发出请求", async () => {
+    wm.setHostValidator(async (url) =>
+      new URL(url).hostname.includes("evil") ? "DNS rebinding detected: 127.0.0.1" : null);
+    wm.register(makeConfig({ id: "evil", url: "https://evil.example.com/hook", maxRetries: 1 }));
+    await wm.dispatch(makeEvent());
+    await vi.runAllTimersAsync();
+    expect(mockFetch).not.toHaveBeenCalled();
+    const deliveries = wm.getDeliveries("evil");
+    expect(deliveries.some((d) => d.status === "failed" && /DNS rebinding/.test(d.error ?? ""))).toBe(true);
+  });
+
+  it("★ F-7：重定向到解析为内网的域名 → 第二跳被阻断", async () => {
+    wm.setHostValidator(async (url) =>
+      new URL(url).hostname.startsWith("internal") ? "Private IP blocked: 10.1.2.3" : null);
+    wm.register(makeConfig({ id: "redir", url: "https://public.example.com/hook", maxRetries: 1 }));
+    mockFetch.mockResolvedValueOnce(
+      new Response(null, { status: 302, headers: { location: "https://internal.corp.example.com/x" } }),
+    );
+    await wm.dispatch(makeEvent());
+    await vi.runAllTimersAsync();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const deliveries = wm.getDeliveries("redir");
+    expect(deliveries.some((d) => /Redirect blocked: Private IP blocked/.test(d.error ?? ""))).toBe(true);
+  });
+
+  it("★ F-7：解析校验器抛错 → fail-closed 阻断投递", async () => {
+    wm.setHostValidator(async () => "DNS resolution failed for example.com: ENOTFOUND");
+    wm.register(makeConfig({ id: "down", maxRetries: 1 }));
+    await wm.dispatch(makeEvent());
+    await vi.runAllTimersAsync();
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
 });
 
 // ── P2-2 EventBus 桥接 + 持久化 ─────────────────────────────────────────────
@@ -243,6 +292,9 @@ describe("WebhookManager (P2-2 EventBus bridge + persistence)", () => {
     mockFetch.mockReset();
     mockFetch.mockResolvedValue(new Response("ok", { status: 200 }));
     wm = new WebhookManager("test-signing-key");
+    // F-7：投递前的主机解析校验默认走真实 DNS；本套件用假域名，注入放行器保持
+    // 原有投递语义（DNS 校验自身在下方专门用例中覆盖）。
+    wm.setHostValidator(async () => null);
   });
 
   afterEach(() => {

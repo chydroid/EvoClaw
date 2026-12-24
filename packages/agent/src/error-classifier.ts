@@ -352,6 +352,82 @@ export interface ClassifyOptions {
   largeSessionThreshold?: number;
 }
 
+/**
+ * 5xx 服务端错误分类（单一入口）。
+ *
+ * ★ 审计 2026-12-24（P1-7）：此前 5xx 分支排在 RATE_LIMIT/BILLING/PAYLOAD_TOO_LARGE
+ * /MODEL_NOT_FOUND 等措辞表与状态码专用分支之后——而这些表含裸数字（402/413/429）
+ * 与泛化词（malformed/credit），把瞬时 5xx 判成确定性失败：健康 provider 被拉黑、
+ * 502 触发压缩、503 overloaded 判 model_not_found。现将 5xx 路由提前：statusCode
+ * 为 5xx 时**只**走本函数（语义按状态码），不再被 4xx 措辞表污染。
+ */
+function classify5xx(statusCode: number, lower: string, reason: FailoverReason, isTransient: boolean): ClassifiedError {
+  // 5xx 服务端错误：provider 内部错误，可重试。
+  // 此前 5xx 落入 UNKNOWN 分支，被 llm-caller 当作成功空响应处理，
+  // 导致 recordProviderSuccess 被错误调用、循环空转消耗 budget。
+  // 调用方已保证 statusCode ∈ [500,600)；这里用 if(true) 保留原缩进结构并保证
+  // 函数所有路径都 return（单一 default 分支覆盖其余 5xx）。
+  if (true) {
+    // ── fix-1: 5xx 中的请求验证错误识别 ──
+    // 某些 provider 在 5xx 响应中返回请求格式/参数验证错误（如 "invalid request"），
+    // 这种情况重试无意义，应跳过。仅在错误文本明确包含验证相关关键词时归类为 non-transient。
+    if (/invalid.request|validation.error|bad.request|malformed/i.test(lower)) {
+      return {
+        type: LLMErrorType.PROVIDER_ERROR,
+        retryable: false, // 验证错误不可重试
+        shouldCompact: false,
+        shouldRotateAuth: false,
+        shouldSkipProvider: true,
+        backoffMs: 0,
+        message: `Provider returned validation error in 5xx (HTTP ${statusCode}). Skipping provider.`,
+        reason: "format_error",
+        isTransient: false,
+      };
+    }
+    // ── 过载 / 超时细分（2026-10-18，对齐 hermes 瞬时过载自动恢复阶梯）──
+    // 503 常由过载（overloaded）导致，504/529 多为上游超时。归入 overloaded/timeout
+    // 让恢复阶梯（overload-recovery）按 Retry-After 或 15s→60s 退避原地重试，
+    // 而不是走 2s 短退避后 failover 到下一个 provider。
+    if (statusCode === 503) {
+      return {
+        type: LLMErrorType.PROVIDER_ERROR,
+        retryable: true,
+        shouldCompact: false,
+        shouldRotateAuth: false,
+        shouldSkipProvider: false,
+        backoffMs: applyBackoffJitter(5000),
+        message: `Provider overloaded (HTTP 503). Waiting before retry in place.`,
+        reason: "overloaded",
+        isTransient: true,
+      };
+    }
+    if (statusCode === 504 || statusCode === 529) {
+      return {
+        type: LLMErrorType.TIMEOUT,
+        retryable: true,
+        shouldCompact: false,
+        shouldRotateAuth: false,
+        shouldSkipProvider: false,
+        backoffMs: applyBackoffJitter(5000),
+        message: `Provider gateway/upstream timeout (HTTP ${statusCode}). Retrying after backoff.`,
+        reason: statusCode === 529 ? "overloaded" : "timeout",
+        isTransient: true,
+      };
+    }
+    return {
+      type: LLMErrorType.PROVIDER_ERROR,
+      retryable: true,
+      shouldCompact: false,
+      shouldRotateAuth: false,
+      shouldSkipProvider: false,
+      backoffMs: applyBackoffJitter(2000),
+      message: `Provider server error (HTTP ${statusCode}). Retrying.`,
+      reason,
+      isTransient: true,
+    };
+  }
+}
+
 export function classifyLLMError(
   statusCode?: number,
   errorText?: string,
@@ -433,6 +509,27 @@ export function classifyLLMError(
         isTransient: false,
       };
     }
+  }
+
+  // ★ 审计 2026-12-24（P1-7）：5xx 提前路由——排在 4xx 专用分支与措辞表之前。
+  // 例外：上下文超长措辞（DeepInfra/HF/DashScope 等）在 5xx 壳里同样合法，先识别。
+  if (typeof statusCode === "number" && statusCode >= 500 && statusCode < 600) {
+    for (const pattern of CONTEXT_OVERFLOW_PATTERNS) {
+      if (pattern.test(lower)) {
+        return {
+          type: LLMErrorType.CONTEXT_OVERFLOW,
+          retryable: true,
+          shouldCompact: true,
+          shouldRotateAuth: false,
+          shouldSkipProvider: false,
+          backoffMs: applyBackoffJitter(1000),
+          message: "Context overflow detected (5xx shell). Compacting conversation before retry.",
+          reason,
+          isTransient,
+        };
+      }
+    }
+    return classify5xx(statusCode, lower, reason, isTransient);
   }
 
   if (statusCode === 429) {
@@ -944,67 +1041,9 @@ export function classifyLLMError(
     };
   }
 
-  // 5xx 服务端错误：provider 内部错误，可重试。
-  // 此前 5xx 落入 UNKNOWN 分支，被 llm-caller 当作成功空响应处理，
-  // 导致 recordProviderSuccess 被错误调用、循环空转消耗 budget。
+  // 5xx 服务端错误：provider 内部错误，可重试（分类逻辑见 classify5xx）。
   if (typeof statusCode === "number" && statusCode >= 500 && statusCode < 600) {
-    // ── fix-1: 5xx 中的请求验证错误识别 ──
-    // 某些 provider 在 5xx 响应中返回请求格式/参数验证错误（如 "invalid request"），
-    // 这种情况重试无意义，应跳过。仅在错误文本明确包含验证相关关键词时归类为 non-transient。
-    if (/invalid.request|validation.error|bad.request|malformed/i.test(lower)) {
-      return {
-        type: LLMErrorType.PROVIDER_ERROR,
-        retryable: false, // 验证错误不可重试
-        shouldCompact: false,
-        shouldRotateAuth: false,
-        shouldSkipProvider: true,
-        backoffMs: 0,
-        message: `Provider returned validation error in 5xx (HTTP ${statusCode}). Skipping provider.`,
-        reason: "format_error",
-        isTransient: false,
-      };
-    }
-    // ── 过载 / 超时细分（2026-10-18，对齐 hermes 瞬时过载自动恢复阶梯）──
-    // 503 常由过载（overloaded）导致，504/529 多为上游超时。归入 overloaded/timeout
-    // 让恢复阶梯（overload-recovery）按 Retry-After 或 15s→60s 退避原地重试，
-    // 而不是走 2s 短退避后 failover 到下一个 provider。
-    if (statusCode === 503) {
-      return {
-        type: LLMErrorType.PROVIDER_ERROR,
-        retryable: true,
-        shouldCompact: false,
-        shouldRotateAuth: false,
-        shouldSkipProvider: false,
-        backoffMs: applyBackoffJitter(5000),
-        message: `Provider overloaded (HTTP 503). Waiting before retry in place.`,
-        reason: "overloaded",
-        isTransient: true,
-      };
-    }
-    if (statusCode === 504 || statusCode === 529) {
-      return {
-        type: LLMErrorType.TIMEOUT,
-        retryable: true,
-        shouldCompact: false,
-        shouldRotateAuth: false,
-        shouldSkipProvider: false,
-        backoffMs: applyBackoffJitter(5000),
-        message: `Provider gateway/upstream timeout (HTTP ${statusCode}). Retrying after backoff.`,
-        reason: statusCode === 529 ? "overloaded" : "timeout",
-        isTransient: true,
-      };
-    }
-    return {
-      type: LLMErrorType.PROVIDER_ERROR,
-      retryable: true,
-      shouldCompact: false,
-      shouldRotateAuth: false,
-      shouldSkipProvider: false,
-      backoffMs: applyBackoffJitter(2000),
-      message: `Provider server error (HTTP ${statusCode}). Retrying.`,
-      reason,
-      isTransient: true,
-    };
+    return classify5xx(statusCode, lower, reason, isTransient);
   }
 
   // ── fix-1: server disconnect + 大 session 启发式 ──

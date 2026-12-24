@@ -64,7 +64,18 @@ export function openSseStream(opts: SseStreamOptions, onFrame: (frame: SseFrame)
 
   let req: http.ClientRequest | undefined;
   let done = false;
+  // ★ 2026-12-24 审计修复（P1-6）：连接建立前就失败（拒绝连接/DNS 错误/超时）
+  //   时，响应回调从不触发，status Promise 永不 settle，streamChat 里
+  //   `await stream.status` 永久挂起、调用方 Promise 也不返回。此处统一收口：
+  //   任何失败路径都把 status resolve 为 0（恰好一次），配合 completed=error。
+  let statusDone = false;
+  const settleStatus = (code: number): void => {
+    if (statusDone) return;
+    statusDone = true;
+    resolveStatus(code);
+  };
   const finish = (reason: SseEndReason): void => {
+    settleStatus(0);
     if (done) return;
     done = true;
     resolveCompleted(reason);
@@ -75,7 +86,7 @@ export function openSseStream(opts: SseStreamOptions, onFrame: (frame: SseFrame)
     headers,
     timeout: opts.timeoutMs ?? LLM_REQUEST_TIMEOUT_MS,
   }, (res) => {
-    resolveStatus(res.statusCode || 0);
+    settleStatus(res.statusCode || 0);
     if ((res.statusCode || 0) >= 400) {
       // 错误响应是 JSON 而非 SSE：读出内容后由调用方按 status 处理
       let errBody = "";

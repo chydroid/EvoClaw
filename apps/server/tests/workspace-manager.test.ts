@@ -174,6 +174,23 @@ describe("WorkspaceManager", () => {
     expect(bus.published).toHaveLength(0);
   });
 
+  it("switchTo 空/空白输入 → 报错且不静默切到 cwd（P1-4）", () => {
+    // path.resolve("") 恒返回 cwd，旧守卫 `if (!resolved)` 是死码 →
+    // 空串会静默切到进程 cwd。修复后空/空白输入必须失败。
+    delete process.env.EvoClaw_WORKSPACE;
+    clearWorkspaceOverride();
+    const { executor, bootstrap, bus, mgr } = makeManager();
+    const m = mgr(executor, bootstrap, bus);
+    for (const input of ["", "   ", "\t"]) {
+      const result = m.switchTo(input);
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(/Empty directory path/);
+    }
+    expect(executor.calls).toHaveLength(0);
+    expect(bootstrap.calls).toHaveLength(0);
+    expect(bus.published).toHaveLength(0);
+  });
+
   it("reset clears override and restores default (or env) dir", () => {
     delete process.env.EvoClaw_WORKSPACE;
     clearWorkspaceOverride();

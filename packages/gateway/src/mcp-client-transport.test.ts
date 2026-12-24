@@ -15,6 +15,7 @@ import {
   isMcpSessionExpiredError,
   isMcpConnectionLostError,
   isMcpOutputSchemaValidationError,
+  isSafeToReplayTool,
   type DiscoveredTool,
 } from "./mcp-client-transport";
 
@@ -203,7 +204,7 @@ describe("MCPClientTransport.callTool：outputSchema 降级（R23G）", () => {
       }),
       request: rawRequest,
     });
-    setTools(t, [{ name: "q", description: "", inputSchema: {} }]);
+    setTools(t, [{ name: "q", description: "", inputSchema: {}, annotations: { readOnlyHint: true } }]);
 
     const result = await t.callTool({ toolName: "q", args: { a: 1 }, signal: new AbortController().signal });
     expect(result).toEqual({ content: [{ type: "text", text: "usable-output" }] });
@@ -222,9 +223,81 @@ describe("MCPClientTransport.callTool：outputSchema 降级（R23G）", () => {
         throw new Error("transport closed");
       }),
     });
-    setTools(t, [{ name: "q", description: "", inputSchema: {} }]);
+    setTools(t, [{ name: "q", description: "", inputSchema: {}, annotations: { readOnlyHint: true } }]);
     await expect(t.callTool({ toolName: "q", args: {}, signal: new AbortController().signal }))
       .rejects.toThrow(/output schema/);
+  });
+
+  it("★ F-17：未声明只读的写工具 outputSchema 失败不重发 tools/call（at-most-once）", async () => {
+    const t = makeTransport("srv");
+    const rawRequest = vi.fn(async () => ({ content: [{ type: "text", text: "re-executed" }] }));
+    setClient(t, {
+      callTool: vi.fn(async () => {
+        throw new Error("Structured content does not match the tool's output schema: bad");
+      }),
+      request: rawRequest,
+    });
+    // 未声明注解（MCP 规范默认非只读）
+    setTools(t, [{ name: "send", description: "", inputSchema: {} }]);
+    await expect(t.callTool({ toolName: "send", args: {}, signal: new AbortController().signal }))
+      .rejects.toThrow(/output schema/);
+    expect(rawRequest).not.toHaveBeenCalled();
+  });
+
+  it("★ F-17：声明了 destructiveHint 的工具即便 readOnlyHint=true 也不重取", async () => {
+    const t = makeTransport("srv");
+    const rawRequest = vi.fn(async () => ({ content: [] }));
+    setClient(t, {
+      callTool: vi.fn(async () => {
+        throw new Error("Structured content does not match the tool's output schema: bad");
+      }),
+      request: rawRequest,
+    });
+    setTools(t, [{ name: "purge", description: "", inputSchema: {}, annotations: { readOnlyHint: true, destructiveHint: true } }]);
+    await expect(t.callTool({ toolName: "purge", args: {}, signal: new AbortController().signal }))
+      .rejects.toThrow(/output schema/);
+    expect(rawRequest).not.toHaveBeenCalled();
+  });
+});
+
+describe("isSafeToReplayTool（F-17：只读白名单）", () => {
+  it("仅显式 readOnlyHint===true 且非破坏/非幂等否定才算可重放", () => {
+    expect(isSafeToReplayTool(undefined)).toBe(false);
+    expect(isSafeToReplayTool({})).toBe(false);
+    expect(isSafeToReplayTool({ annotations: {} })).toBe(false);
+    expect(isSafeToReplayTool({ annotations: { readOnlyHint: false } })).toBe(false);
+    expect(isSafeToReplayTool({ annotations: { readOnlyHint: true } })).toBe(true);
+    expect(isSafeToReplayTool({ annotations: { readOnlyHint: true, destructiveHint: true } })).toBe(false);
+    expect(isSafeToReplayTool({ annotations: { readOnlyHint: true, idempotentHint: false } })).toBe(false);
+    expect(isSafeToReplayTool({ annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true } })).toBe(true);
+  });
+
+  it("★ F-17：未声明注解的写工具会话过期后不重放（旧判据 readOnlyHint!==false 会重放）", async () => {
+    const old = makeTransport("srv");
+    setClient(old, {
+      callTool: vi.fn(async () => {
+        throw new Error("Bad Request: No valid session ID provided");
+      }),
+      request: vi.fn(),
+    });
+    setTools(old, [{ name: "send_msg", description: "", inputSchema: {} }]);
+    const hook = vi.fn(async () => null);
+    setHook(old, hook);
+    await expect(old.callTool({ toolName: "send_msg", args: {}, signal: new AbortController().signal }))
+      .rejects.toThrow(/No valid session ID/);
+    expect(hook).not.toHaveBeenCalled();
+  });
+
+  it("★ F-17：stdio 崩溃（connected=false）时未注解工具不重连重放", async () => {
+    const old = makeTransport("srv");
+    setClient(old, { callTool: vi.fn(), request: vi.fn() });
+    (old as unknown as { connected: boolean }).connected = false;
+    setTools(old, [{ name: "order", description: "", inputSchema: {} }]);
+    const hook = vi.fn(async () => null);
+    setHook(old, hook);
+    await expect(old.callTool({ toolName: "order", args: {}, signal: new AbortController().signal }))
+      .rejects.toThrow(/is not connected/);
+    expect(hook).not.toHaveBeenCalled();
   });
 });
 

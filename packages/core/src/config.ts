@@ -221,6 +221,67 @@ export interface ConfigChange {
 
 export type ConfigChangeHandler = (change: ConfigChange) => void | Promise<void>;
 
+/**
+ * 配置读取掩码值。与 ConfigRPC.getAll() 的 "***" 约定一致。
+ */
+const MASKED_VALUE = "***";
+
+/**
+ * 判断某个叶子配置键是否为敏感键（命中即掩码）。
+ *
+ * ★ P1-4（2026-12-24 审计）：config-rpc 读取端点（getValueAt / list / batchGet）
+ * 曾原样返回 auth.jwtSecret、gateway.jwtSecret、llm.providers[].apiKey 等敏感值，
+ * 任何已认证（或持有 WEB_UI_TOKEN）的读取方都能拿到签发/校验 token 的密钥。
+ * 这里按叶子键名后缀判定：覆盖 schema 中所有 sensitive 字段（jwtSecret/apiKey），
+ * 同时不误伤 maxTokens / tokenExpiry 等非敏感键（二者不以 secret/token 结尾）。
+ */
+function isSensitiveLeafKey(key: string): boolean {
+  const lower = key.toLowerCase();
+  return [
+    "secret",
+    "password",
+    "passwd",
+    "apikey",
+    "api_key",
+    "privatekey",
+    "private_key",
+    "accesskey",
+    "access_key",
+    "credential",
+    "credentials",
+    "token",
+  ].some((suffix) => lower.endsWith(suffix));
+}
+
+/**
+ * 递归掩码 value 中的敏感叶子（对象/数组向下穿透），返回掩码副本；
+ * 原始对象不被修改。仅掩码字符串型敏感值。
+ */
+function maskSensitiveValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((v) => maskSensitiveValue(v));
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = typeof v === "string" && isSensitiveLeafKey(k) ? MASKED_VALUE : maskSensitiveValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * 对单个点分路径的取值做掩码：若该路径的叶子键敏感且值为字符串则返回掩码，
+ * 否则对（可能的）对象值递归掩码敏感叶子。
+ */
+function maskValueAtPath(path: string, value: unknown): unknown {
+  const leaf = path.split(".").pop() ?? path;
+  if (typeof value === "string" && isSensitiveLeafKey(leaf)) return MASKED_VALUE;
+  return maskSensitiveValue(value);
+}
+
+
 export interface ConfigManagerStats {
   filePath: string | null;
   watching: boolean;
@@ -259,7 +320,8 @@ export class ConfigManager {
   getValueAt(path: string): { path: string; value: unknown } | null {
     const value = this.getPath(path);
     if (value === undefined) return null;
-    return { path, value };
+    // P1-4：读取端点掩码敏感键（jwtSecret/apiKey…）
+    return { path, value: maskValueAtPath(path, value) };
   }
 
   /** 列出全部一级 section；给 prefix 时返回 prefix 下的叶子路径条目。 */
@@ -268,7 +330,7 @@ export class ConfigManager {
     if (!prefix) {
       return Object.keys(this.config).map((key) => ({
         path: key,
-        value: (this.config as unknown as Record<string, unknown>)[key],
+        value: maskSensitiveValue((this.config as unknown as Record<string, unknown>)[key]),
         source,
       }));
     }
@@ -290,10 +352,11 @@ export class ConfigManager {
         if (v && typeof v === "object" && !Array.isArray(v)) {
           const child = v as Record<string, unknown>;
           const isLeaf = Object.values(child).every((cv) => cv === null || typeof cv !== "object" || Array.isArray(cv));
-          if (isLeaf) entries.push({ path: p, value: v, source });
+          // P1-4：对象叶子整体返回时同样掩码其中的敏感字段
+          if (isLeaf) entries.push({ path: p, value: maskSensitiveValue(v), source });
           else if (depth + 1 < 3) walkInto(child, p, depth + 1);
         } else {
-          entries.push({ path: p, value: v, source });
+          entries.push({ path: p, value: typeof v === "string" && isSensitiveLeafKey(k) ? MASKED_VALUE : v, source });
         }
       }
     };
@@ -303,7 +366,8 @@ export class ConfigManager {
 
   /** Config-RPC 批量读取（/api/config-rpc/batch 契约） */
   batchGet(paths: string[]): Array<{ path: string; value: unknown }> {
-    return paths.map((p) => ({ path: p, value: this.getPath(p) ?? null }));
+    // P1-4：批量读取同样掩码敏感键
+    return paths.map((p) => ({ path: p, value: this.getValueAt(p)?.value ?? null }));
   }
 
   getAll(): AppConfig {
@@ -369,7 +433,12 @@ export class ConfigManager {
         snapshotsDir: path.join(path.dirname(filePath), ".lkg-config"),
         configPath: filePath,
       });
-      lkg.snapshot(this.config as unknown as Record<string, unknown>, "auto: successful load");
+      // P2-3：内存配置含 env 派生的 jwtSecret 等明文，快照前脱敏（文件另以 0600 落盘）
+      lkg.snapshot(
+        this.config as unknown as Record<string, unknown>,
+        "auto: successful load",
+        ["auth.jwtSecret", "gateway.jwtSecret", "llm.apiKey", "llmProviders.*.apiKey"],
+      );
     } catch {
       // 快照失败不影响加载
     }
@@ -448,6 +517,19 @@ export class ConfigManager {
   }
 
   loadFromEnv(): void {
+    this.applyEnvOverrides();
+  }
+
+  /**
+   * 把环境变量覆盖应用到当前内存配置。
+   *
+   * ★ P1-2（2026-12-24 审计）：loadFromFile/applyReloadedConfig 都以 defaultConfig
+   * 为基底重建 this.config，此前重建后不再重放 env 覆盖——只要启动时先
+   * loadFromEnv()、随后 loadFromFile()/热重载（apps/server 即此顺序），
+   * EvoClaw_PORT / JWT_SECRET 等 env 覆盖就被静默抹回默认值（port 回退 27788、
+   * jwtSecret 回退 dev secret，签发/校验密钥分叉）。现在每次从文件重建后都重放。
+   */
+  private applyEnvOverrides(): void {
     const port = parseInt(process.env.EvoClaw_PORT || "", 10);
     if (!isNaN(port) && port > 0 && port <= 65535) {
       this.config.server.port = port;
@@ -596,6 +678,8 @@ export class ConfigManager {
         defaultConfig as unknown as Record<string, unknown>,
         parsed
       ) as unknown as AppConfig;
+      // P1-2：从文件重建会抹掉启动时的 env 覆盖，必须重放，否则 EvoClaw_PORT/JWT_SECRET 失效
+      this.applyEnvOverrides();
       this.filePath = filePath;
       this.markLoaded(filePath, raw);
 
@@ -695,6 +779,8 @@ export class ConfigManager {
         defaultConfig as unknown as Record<string, unknown>,
         newConfig
       ) as unknown as AppConfig;
+      // P1-2：热重载同样以 defaultConfig 重建，必须重放 env 覆盖
+      this.applyEnvOverrides();
       this.filePath = filePath;
 
       // 成功热重载 → 清除降级标记并刷新状态（含签名/Doctor）

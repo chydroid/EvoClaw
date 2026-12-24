@@ -186,6 +186,18 @@ function stripHistoricalPrefixes(text: string, prefixes: string[]): string {
   return result.trim();
 }
 
+/** 单会话的反抖/冷却状态（见 CompactionManager.antiThrashStates）。 */
+interface AntiThrashState {
+  /** 连续无效压缩次数（节省 < 10%）。>=2 时跳过后续压缩。 */
+  ineffectiveCompressionCount: number;
+  /** R29：达到 2 strikes 后挂的恢复截止时间（wall-clock，5min）。 */
+  antiThrashRecoveryAt: number;
+  /** 探针已放行、等待 recordCompressionEffect 裁决期间为 true。 */
+  antiThrashProbeGranted: boolean;
+  /** 摘要失败冷却到期时间戳（ms）。冷却期内跳过压缩。 */
+  summaryFailureCooldownUntil: number;
+}
+
 export class CompactionManager {
   private config: CompactionConfig;
   /** 会话级压缩链。此前无大小限制，长时间运行后会无限增长。
@@ -195,20 +207,16 @@ export class CompactionManager {
   private compactionCounter = 0;
 
   // ── 反抖动与失败冷却（借鉴 hermes-agent context_compressor.py） ──
-  /** 连续无效压缩次数（节省 < 10%）。>=2 时跳过后续压缩。 */
-  private ineffectiveCompressionCount = 0;
   /**
-   * ★ R29（C11/C2，hermes _anti_thrash_recovery_deadline）：反抖熔断**不得永久**。
-   * 达到 2 strikes 后记录恢复截止时间（wall-clock 5min）；到期在 shouldSkipCompaction
-   * 中允许一次探针（计数降到 1 strike）——探针仍无效则立即重新熔断，但会话在积累了
-   * 可压缩内容后能够自动恢复，而不是永远撞到 provider 硬上限。
+   * ★ 审计 Q3（2026-12-24）：反抖计数与失败冷却必须**按会话隔离**。
+   * 此前是单例标量字段：A 会话连续两次无效压缩（或摘要失败）后，
+   * B 会话的压缩也被一并跳过——短会话挤爆窗口、长会话继续膨胀，
+   * 且冷却到期/探针裁决互相串扰。未传 sessionId 的旧调用落到 DEFAULT_SCOPE。
    */
-  private antiThrashRecoveryAt = 0;
-  /** 探针已放行、等待 recordCompressionEffect 裁决期间为 true——防止重复调用重复挂截止。 */
-  private antiThrashProbeGranted = false;
+  private antiThrashStates = new Map<string, AntiThrashState>();
+  private static readonly DEFAULT_SCOPE = "__default__";
+  private static readonly MAX_THRASH_SCOPES = 500;
   private static readonly ANTI_THRASH_RECOVERY_MS = 300_000;
-  /** 摘要失败冷却到期时间戳（ms）。冷却期内跳过压缩。 */
-  private summaryFailureCooldownUntil = 0;
   /** 瞬态错误冷却时长（ms） */
   private static readonly TRANSIENT_COOLDOWN_MS = 30_000;
   /** 无 provider 冷却时长（ms） */
@@ -234,6 +242,21 @@ export class CompactionManager {
 
   // ── 反抖动与失败冷却公共 API ──────────────────────────────
 
+  /** 取（必要时创建）某会话的反抖状态；超出上限时按插入序淘汰最旧作用域。 */
+  private thrashState(sessionId?: string): AntiThrashState {
+    const key = sessionId || CompactionManager.DEFAULT_SCOPE;
+    let st = this.antiThrashStates.get(key);
+    if (!st) {
+      if (this.antiThrashStates.size >= CompactionManager.MAX_THRASH_SCOPES) {
+        const oldest = this.antiThrashStates.keys().next().value;
+        if (oldest !== undefined) this.antiThrashStates.delete(oldest);
+      }
+      st = { ineffectiveCompressionCount: 0, antiThrashRecoveryAt: 0, antiThrashProbeGranted: false, summaryFailureCooldownUntil: 0 };
+      this.antiThrashStates.set(key, st);
+    }
+    return st;
+  }
+
   /**
    * 检查是否应跳过压缩。
    *
@@ -243,25 +266,26 @@ export class CompactionManager {
    *
    * @returns true 表示应跳过压缩
    */
-  shouldSkipCompaction(): boolean {
-    // ★ R29（C2）：反抖熔断的 5min  probation 探针（hermes #14694 同语义）。
+  shouldSkipCompaction(sessionId?: string): boolean {
+    // ★ R29（C2）：反抖熔断的 5min probation 探针（hermes #14694 同语义）。
     // 熔断时惰性挂恢复截止（只挂一次），到期把计数降到 1 strike，允许一次压缩；
     // 若探针仍无效，recordCompressionEffect 会立即重新累积到 2 并再次熔断。
-    if (this.ineffectiveCompressionCount >= CompactionManager.INEFFECTIVE_LIMIT) {
-      if (this.antiThrashProbeGranted) return false; // 探针已放行，等裁决
+    const st = this.thrashState(sessionId);
+    if (st.ineffectiveCompressionCount >= CompactionManager.INEFFECTIVE_LIMIT) {
+      if (st.antiThrashProbeGranted) return false; // 探针已放行，等裁决
       const now = Date.now();
-      if (this.antiThrashRecoveryAt <= 0) {
-        this.antiThrashRecoveryAt = now + CompactionManager.ANTI_THRASH_RECOVERY_MS;
-      } else if (now >= this.antiThrashRecoveryAt) {
-        this.antiThrashRecoveryAt = 0;
-        this.antiThrashProbeGranted = true;
-        this.ineffectiveCompressionCount = 1;
+      if (st.antiThrashRecoveryAt <= 0) {
+        st.antiThrashRecoveryAt = now + CompactionManager.ANTI_THRASH_RECOVERY_MS;
+      } else if (now >= st.antiThrashRecoveryAt) {
+        st.antiThrashRecoveryAt = 0;
+        st.antiThrashProbeGranted = true;
+        st.ineffectiveCompressionCount = 1;
         return false;
       }
       return true;
     }
     // 失败冷却
-    if (Date.now() < this.summaryFailureCooldownUntil) {
+    if (Date.now() < st.summaryFailureCooldownUntil) {
       return true;
     }
     return false;
@@ -273,17 +297,18 @@ export class CompactionManager {
    * @param originalTokens 压缩前的 token 数
    * @param compactedTokens 压缩后的 token 数
    */
-  recordCompressionEffect(originalTokens: number, compactedTokens: number): void {
+  recordCompressionEffect(originalTokens: number, compactedTokens: number, sessionId?: string): void {
     if (originalTokens <= 0) return;
+    const st = this.thrashState(sessionId);
     const savedRatio = 1 - compactedTokens / originalTokens;
     if (savedRatio < CompactionManager.INEFFECTIVE_RATIO) {
-      this.ineffectiveCompressionCount++;
-      this.antiThrashProbeGranted = false; // 探针已裁决：无效 → 立即重熔断
+      st.ineffectiveCompressionCount++;
+      st.antiThrashProbeGranted = false; // 探针已裁决：无效 → 立即重熔断
     } else {
       // 有效压缩 → 重置计数器（含恢复探针成功后的解除熔断）
-      this.ineffectiveCompressionCount = 0;
-      this.antiThrashRecoveryAt = 0;
-      this.antiThrashProbeGranted = false;
+      st.ineffectiveCompressionCount = 0;
+      st.antiThrashRecoveryAt = 0;
+      st.antiThrashProbeGranted = false;
     }
   }
 
@@ -330,19 +355,20 @@ export class CompactionManager {
    * @param reason 失败原因。"transient" 为瞬态错误（30s 冷却），
    *               "no_provider" 为无可用 provider（600s 冷却）。
    */
-  recordSummaryFailure(reason: "transient" | "no_provider" = "transient"): void {
+  recordSummaryFailure(reason: "transient" | "no_provider" = "transient", sessionId?: string): void {
     const cooldownMs = reason === "no_provider"
       ? CompactionManager.NO_PROVIDER_COOLDOWN_MS
       : CompactionManager.TRANSIENT_COOLDOWN_MS;
-    this.summaryFailureCooldownUntil = Date.now() + cooldownMs;
+    this.thrashState(sessionId).summaryFailureCooldownUntil = Date.now() + cooldownMs;
   }
 
-  /** 重置反抖动和冷却状态（用于测试或手动恢复）。 */
-  resetCompactionState(): void {
-    this.ineffectiveCompressionCount = 0;
-    this.antiThrashRecoveryAt = 0;
-    this.antiThrashProbeGranted = false;
-    this.summaryFailureCooldownUntil = 0;
+  /** 重置反抖动和冷却状态（用于测试或手动恢复）。传 sessionId 只重置该会话，否则清空全部。 */
+  resetCompactionState(sessionId?: string): void {
+    if (sessionId) {
+      this.antiThrashStates.delete(sessionId);
+      return;
+    }
+    this.antiThrashStates.clear();
   }
 
   // ── 历史媒体剥离（借鉴 hermes-agent _strip_historical_media） ──
@@ -470,7 +496,20 @@ export class CompactionManager {
       timestamp: new Date().toISOString(),
     };
 
-    // Store in-memory chain
+    // ★ 审计 Q7（2026-12-24）：buildSummary 只构造、不提交。此前在这里就把摘要链
+    // 追加进内存 + 落盘 data/compactions/<sid>.json，而调用方之后的防膨胀守卫
+    // 仍可能拒绝提交（history 原样保留）→ 磁盘上永久留下一条「从未生效」的压缩
+    // 记录，重启后 getCompactionChain 还会把它当真实历史喂回。提交点改为
+    // commitSummary()，由调用方在守卫通过后调用。
+    return compaction;
+  }
+
+  /**
+   * 提交一次压缩摘要：追加会话链 + 落盘。只应在调用方确认压缩结果已生效后调用
+   * （见审计 Q7：buildSummary 不再隐式提交）。
+   */
+  commitSummary(compaction: CompactionSummary): void {
+    const sessionId = compaction.parentSessionId;
     const chain = this.compactions.get(sessionId) || [];
     chain.push(compaction);
     this.compactions.delete(sessionId);
@@ -480,11 +519,7 @@ export class CompactionManager {
       const oldestKey = this.compactions.keys().next().value;
       if (oldestKey) this.compactions.delete(oldestKey);
     }
-
-    // Persist to disk
     this.persistCompaction(compaction);
-
-    return compaction;
   }
 
   /** Build system prompt injection for successor session */

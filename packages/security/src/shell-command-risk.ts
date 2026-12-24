@@ -77,19 +77,33 @@ const INJECTION_RULES: Array<{ id: string; re: RegExp; reason: string }> = [];
  *
  * @param kind "/" 根目录（目标恰为 /）；"home" 主目录（~ / $HOME 开头）
  */
-function hasRmDeleteTarget(command: string, kind: "/" | "home"): boolean {
+/** 受保护的根目录子目录（与硬线规则 rm_rf_system_dir 同口径）。 */
+const PROTECTED_SYSTEM_DIRS = /^\/(?:home|root|etc|usr|var|bin|sbin|boot|lib)(?:\/|\/\*)?$/;
+
+function hasRmDeleteTarget(command: string, kind: "/" | "home" | "system"): boolean {
   for (const inv of parseRmInvocations(command)) {
     if (!inv.flags.recursive && !inv.flags.force) continue;
-    const t = inv.target;
-    if (!t) continue;
-    const bare = t.replace(/^["']|["']$/g, "");
-    if (kind === "/") {
-      if (bare === "/") return true;
-    } else if (/^(~|\$HOME)(\/|$)/.test(bare)) {
-      return true;
+    // ★ 审计 2026-12-24（P1）：扫描**全部**操作数（此前只看首个），
+    //   `rm -rf ./node_modules /etc` 的后继破坏性目标被忽略；
+    //   并归一化 ${HOME}（此前只认字面 $HOME/~，`rm -rf ${HOME}` 漏判为 caution）。
+    for (const raw of inv.targets) {
+      const bare = normalizeRmTarget(raw);
+      if (kind === "/") {
+        if (bare === "/" || bare === "/*") return true;
+      } else if (kind === "system") {
+        if (PROTECTED_SYSTEM_DIRS.test(bare)) return true;
+      } else if (bare === "~" || bare === "$HOME" || bare.startsWith("~/") || bare.startsWith("$HOME/")) {
+        return true;
+      }
     }
   }
   return false;
+}
+
+/** 去外层引号并把 `${HOME}`/`${HOME}/x` 归一为 `$HOME`/`$HOME/x`（供目标判定）。 */
+function normalizeRmTarget(raw: string): string {
+  const bare = raw.replace(/^["']|["']$/g, "");
+  return bare.replace(/^\$\{HOME\}/, "$HOME");
 }
 
 /**
@@ -114,6 +128,7 @@ const CRITICAL_RULES: Array<{ id: string; re: RegExp | ((command: string) => boo
   // ── 根目录 / 主目录 / 整盘递归删除 ──
   { id: "rm_rf_root", re: (cmd) => hasRmDeleteTarget(cmd, "/"), reason: "递归强制删除根目录" },
   { id: "rm_rf_home", re: (cmd) => hasRmDeleteTarget(cmd, "home"), reason: "递归强制删除用户主目录" },
+  { id: "rm_rf_system", re: (cmd) => hasRmDeleteTarget(cmd, "system"), reason: "递归强制删除系统目录" },
   { id: "rm_rf_windows_root", re: /\brmdir\s+\/[sS]\s+\/[qQ]\s+[a-z]:\\?|\bdel\s+\/[sS]\s+\/[qQ]\s+[a-z]:\\?/i, reason: "递归强制删除整盘" },
   { id: "rm_rf_no_preserve", re: /--no-preserve-root/, reason: "使用 --no-preserve-root 删除受保护目录" },
   { id: "powershell_recursive_delete", re: /\b(Remove-Item|rd)\b[^\n]*-[rR][^\n]*-[fF]/, reason: "PowerShell 递归强制删除" },
@@ -301,6 +316,38 @@ function stripGitGlobalOptions(text: string): string {
   return text.replace(/\bgit\s+(?:(?:-C|--work-tree|--git-dir)(?:\s+|=)\S+\s+|(?:-c|--config-env)\s+\S+\s+)+/g, "git ");
 }
 
+/**
+ * 抽离被 **shell 解释器直接执行**的 heredoc / herestring 正文。
+ *
+ * ★ 审计 2026-12-24（P1）：`stripQuotedHeredocBodies` 把所有带引号 heredoc 正文
+ * 当数据替换成 `<<HEREDOC>`，对 `python3 <<'EOF'`（正文是数据）正确；但 `bash <<'EOF'`
+ * （无 `-c`，shell 从 stdin 读脚本执行）与 `bash <<< "rm -rf /"`（herestring）里，
+ * 正文是 shell **要执行的代码**。SHELL_CARRIER_RE 只认 `-c`/`eval`，于是这些
+ * 载体里的 `rm -rf /` / `mkfs` 被当数据剥离 → 判 safe/allow，绕过硬线。
+ *
+ * 只识别「纯 shell 解释器名 + 重定向」形态（数据型解释器如 python 不在列表内），
+ * 抽取正文用于地板扫描（拼回原文尾部），不改动 shellVisibleText 的掩码语义。
+ */
+// 纯 shell 解释器名（数据型解释器如 python 不在其中）
+const SHELL_INTERP = String.raw`\b(?:bash|sh|zsh|dash|ksh)\b`;
+// herestring：`bash <<< "rm -rf /"`（正文即代码）
+const HERESTRING_RE = new RegExp(SHELL_INTERP + String.raw`[^\n;&|]*?<<<\s*(?:"([^"]*)"|'([^']*)'|([^\s]+))`, "g");
+// heredoc（无 -c）：`bash <<'EOF'\n...\nEOF`
+const HEREDOC_RE = new RegExp(SHELL_INTERP + String.raw`[^\n;&|]*?<<-?\s*['"]?(\w+)['"]?[\r\n]([\s\S]*?)[\r\n]\s*\1\b`, "g");
+
+function shellExecutedHeredocBodies(command: string): string {
+  const bodies: string[] = [];
+  for (const m of command.matchAll(HERESTRING_RE)) {
+    const body = m[1] ?? m[2] ?? m[3];
+    if (body && body.trim()) bodies.push(body);
+  }
+  for (const m of command.matchAll(HEREDOC_RE)) {
+    const body = m[2];
+    if (body && body.trim()) bodies.push(body);
+  }
+  return bodies.join("\n");
+}
+
 /** 供规则匹配的「shell 实际执行内容」：ANSI-C 解码 + 去路径引号 + 引号数据掩码 + 引号 heredoc 正文剥离。 */
 export function shellVisibleText(command: string): string {
   const decoded = expandAnsiCQuotes(command);
@@ -329,10 +376,16 @@ export function assessShellCommand(command: string): ShellRiskAssessment {
   // 锚定规则（系统动词族）额外跑地板投影变体（wrapper 剥离 / 重定向空白化 /
   // 载体抽离）——投影必须读**原始命令**（cmd）而非掩码后的 visible：
   // `sh -c "reboot"` 的引号载荷在掩码里是数据，只有原文里 shell 才真正执行它。
-  const hardline = checkHardlineCore(normalized, cmd);
+  // ★ 审计 2026-12-24（P1）：shell 解释器直接执行的 heredoc/herestring 正文是代码，
+  //   拼进检测文本，否则 `bash <<'EOF' rm -rf / EOF` 会当数据放行（非锚定 rm 规则
+  //   只读第一个参数=掩码后文本，锚定规则只读原文投影，两者都看不见被剥离的正文）。
+  const execBodies = shellExecutedHeredocBodies(cmd);
+  const normalizedForFloor = execBodies ? normalizeCommand(`${normalized}\n${execBodies}`) : normalized;
+  const cmdForFloor = execBodies ? `${cmd}\n${execBodies}` : cmd;
+  const hardline = checkHardlineCore(normalizedForFloor, cmdForFloor);
   // dangerous 地板额外扫原始命令：SQL DROP / `sudo -S` 常出现在 -c 的引号载荷里，
   // 对 shell 是数据、对被调用的解释器却是代码（hermes approval_floors 同样读原文）。
-  const dangerousFloorRaw = checkDangerousHardline(normalizeCommand(cmd));
+  const dangerousFloorRaw = checkDangerousHardline(normalizeCommand(cmdForFloor));
   // SQL 解释器 -c 载荷：对 shell 是引号数据，对 SQL 引擎是代码（仅命中真实解释器调用）。
   const sqlInline = /(?:\b(?:psql|mysql|sqlcmd)\b[^\n]*\s-[ce]\s+|\bsqlite3\s+\S+\s+)["']?[^"'\n]*\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b/i.test(cmd);
   const dangerousFloor = dangerousFloorRaw.needsApproval || sqlInline

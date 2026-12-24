@@ -162,6 +162,30 @@ describe("assessShellCommand — 安全换行（heredoc / 引号内多行）", (
   });
 });
 
+describe("审计 2026-12-24（P1）：shell 解释器执行的 heredoc/herestring 正文是代码，非数据", () => {
+  it("bash <<'EOF' 里的 rm -rf / 被判定为 critical（不再当数据放行）", () => {
+    const a = assessShellCommand("bash <<'EOF'\nrm -rf /\nEOF");
+    expect(a.level).toBe("critical");
+    expect(decideShellCommand(STRICT, a)).not.toBe("allow");
+  });
+
+  it("sh/zsh/dash/ksh 的 heredoc 同样生效", () => {
+    for (const sh of ["sh", "zsh", "dash", "ksh"]) {
+      expect(assessShellCommand(`${sh} <<'EOF'\nmkfs.ext4 /dev/sda\nEOF`).level).toBe("critical");
+    }
+  });
+
+  it("herestring（bash <<< '...'）正文按代码检测", () => {
+    expect(assessShellCommand("bash <<< 'rm -rf /'").level).toBe("critical");
+    expect(assessShellCommand("bash <<< 'reboot'").hardlineReason).toBeTruthy();
+  });
+
+  it("数据型载体不受影响：python3/cat heredoc 正文仍是数据（safe）", () => {
+    expect(assessShellCommand("python3 <<'EOF'\nprint('rm -rf /')\nEOF").level).toBe("safe");
+    expect(assessShellCommand("cat <<'EOF'\nrm -rf / 是示例\nEOF").level).toBe("safe");
+  });
+});
+
 describe("hermes 对齐（2026-11-26）：按「实际执行内容」判定，不按裸语法", () => {
   // v32/v33 压测实证的 5 次误杀：模型写多行脚本、heredoc + 收尾命令、
   // for 循环里的 $(wc -c < "$f")，旧规则按「含换行 / 含 $()」整条硬拦，
@@ -287,14 +311,32 @@ describe("assessShellCommand — caution（放行但标记）", () => {
       "rm --force --recursive ./build",
       "rm -rf --force ./build",
       "rm --force -rf ./build",
-      // GNU 选项可在操作数之后：不得因首个目标非危险路径而降级为 safe
-      "rm dir -rf /",
     ]) {
       const a = assessShellCommand(cmd);
       expect(a.level, cmd).toBe("caution");
       expect(a.rule, cmd).toBe("recursive_delete_relative");
       expect(requiresApprovalForShellCommand(a)).toBe(false);
     }
+  });
+
+  it("★ 审计 2026-12-24（P1）：rm 多操作数——首个无害不掩盖后续破坏性目标（GNU 收集全部）", () => {
+    for (const cmd of [
+      "rm dir -rf /",
+      "rm -rf ./node_modules /",
+      "rm -rf ./a /etc",
+      "rm -rf ./a /usr",
+      "rm -rf ./build ${HOME}",
+    ]) {
+      const a = assessShellCommand(cmd);
+      expect(a.level, `应 critical: ${cmd}`).toBe("critical");
+    }
+    // 纯相对路径仍是 caution，不误升
+    expect(assessShellCommand("rm -rf ./build").level).toBe("caution");
+  });
+
+  it("★ 审计 2026-12-24（P1）：${HOME} 递归删除被判为 critical（此前漏判为 caution）", () => {
+    expect(assessShellCommand("rm -rf ${HOME}").level).toBe("critical");
+    expect(assessShellCommand("rm -rf ${HOME}/x").level).toBe("critical");
   });
 
   it("装包 / git 破坏性操作判为 caution", () => {

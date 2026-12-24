@@ -312,10 +312,8 @@ export class ChannelManager {
   async attachAdapter(adapter: ChannelAdapter): Promise<void> {
     this.adapters.set(adapter.type, adapter);
 
-    // Wire up message handler
-    if (this.messageHandler) {
-      adapter.onMessage(this.messageHandler);
-    }
+    // Wire up message handler — 必须经 handleIncomingMessage（入站安全链），见 inboundHandler
+    adapter.onMessage((msg) => this.inboundHandler(msg));
 
     // Wire up status change handler
     adapter.onStatusChange((status) => {
@@ -366,8 +364,21 @@ export class ChannelManager {
   setMessageHandler(handler: (msg: ChannelMessage) => Promise<void>): void {
     this.messageHandler = handler;
     for (const adapter of this.adapters.values()) {
-      adapter.onMessage(handler);
+      adapter.onMessage((msg) => this.inboundHandler(msg));
     }
+  }
+
+  /**
+   * 适配器回调的统一入口。
+   *
+   * ★ 审计 2026-12-24（P0）：此前 attachAdapter / setMessageHandler 把业务 handler
+   * 原样挂到 adapter.onMessage，而 handleIncomingMessage（dmPolicy pairing/closed、
+   * 黑名单、入站去重、群聊防循环、message_received 钩子/ContentGuard）在生产代码
+   * 里零调用 —— 所有入站防护形同虚设，任何能给 bot 发消息的人都能直接驱动 Agent。
+   * 现在适配器只绑这一个包装器，handleIncomingMessage 结尾再调业务 handler。
+   */
+  private async inboundHandler(msg: ChannelMessage): Promise<void> {
+    await this.handleIncomingMessage(msg);
   }
 
   /** Handle an incoming message from any channel */

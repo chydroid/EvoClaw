@@ -486,7 +486,7 @@ describe("browser_act fill 参数校验（2026-12-22 审计修复）", () => {
   }
 
   /** browser_act 注册在 registerBrowserTools 下，需独立搭最小 harness */
-  function createActHarness(fillForm: Mock) {
+  function createActHarness(fillForm: Mock, permissionStatus: "approved" | "denied" | "pending" = "approved") {
     const registered: ActRegistered[] = [];
     const executor = {
       registerTool(name: string, definition: ActRegistered["definition"], handler: ActRegistered["handler"]) {
@@ -495,7 +495,7 @@ describe("browser_act fill 参数校验（2026-12-22 审计修复）", () => {
     };
     const registry = new ServiceRegistry();
     registry.registerService("permissionManager", {
-      requestPermission: vi.fn(() => ({ id: "r1", status: "approved" })),
+      requestPermission: vi.fn(() => ({ id: "r1", status: permissionStatus })),
     });
     registerBrowserTools(
       executor as never,
@@ -545,6 +545,30 @@ describe("browser_act fill 参数校验（2026-12-22 审计修复）", () => {
     })) as Record<string, unknown>;
     expect(out.success).toBe(true);
     expect(out.fieldCount).toBe(1);
+    expect(fillForm).toHaveBeenCalledTimes(1);
+  });
+
+  it("submitAfter 填表走审批：待批时不填表、不提交（P1-12）", async () => {
+    // 修复前 submitAfter 由 fillForm 内部按 Enter 直接提交，绕过审批。
+    const fillForm = vi.fn(async () => undefined);
+    const h = createActHarness(fillForm, "pending");
+    const out = (await h.byName("browser_act").handler({
+      action: "fill",
+      fields: JSON.stringify([{ selector: "#q", value: "x", submitAfter: true }]),
+    })) as Record<string, unknown>;
+    expect(out.success).toBe(false);
+    expect(out.requiresPermission).toBe(true);
+    expect(fillForm).not.toHaveBeenCalled();
+  });
+
+  it("无 submitAfter 的填表无需审批（审批待批也照常填写）", async () => {
+    const fillForm = vi.fn(async () => undefined);
+    const h = createActHarness(fillForm, "pending");
+    const out = (await h.byName("browser_act").handler({
+      action: "fill",
+      fields: JSON.stringify([{ selector: "#q", value: "x" }]),
+    })) as Record<string, unknown>;
+    expect(out.success).toBe(true);
     expect(fillForm).toHaveBeenCalledTimes(1);
   });
 });

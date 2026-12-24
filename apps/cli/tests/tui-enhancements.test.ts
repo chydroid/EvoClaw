@@ -249,6 +249,25 @@ describe("TuiRepl 第二轮集成", () => {
     } finally { h.close(); }
   });
 
+  it("命令面板选中序号后真正执行命令（P2：前导斜杠未被剥离）", async () => {
+    // 事故：面板选择路径把 usage 的 "/help" 去斜杠后传入 handleSlash，
+    // 内部 slice(1) → "elp"，命中 default 报「未知命令」。修复后保留斜杠。
+    const h = await harness();
+    try {
+      const repl = h.repl as unknown as {
+        selectingCommands: boolean;
+        selectionCommands: Array<{ name: string; usage: string; summary: string }>;
+        onLine: (line: string) => Promise<void>;
+      };
+      repl.selectionCommands = [{ name: "help", usage: "/help", summary: "帮助" }];
+      repl.selectingCommands = true;
+      await repl.onLine("1");
+      // /help 输出快捷键说明；若被剥成 "elp" 则只会出现「未知命令」
+      expect(h.output()).toContain("快捷键");
+      expect(h.output()).not.toContain("未知命令");
+    } finally { h.close(); }
+  });
+
   it("/timestamps on 后消息带时间戳，/focus 切换收口静默", async () => {
     const h = await harness();
     try {

@@ -292,12 +292,21 @@ export function OpsPage() {
             </thead>
             <tbody>
               {failover.providers.map((p, i) => {
-                const pid = p.id || p.name || `provider-${i}`;
+                // ★ 审计 2026-12-24：真实字段是 providerId（ProviderHealth）。旧实现读
+                // p.id/p.name（从未存在）→ 重置按钮传 undefined，服务端把它当「未指定」
+                // 清空全部熔断器；列也全空。
+                const pid = p.providerId || p.id || p.name || `provider-${i}`;
                 const circuitState = String(p.circuitState || "closed");
                 const isResetting = resettingProvider === pid;
+                // 成功率由累计计数计算（旧 successRateEma 字段不存在）
+                const successRate = typeof p.successRateEma === "number"
+                  ? p.successRateEma
+                  : (typeof p.totalRequests === "number" && p.totalRequests > 0
+                    ? 1 - (p.totalFailures ?? 0) / p.totalRequests
+                    : undefined);
                 return (
                   <tr key={pid}>
-                    <td style={s.td}>{p.name || p.id || "-"}</td>
+                    <td style={s.td}>{p.name || p.providerId || p.id || "-"}</td>
                     <td style={s.td}>
                       <span style={{
                         padding: "2px 8px", borderRadius: "10px", fontSize: "11px", fontWeight: "bold",
@@ -308,12 +317,14 @@ export function OpsPage() {
                       </span>
                     </td>
                     <td style={s.td}>
-                      {typeof p.successRateEma === "number" ? `${Math.round(p.successRateEma * 100)}%` : "-"}
+                      {typeof successRate === "number" ? `${Math.round(successRate * 100)}%` : "-"}
                     </td>
-                    <td style={s.td}>{p.dynamicPriority ?? "-"}</td>
+                    <td style={s.td}>
+                      {p.dynamicPriority ?? p.failureCount ?? "-"}
+                    </td>
                     <td style={s.td}>
                       <button
-                        onClick={() => handleResetFailover(p.id)}
+                        onClick={() => handleResetFailover(pid)}
                         disabled={isResetting}
                         style={{
                           padding: "3px 10px", borderRadius: "6px",

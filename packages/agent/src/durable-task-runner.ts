@@ -161,11 +161,12 @@ export class DurableTaskRunner {
     this.persist();
   }
 
-  /** 标记为 running（续跑开始时） */
+  /** 标记为 running（续跑开始时）。终态（completed/failed/cancelled）不可被改回。 */
   markRunning(id: string): void {
     this.ensureLoaded();
     const task = this.tasks.get(id);
     if (!task) return;
+    if (task.status === "completed" || task.status === "cancelled") return;
     task.status = "running";
     task.updatedAt = Date.now();
     this.persist();
@@ -255,12 +256,12 @@ export class DurableTaskRunner {
     const task = this.tasks.get(id);
     if (!task) return;
     if (task.status === "completed" || task.status === "cancelled") return;
-    if (!this.resumeDriver) {
-      process.stderr.write(`[DurableTaskRunner] No resume driver set; task ${id} stays parked\n`);
-      return;
-    }
     if (this.activeResume.has(id)) {
       process.stdout.write(`[DurableTaskRunner] Task ${id} already resuming; skip\n`);
+      return;
+    }
+    if (!this.resumeDriver) {
+      process.stderr.write(`[DurableTaskRunner] No resume driver set; task ${id} stays parked\n`);
       return;
     }
     this.activeResume.add(id);

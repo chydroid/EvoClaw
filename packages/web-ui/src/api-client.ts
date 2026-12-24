@@ -52,7 +52,17 @@ async function fetchJSON<T>(path: string, init?: RequestInit, timeoutMs?: number
     throw apiErrorFromNetworkFailure(err, path);
   }
   if (!res.ok) throw apiErrorFromResponse(res.status, await res.text().catch(() => ""), path);
-  return res.json() as Promise<T>;
+  // ★ 审计 2026-12-24：204/205 与空体 2xx 没有 JSON 正文（服务端 secrets 撤销/删除
+  // 走 `res.status(204).end()`）。旧实现一律 res.json()，抛「Unexpected end of JSON
+  // input」→ 调用方 catch 误报失败且不刷新列表（条目仍在，用户以为没删掉）。
+  if (res.status === 204 || res.status === 205) return undefined as T;
+  const text = await res.text();
+  if (text.length === 0) return undefined as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw apiErrorFromResponse(res.status, text, path);
+  }
 }
 
 async function get<T>(path: string, signal?: AbortSignal, timeoutMs?: number): Promise<T> {
@@ -685,6 +695,38 @@ export interface ReplyRef {
   channelId: string; threadId?: string;
 }
 
+/**
+ * ★ 审计 2026-12-24：把 /chain 响应归一成 ReplyRef 列表。
+ * 兼容两种服务端形态：新投影（数组）、旧 ReplyChainContext（{ chain: ReplyRef[] }）；
+ * 元素若是 ReplyRef 记录的 chainId/childId 形态（无 id）则按 childId 兜底，
+ * 时间戳兼容 ISO 字符串 / 毫秒数。任何非数组输入都返回 []（不让 .map 崩溃）。
+ */
+export function normalizeReplyChain(raw: unknown): ReplyRef[] {
+  const arr = Array.isArray(raw)
+    ? raw
+    : (raw && typeof raw === "object" && Array.isArray((raw as { chain?: unknown }).chain)
+      ? (raw as { chain: unknown[] }).chain
+      : []);
+  const str = (v: unknown): string => (typeof v === "string" ? v : "");
+  const ts = (v: unknown): string => {
+    if (typeof v === "string") return v;
+    if (typeof v === "number") return new Date(v).toISOString();
+    return "";
+  };
+  return arr
+    .filter((r): r is Record<string, unknown> => !!r && typeof r === "object")
+    .map((r) => ({
+      id: str(r.id) || str(r.childId),
+      ...(str(r.parentId) ? { parentId: str(r.parentId) } : {}),
+      rootId: str(r.rootId),
+      author: str(r.author),
+      content: str(r.content),
+      timestamp: ts(r.timestamp),
+      channelId: str(r.channelId) || str(r.channel),
+      ...(str(r.threadId) ? { threadId: str(r.threadId) } : {}),
+    }));
+}
+
 export const replyRefApi = {
   list: (opts?: { channelId?: string; rootId?: string }) => {
     const params = new URLSearchParams();
@@ -699,8 +741,10 @@ export const replyRefApi = {
     get<{ tree: { nodes: Record<string, ReplyRef>; edges: Array<{ from: string; to: string }> } }>(
       `/api/reply-refs/${encodeURIComponent(rootId)}/tree`,
     ),
+  // ★ 审计 2026-12-24：服务端可能回传 ReplyChainContext（chain 为对象）的旧形态，
+  // 类型放宽为 unknown，由 normalizeReplyChain 归一。
   getChain: (rootId: string) =>
-    get<{ chain: ReplyRef[] }>(`/api/reply-refs/${encodeURIComponent(rootId)}/chain`),
+    get<{ chain: unknown }>(`/api/reply-refs/${encodeURIComponent(rootId)}/chain`),
 };
 
 // ═══════════════════════════════════════════════
@@ -887,11 +931,27 @@ export interface AuditResponse {
   alerts: AuditAlert[];
 }
 
+/**
+ * ★ 审计 2026-12-24：服务端字段来自 ModelFailoverManager.ProviderHealth
+ * （providerId / totalRequests / totalFailures / avgLatencyMs / active），
+ * 旧类型写的 id/name/successRateEma/dynamicPriority 从未存在——OpsPage 的
+ * Provider/成功率/优先级列恒「-」，且单条重置传 undefined → 服务端清空**全部**熔断器。
+ * 保留旧字段为可选（兼容其它潜在消费方），以真实字段为准。
+ */
 export interface FailoverProviderHealth {
+  providerId?: string;
+  circuitState?: string;
+  failureCount?: number;
+  totalRequests?: number;
+  totalFailures?: number;
+  avgLatencyMs?: number;
+  lastError?: string;
+  active?: boolean;
+  /** 活熔断态（协议层合并 ProviderHealthTracker） */
+  liveTripped?: boolean;
   id?: string;
   name?: string;
   enabled?: boolean;
-  circuitState?: string;
   successRateEma?: number;
   dynamicPriority?: number;
   currentKeyIndex?: number;

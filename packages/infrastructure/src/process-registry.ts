@@ -676,12 +676,20 @@ export class ProcessRegistry {
     if (!sessionKey) return [];
     const taken: WatchEvent[] = [];
     const kept: WatchEvent[] = [];
+    const takenIds = new Set<string>();
     for (const event of this.completionQueue) {
       const session = this.running.get(event.sessionId) ?? this.finished.get(event.sessionId);
-      if (session?.sessionKey === sessionKey) taken.push(event);
-      else kept.push(event);
+      if (session?.sessionKey === sessionKey) {
+        taken.push(event);
+        takenIds.add(event.sessionId);
+      } else kept.push(event);
     }
     this.completionQueue = kept;
+    // ★ 审计 2026-12-24（P1-11）：本会话的完成事件已被取走并回投 → 同一事务内
+    //   标记已消费。旧实现不标记，finished 会话被 retainedForDelivery 永久豁免：
+    //   pruneExpired 永远剪不掉它（内存/进程表只增不减），且同会话的
+    //   watch_match 事件已被静默过滤丢弃、永远不会触发 markConsumed。
+    for (const id of takenIds) this.completionConsumed.add(id);
     return taken;
   }
 
@@ -905,6 +913,10 @@ export class ProcessRegistry {
       pid: s.pid,
       cwd: s.cwd,
       startedAt: s.startedAt,
+      // ★ 审计 2026-12-24（P2-5）：finishedAt 必须随 checkpoint 落盘。旧实现丢弃它，
+      //   重启恢复后 finished 会话以 null 回填，pruneExpired 退回 startedAt 计龄——
+      //   长任务一恢复就立即过期被剪掉（日志读取窗口丢失）。
+      finishedAt: s.finishedAt,
       hostStartTime: s.hostStartTime,
       exited: s.exited,
       exitCode: s.exitCode,

@@ -149,6 +149,28 @@ describe("SessionArchiveStore", () => {
     expect(r.newlyArchived).toBe(0);
   });
 
+  it("★ 审计 Q8：transcript 被压缩重写成「不同内容」后，旧游标失效、未归档历史照常归档", async () => {
+    await store.archiveOlderTurns("sess-rw", makeTurns(30), longTerm, 10);
+    const firstCursor = store.readArchivedCount("sess-rw");
+    expect(firstCursor).toBeGreaterThan(0);
+    // 模拟压缩：同长度但内容整体改写（前 firstCursor 条已不是归档过的那批）
+    const rewritten = makeTurns(30).map((t, i) => ({ ...t, content: i < firstCursor ? `压缩摘要 ${i}` : t.content }));
+    const r = await store.archiveOlderTurns("sess-rw", rewritten, longTerm, 10);
+    // 指纹失配 → 游标归零 → 重写后的前缀被重新归档（重复优于丢失）
+    expect(r.alreadyArchived).toBe(0);
+    expect(r.newlyArchived).toBe(r.keepFrom);
+    expect(longTerm.entries.some((e) => e.content.includes("压缩摘要 0"))).toBe(true);
+  });
+
+  it("★ 审计 Q8：前缀未变时游标仍然有效（仅追加不重复归档）", async () => {
+    await store.archiveOlderTurns("sess-app", makeTurns(30), longTerm, 10);
+    const first = store.readArchivedCount("sess-app");
+    const grown = [...makeTurns(30), ...makeTurns(6).map((t, i) => ({ ...t, content: `${t.content}+${i}` }))];
+    const r = await store.archiveOlderTurns("sess-app", grown, longTerm, 10);
+    expect(r.alreadyArchived).toBe(first);
+    expect(r.newlyArchived).toBe(r.keepFrom - first);
+  });
+
   it("历史不足窗口时不产生任何归档", async () => {
     const r = await store.archiveOlderTurns("sess-5", makeTurns(4), longTerm, 10);
     expect(r.keepFrom).toBe(0);

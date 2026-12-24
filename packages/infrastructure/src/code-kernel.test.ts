@@ -163,4 +163,14 @@ describeIfPython("CodeKernelRegistry（会话持久 Python kernel）", () => {
     fs.rmSync(fresh, { recursive: true, force: true });
     reg.dispose();
   });
+
+  it("P1-9：大段中文输出跨 pipe chunk 边界不得出现 U+FFFD（逐 chunk toString 腐蚀）", async () => {
+    reg = new CodeKernelRegistry({ maxSessionKernels: 1, idleTimeoutMs: 3600_000, enableReaper: false });
+    // 每字符 3 字节、总约 300KB：远超 64KB 管道块，帧行必然跨 chunk 边界被切开
+    const r = await cell("u", "print('中' * 100_000)");
+    expect(r.status).toBe("success");
+    expect(r.stdout.includes("\uFFFD")).toBe(false);
+    expect(r.stdout.startsWith("中")).toBe(true);
+  }, 30_000);
+
 });

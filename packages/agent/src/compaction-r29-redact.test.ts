@@ -185,6 +185,8 @@ describe("R29 C11：LLM/prepared 替换后的兜底（successor prompt / 记忆 
         { role: "user", content: "普通问题" },
         { role: "assistant", content: "普通回答" },
       ]);
+      // ★ 审计 Q7：buildSummary 不再隐式落盘，此处显式提交一次作为基线
+      cm.commitSummary(base);
       // 直接调私有落盘口（磁盘是泄漏终点站，必须独立兜底）
       (cm as unknown as { persistCompaction(c: typeof base): void }).persistCompaction({
         ...base,

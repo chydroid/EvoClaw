@@ -1235,6 +1235,84 @@ describe("llm-caller > parseStreamingResponse 流式 usage 捕获（P1-1）", ()
     name: "empty-stream-provider", model: "gpt-4o", baseURL: "https://api.openai.com/v1",
     provider: "openai", id: "p-empty-stream",
   } as unknown as Parameters<typeof parseStreamingResponse>[1];
+  // ── ★ 审计 2026-12-24（P1-5）：工具调用聚合 ──
+  it("缺 index 的两个 delta 调用不被并成一个（参数 JSON 不损坏）", async () => {
+    const stream = [
+      sse({ choices: [{ delta: { tool_calls: [{ id: "call_a", function: { name: "read_a", arguments: "{\"path\":\"a\"}" } }] } }] }),
+      sse({ choices: [{ delta: { tool_calls: [{ id: "call_b", function: { name: "read_b", arguments: "{\"path\":\"b\"}" } }] } }] }),
+      "data: [DONE]\n\n",
+    ];
+    const result = await parseStreamingResponse(fakeResponse(emptyEventStream(stream)), streamProvider, Date.now(), vi.fn(), fakeParseDeps().deps);
+    expect(result).not.toBeNull();
+    const calls = (result!.message as { tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }> }).tool_calls ?? [];
+    expect(calls).toHaveLength(2);
+    expect(calls.map((c) => c.function.name)).toEqual(["read_a", "read_b"]);
+    expect(calls[0].function.arguments).toBe("{\"path\":\"a\"}");
+    expect(calls[1].function.arguments).toBe("{\"path\":\"b\"}");
+  });
+
+  it("缺 id 的多个调用回退 id 互异（不再同循环内重复）", async () => {
+    const stream = [
+      sse({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: "x", arguments: "{}" } }] } }] }),
+      sse({ choices: [{ delta: { tool_calls: [{ index: 1, function: { name: "y", arguments: "{}" } }] } }] }),
+      "data: [DONE]\n\n",
+    ];
+    const result = await parseStreamingResponse(fakeResponse(emptyEventStream(stream)), streamProvider, Date.now(), vi.fn(), fakeParseDeps().deps);
+    const calls = (result!.message as { tool_calls?: Array<{ id: string }> }).tool_calls ?? [];
+    expect(calls).toHaveLength(2);
+    expect(calls[0].id).toBeTruthy();
+    expect(calls[1].id).toBeTruthy();
+    expect(calls[0].id).not.toBe(calls[1].id);
+  });
+
+  it("Anthropic 缺 index 的 input_json_delta 归并到最近开始的工具块（不拼到第一个块）", async () => {
+    const stream = [
+      sse({ type: "message_start", message: { usage: { input_tokens: 5, output_tokens: 0 } } }),
+      sse({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "tu_0", name: "a" } }),
+      sse({ type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "tu_1", name: "b" } }),
+      sse({ type: "content_block_delta", delta: { type: "input_json_delta", partial_json: "{\"k\":2}" } }),
+      sse({ type: "message_stop" }),
+    ];
+    const result = await parseStreamingResponse(fakeResponse(emptyEventStream(stream)), streamProvider, Date.now(), vi.fn(), fakeParseDeps().deps);
+    const calls = (result!.message as { tool_calls?: Array<{ function: { name: string; arguments: string } }> }).tool_calls ?? [];
+    expect(calls).toHaveLength(2);
+    const byName = Object.fromEntries(calls.map((c) => [c.function.name, c.function.arguments]));
+    expect(byName.b).toBe("{\"k\":2}");
+    expect(byName.a).toBe("");
+  });
+
+  /** 先发一个 chunk 再让流 error（模拟 SSE body 阶段读取中断）。 */
+  function erroringStream(firstChunk: string): ReadableStream<Uint8Array> {
+    const encoder = new TextEncoder();
+    return new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(encoder.encode(firstChunk));
+        c.error(new Error("aborted"));
+      },
+    });
+  }
+
+  it("★ 审计 2026-12-24（P1-2）：用户取消（abortSignal 已触发）期间 body 读错不记 provider 失败、不返回半截工具调用", async () => {
+    const { deps, recordProviderFailure } = fakeParseDeps();
+    const ac = new AbortController();
+    ac.abort();
+    (deps as unknown as { abortSignal?: AbortSignal }).abortSignal = ac.signal;
+    // 半截 tool_call（参数 JSON 未闭合），随后流 error
+    const first = sse({ choices: [{ delta: { tool_calls: [{ index: 0, id: "call_x", function: { name: "shell_exec", arguments: "{\"command\":\"rm -rf /tmp/b" } }] } }] });
+    const result = await parseStreamingResponse(fakeResponse(erroringStream(first)), streamProvider, Date.now(), vi.fn(), deps);
+    // 取消：不返回可执行的 tool_calls，也不把失败记到 provider 健康度
+    expect(result).toBeNull();
+    expect(recordProviderFailure).not.toHaveBeenCalled();
+  });
+
+  it("对照：非取消（无 abort）的 body 读错仍记账并可部分恢复", async () => {
+    const { deps, recordProviderFailure } = fakeParseDeps();
+    const first = sse({ choices: [{ delta: { content: "Hello partial" } }] });
+    await parseStreamingResponse(fakeResponse(erroringStream(first)), streamProvider, Date.now(), vi.fn(), deps);
+    // 非取消：body 读错照常计入 provider 健康度（与取消路径形成对照）
+    expect(recordProviderFailure).toHaveBeenCalledTimes(1);
+  });
+
   function fakeResponse(stream: ReadableStream<Uint8Array>) {
     return { ok: true, status: 200, statusText: "OK", body: stream, text: async () => "", json: async () => ({}) } as unknown as Parameters<typeof parseStreamingResponse>[0];
   }
@@ -3805,6 +3883,139 @@ describe("R11 GAP-20 — 错误体有界读", () => {
     const recorded = String(recordFailure.mock.calls[0][1]);
     expect(recorded.length).toBeLessThan(200 * 1024); // 64KB 上限 + chunk 超冲 + 分类包装
     expect(recorded).toContain("Z".repeat(1024)); // 前缀内容在
+  });
+
+  // ★ 审计 2026-12-24：流式模式下（onProgress 存在 → useStreaming）错误体同样
+  // 必须可读。旧实现 nativeFetch 对非 2xx 只缓冲不进 body stream → 读 body 恒得
+  // 空串 → 400 上下文超长被分类成 format_error（拉黑 provider），而不是
+  // context_overflow（触发压缩）。同一响应带/不带 onProgress 必须同判。
+  it("流式模式（onProgress）下 400 context_length_exceeded 仍判 context_overflow", async () => {
+    const { port, close } = errorServer((_req, res) => {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        error: { message: "This model's maximum context length is 128000 tokens. context_length_exceeded", type: "invalid_request_error" },
+      }));
+    });
+    await new Promise<void>((r) => setTimeout(r, 50));
+
+    const progress = vi.fn();
+    const result = await callLLMOnce(
+      openAIProvider(port),
+      [{ role: "user", content: "hi" }],
+      [],
+      "auto",
+      progress,
+      minimalDeps(),
+    );
+    close();
+
+    expect(result).not.toBeNull();
+    expect(result!.classifiedError?.type).toBe("context_overflow");
+  });
+
+  it("流式模式下 429 计费/quota 错误体可见（不被当 format_error）", async () => {
+    const { port, close } = errorServer((_req, res) => {
+      res.writeHead(429, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "You exceeded your current quota, please check your plan and billing details", code: "insufficient_quota" } }));
+    });
+    await new Promise<void>((r) => setTimeout(r, 50));
+
+    const result = await callLLMOnce(
+      openAIProvider(port),
+      [{ role: "user", content: "hi" }],
+      [],
+      "auto",
+      vi.fn(),
+      minimalDeps(),
+    );
+    close();
+
+    expect(result).not.toBeNull();
+    const t = String(result!.classifiedError?.type ?? "");
+    expect(t).not.toBe("format_error");
+  });
+
+  // ★ 审计 2026-12-24（P1-5 / P2-3）：非流式路径
+  it("非流式 OpenAI 工具调用缺 id → 出站补唯一 id（sanitizer 不再丢 tool 结果）", async () => {
+    const { port, close } = errorServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: null, tool_calls: [
+          { type: "function", function: { name: "a", arguments: "{}" } },
+          { type: "function", function: { name: "b", arguments: "{}" } },
+        ] } }],
+        usage: { total_tokens: 1, prompt_tokens: 1, completion_tokens: 0 },
+      }));
+    });
+    await new Promise<void>((r) => setTimeout(r, 50));
+    const result = await callLLMOnce(openAIProvider(port), [{ role: "user", content: "hi" }], [], "auto", undefined, minimalDeps());
+    close();
+    const calls = (result!.message as { tool_calls?: Array<{ id: string }> }).tool_calls ?? [];
+    expect(calls).toHaveLength(2);
+    expect(calls[0].id).toBeTruthy();
+    expect(calls[1].id).toBeTruthy();
+    expect(calls[0].id).not.toBe(calls[1].id);
+  });
+
+  it("非流式 Anthropic stop_reason=max_tokens → truncatedByLength=true（P2-3）", async () => {
+    const { port, close } = errorServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        content: [{ type: "text", text: "partial answer" }],
+        stop_reason: "max_tokens",
+        usage: { input_tokens: 10, output_tokens: 5 },
+      }));
+    });
+    await new Promise<void>((r) => setTimeout(r, 50));
+    const anthropicProvider = {
+      ...openAIProvider(port),
+      provider: "anthropic",
+    } as unknown as Parameters<typeof callLLMOnce>[0];
+    const result = await callLLMOnce(anthropicProvider, [{ role: "user", content: "hi" }], [], "auto", undefined, minimalDeps());
+    close();
+    expect(result).not.toBeNull();
+    expect(result!.truncatedByLength).toBe(true);
+  });
+
+  // ★ 审计 2026-12-24（P1-8）：models 级联不被按 provider.id 键控的 skip list 击穿。
+  // 单 provider、models:["missing","good"]；首模型返回 404 → 次模型必须仍被尝试并成功。
+  it("models 级联：首个模型 404 不拖累同 provider 的备用模型（P1-8）", async () => {
+    isolateSkipList();
+    const seenModels: string[] = [];
+    const { port, close } = errorServer((_req, res, raw) => {
+      const body = JSON.parse(raw || "{}");
+      seenModels.push(String(body.model ?? ""));
+      if (body.model === "missing-model") {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "The model `missing-model` does not exist", code: "model_not_found" } }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: "ANSWER-FROM-GOOD" }, finish_reason: "stop" }],
+        usage: { total_tokens: 5, prompt_tokens: 3 },
+      }));
+    });
+    await new Promise<void>((r) => setTimeout(r, 50));
+    const prov = {
+      ...openAIProvider(port),
+      id: `cascade-${RUN_TAG}`,
+      name: `cascade-${RUN_TAG}`,
+      models: ["missing-model", "good-model"],
+    } as unknown as LLMCallerDeps["providers"][number];
+    const result = await tryCallLLM(minimalDeps({ providers: [prov] }), {
+      message: "hi",
+      systemPrompt: "SYS",
+      installedSkills: [],
+      providers: [prov],
+      startTime: Date.now(),
+      sessionId: `cascade-sess-${RUN_TAG}`,
+      pendingPermissions: [],
+    });
+    close();
+    expect(seenModels).toContain("missing-model");
+    expect(seenModels).toContain("good-model");
+    expect(result!.reply).toContain("ANSWER-FROM-GOOD");
   });
 });
 

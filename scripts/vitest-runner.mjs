@@ -130,4 +130,10 @@ if (watchdog) clearInterval(watchdog);
 // 运行结束时不删除本次 run 目录：删除动作本体是存活 worker fetch 竞态之源
 // （历史教训见上方清理说明）。此目录会在下一次测试启动时被「开始前清理」回收，
 // 测试侧写入的 SKILL.md / _i18n.json / mkdtemp 等内容一并清除。
-process.exit(vitest ? 0 : 1);
+//
+// ★ T1（2026-12-24 审计）：退出码必须继承 process.exitCode。startVitest 在任何
+//   测试结果下都返回 ctx 对象（仅环境包未安装时返回 undefined），失败只置
+//   process.exitCode = 1；旧实现 `process.exit(vitest ? 0 : 1)` 把失败覆盖成 0，
+//   `pnpm test` / CI 对红灯一律报绿（已用故意失败的 /tmp 用例实测：EXIT=0）。
+process.exitCode ??= vitest ? 0 : 1;
+process.exit(process.exitCode);

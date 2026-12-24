@@ -56,6 +56,9 @@ export const DEFAULT_COLUMNS: BoardColumn[] = [
   { id: "todo", name: "To Do", taskStatuses: ["todo"] },
   { id: "in_progress", name: "In Progress", taskStatuses: ["in_progress"], wipLimit: 3 },
   { id: "review", name: "Review", taskStatuses: ["review"] },
+  // ★ 审计 2026-12-24：blockTask() 会把任务置为 "blocked"，但旧默认列没有该状态
+  // → 依赖阻塞的任务从看板所有列消失。补 Blocked 列承接。
+  { id: "blocked", name: "Blocked", taskStatuses: ["blocked"] },
   { id: "done", name: "Done", taskStatuses: ["done"] },
 ];
 

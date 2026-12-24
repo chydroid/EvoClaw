@@ -2876,6 +2876,14 @@ export class SkillManager {
 
     for (const [key, value] of Object.entries(config)) {
       if (key.startsWith("_")) continue;
+      // ★ 审计 2026-12-24（P0）：GET /api/skills/:id 把敏感键回传为掩码 "****"，
+      // 前端原样提交（用户未改动）时旧实现把 "****" 当真实值持久化进 _config.json，
+      // 技能鉴权永久失败且无法自愈。值仍是掩码占位符 = 用户未修改 → 保留原值。
+      // 服务端 maskSkillConfig 的掩码占位符恰为 "****"（原值含掩码时原样回传，
+      // 不会产生派生掩码）——只认精确相等，避免误跳过正文里含 **** 的普通值。
+      // 掩码 = 「用户未改动」：有原值则保留原值；无原值则整个跳过（否则会凭空
+      // 落一个 "****" 凭证）。
+      if (value === "****") continue;
       skill.config[key] = value;
       if (ocMeta?.requires?.env?.includes(key)) {
         envMeta[key] = {

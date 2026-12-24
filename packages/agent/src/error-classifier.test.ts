@@ -952,3 +952,59 @@ describe("★ F1/F3 归族：reason 与行为标志必须一致", () => {
     }
   });
 });
+
+// ═══════════════════════════════════════════════════════════
+// ★ 审计 2026-12-24（P1-7）：5xx 路由先于 4xx 措辞表 / 裸数字模式。
+// 旧实现里 RATE_LIMIT/BILLING/PAYLOAD_TOO_LARGE 的措辞表（含裸 402/413/429）
+// 在 5xx 分支之前命中，把瞬时 5xx 判成确定性失败：健康 provider 被拉黑、
+// 502 触发压缩、503 overloaded 判 model_not_found。
+// ═══════════════════════════════════════════════════════════
+describe("5xx 不污染为 4xx 语义（P1-7）", () => {
+  const is5xxTransient = (r: ReturnType<typeof classifyLLMError>) => {
+    expect(r.retryable).toBe(true);
+    expect(r.shouldSkipProvider).toBe(false);
+    expect(r.shouldCompact).toBe(false);
+  };
+
+  it("500 文本含裸 402（trace id 片段）不判 billing", () => {
+    const r = classifyLLMError(500, "Error 500 trace=ab402cd upstream failed");
+    expect(r.type).not.toBe("billing");
+    is5xxTransient(r);
+  });
+
+  it("500 文本含裸 429（request id 片段）仍按 5xx 处理", () => {
+    const r = classifyLLMError(500, "request 1429 failed");
+    is5xxTransient(r);
+  });
+
+  it("503 overloaded 不判 model_not_found", () => {
+    const r = classifyLLMError(503, "Service temporarily unavailable: model is currently not available, overloaded");
+    expect(r.type).not.toBe("model_not_found");
+    expect(r.reason).toBe("overloaded");
+    is5xxTransient(r);
+  });
+
+  it("502 文本含裸 413（proxy error 413 bytes）不判 payload_too_large/不压缩", () => {
+    const r = classifyLLMError(502, "Bad Gateway 502: proxy error 413 bytes");
+    expect(r.type).not.toBe("payload_too_large");
+    expect(r.shouldCompact).toBe(false);
+    is5xxTransient(r);
+  });
+
+  it("5xx 壳内的上下文超长措辞仍判 context_overflow 并压缩", () => {
+    const r = classifyLLMError(500, "Bad Gateway: maximum context length is 128000 tokens, context_length_exceeded");
+    expect(r.type).toBe("context_overflow");
+    expect(r.shouldCompact).toBe(true);
+  });
+
+  it("真正的 429 仍判 rate_limit（4xx 分支不受影响）", () => {
+    const r = classifyLLMError(429, "Rate limit reached for requests");
+    expect(r.type).toBe("rate_limit");
+    expect(r.retryable).toBe(true);
+  });
+
+  it("真正的 402 仍判 billing（4xx 分支不受影响）", () => {
+    const r = classifyLLMError(402, "Payment required");
+    expect(r.type).toBe("billing");
+  });
+});

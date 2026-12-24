@@ -249,7 +249,12 @@ export class RotatingFileAppender {
     }
   }
 
-  /** 关闭流（优雅关闭时调用）。 */
+  /**
+   * 关闭流（优雅关闭时调用）。
+   * ★ 审计 2026-12-24（P1-10）：滚动进行中（异步 rotate 的 end 回调尚未执行）时
+   *   缓冲区里的 pendingBuffer 若直接丢弃，进程退出前的这批日志永久丢失。
+   *   关闭前同步落盘，再丢弃。
+   */
   close(): void {
     if (this.state.stream) {
       try {
@@ -258,6 +263,15 @@ export class RotatingFileAppender {
         // ignore
       }
       this.state.stream = null;
+    }
+    if (this.state.pendingBuffer.length > 0) {
+      const buffered = this.state.pendingBuffer;
+      this.state.pendingBuffer = [];
+      try {
+        fs.appendFileSync(this.config.filePath, buffered.join(""), { encoding: "utf8" });
+      } catch (err) {
+        process.stderr.write(`[RotatingFileAppender] Flush pending on close failed: ${err}\n`);
+      }
     }
   }
 

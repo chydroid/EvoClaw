@@ -63,6 +63,8 @@ function createMockCompactionManager() {
       summaries.set(sessionId, summary);
       return summary;
     },
+    // ★ Q7：buildSummary 只构造，需显式 commitSummary 提交摘要链
+    commitSummary: () => {},
     _summaries: summaries,
   } as any;
 }

@@ -261,4 +261,39 @@ describe("LastKnownGoodConfig", () => {
       expect(() => lkg.snapshot({ test: true })).not.toThrow();
     });
   });
+
+  // P2-3：快照曾以 0644 落盘且含 jwtSecret 明文
+  describe("secret redaction + 0600 (P2-3)", () => {
+    it("按 redactPaths 把敏感叶子替换为 ***，且不改入参", () => {
+      const config = {
+        auth: { jwtSecret: "super-secret-value-123", tokenExpiry: "24h" },
+        llmProviders: [{ id: "x", apiKey: "sk-live-key", model: "m" }],
+        server: { port: 3000 },
+      };
+      const snap = lkg.snapshot(config, "s", [
+        "auth.jwtSecret",
+        "llmProviders.*.apiKey",
+      ]);
+      expect((snap.content.auth as Record<string, unknown>).jwtSecret).toBe("***");
+      expect((snap.content.auth as Record<string, unknown>).tokenExpiry).toBe("24h");
+      expect((snap.content.llmProviders as Array<Record<string, unknown>>)[0].apiKey).toBe("***");
+      expect((snap.content.llmProviders as Array<Record<string, unknown>>)[0].model).toBe("m");
+      expect((snap.content.server as Record<string, unknown>).port).toBe(3000);
+      // 入参未被修改
+      expect(config.auth.jwtSecret).toBe("super-secret-value-123");
+    });
+
+    it("快照文件落盘权限为 0600", () => {
+      const snap = lkg.snapshot({ auth: { jwtSecret: "x" } }, "s", ["auth.jwtSecret"]);
+      const mode = fs.statSync(path.join(tmpDir, `${snap.id}.json`)).mode & 0o777;
+      expect(mode).toBe(0o600);
+    });
+
+    it("落盘内容不含明文密钥", () => {
+      const snap = lkg.snapshot({ auth: { jwtSecret: "leaky-plaintext-secret" } }, "s", ["auth.jwtSecret"]);
+      const raw = fs.readFileSync(path.join(tmpDir, `${snap.id}.json`), "utf-8");
+      expect(raw).not.toContain("leaky-plaintext-secret");
+      expect(raw).toContain("***");
+    });
+  });
 });

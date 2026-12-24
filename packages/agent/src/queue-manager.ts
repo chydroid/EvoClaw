@@ -383,9 +383,12 @@ export class QueueManager {
     const laneState = this.laneStates.get(lane);
     laneState?.activeTaskIds.delete(itemId);
 
-    // Remove from queue (keep for history if needed)
+    // ★ Q2（2026-12-24 审计）：已完成项必须从队列摘除——此前只改 status="done"
+    // 留在数组里，GET /api/queue 把已完成任务当活跃队列展示，累计 10 条后
+    // POST /api/queue/enqueue 的 queue.length >= 10 永久 429 堵死该会话。
     const queue = this.queues.get(item.sessionId);
     if (queue) {
+      this.queues.set(item.sessionId, queue.filter(q => q.id !== itemId));
       this.persistQueue(item.sessionId);
     }
 
@@ -497,6 +500,8 @@ export class QueueManager {
 
   /** Clear the queue for a session */
   clearQueue(sessionId: string): void {
+    // ★ Q6：与 enqueue/persistQueue 同一校验，防 `${sessionId}.json` 目录穿越 unlink
+    this.validateSessionId(sessionId);
     // 清理 processing Map 中属于该 session 的条目
     const itemIdsToClean = new Set<string>();
     for (const [itemId, item] of this.processing) {
@@ -591,14 +596,20 @@ export class QueueManager {
    */
   clearLane(lane: QueueLane): number {
     let cleared = 0;
+    const touchedSessions: string[] = [];
     for (const [sessionId, queue] of this.queues) {
       const before = queue.length;
       const filtered = queue.filter(q => q.lane !== lane);
       const removed = before - filtered.length;
       if (removed > 0) {
         this.queues.set(sessionId, filtered);
+        touchedSessions.push(sessionId);
         cleared += removed;
       }
+    }
+    // ★ Q2：清空车道后必须持久化受影响会话，否则重启后旧车道任务复活
+    for (const sessionId of touchedSessions) {
+      this.persistQueue(sessionId);
     }
 
     // 仅清除非活跃的 activeTaskIds：正在 processing 中的任务保留其 ID
@@ -897,9 +908,12 @@ export class QueueManager {
     if (!this.config.persistQueue) return;
     try {
       const queue = this.queues.get(sessionId);
-      if (!queue || queue.length === 0) return;
-
       const filePath = path.join(this.config.dataDir, `${sessionId}.json`);
+      // ★ Q2：队列变空时必须同步删除磁盘文件，否则 removeItem 删空后重启复活。
+      if (!queue || queue.length === 0) {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+        return;
+      }
       // 原子写入：写临时文件 + fsync + rename，避免部分写入导致文件损坏。
       // 与 @evoclaw/infrastructure 的 atomicWriteFile 同源模式（此处为同步版本，
       // 因为 persistQueue 的所有调用方均为同步签名）。

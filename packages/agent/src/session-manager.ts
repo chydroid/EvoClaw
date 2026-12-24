@@ -37,6 +37,8 @@ export interface SessionConfig {
 }
 
 export interface SessionLock {
+  /** ★ 审计 Q5：锁归属的 agent。同一 sessionId 跨 agent 是两棵树，必须各自持锁。 */
+  agentId: string;
   sessionId: string;
   lockPath: string;
   acquiredAt: number;
@@ -454,7 +456,7 @@ export class SessionManager {
 
   /** Append a turn to the transcript with automatic write-lock protection. */
   appendTurn(agentId: string, sessionId: string, turn: SessionTurn): void {
-    this.withLock(agentId, sessionId, () => {
+    const done = this.withLock(agentId, sessionId, () => {
       // ── 短时窗重复写入保护 ──
       // 事故：一条用户消息被拆成 2 个子任务时，每个子任务各自持久化了一条
       // assistant turn，随后外层汇总又把这两段完整内容再写一遍，
@@ -485,7 +487,13 @@ export class SessionManager {
         }
         this.updateSessionMeta(session);
       }
+      return true;
     });
+    // ★ 审计 Q5：拿不到锁时 withLock 返回 null，此前 appendTurn 静默返回——这一轮
+    // 问答在 transcript 里永久缺失且无人知晓。抛错让调用方（均已 try/catch）记账。
+    if (!done) {
+      throw new Error(`[SessionManager] appendTurn skipped: write lock unavailable for session "${sessionId}" (agent "${agentId}")`);
+    }
   }
 
   /** Load full session (metadata + turns) */
@@ -534,9 +542,10 @@ export class SessionManager {
   }): SessionLock | null {
     const timeoutMs = options?.timeoutMs ?? this.config.writeLockTimeoutMs ?? 60000;
     const allowReentrant = options?.allowReentrant ?? false;
+    const lockKey = this.lockKey(agentId, sessionId);
 
     // Check if already held by this process
-    const existing = this.activeLocks.get(sessionId);
+    const existing = this.activeLocks.get(lockKey);
     if (existing) {
       if (allowReentrant) {
         existing.reentrant = true;
@@ -553,8 +562,7 @@ export class SessionManager {
 
     // R23H：锁文件名与 JSONL 层 sessionFilePath 同 sanitize 纪律（sessionId 里的
     // `..`/`/` 此前可让锁文件逃出 .locks 目录）——锁是并发护栏，撞名合并可接受
-    const lockName = sessionId.replace(/[^a-zA-Z0-9_-]/g, "_") || "empty";
-    const lockPath = path.join(lockDir, `${lockName}.lock`);
+    const lockPath = path.join(lockDir, `${lockKey}.lock`);
     const pid = process.pid;
     const startedAt = Date.now();
 
@@ -564,6 +572,7 @@ export class SessionManager {
         try {
           fs.writeFileSync(lockPath, String(pid), { flag: "wx" });
           const lock: SessionLock = {
+            agentId,
             sessionId,
             lockPath,
             acquiredAt: Date.now(),
@@ -571,7 +580,7 @@ export class SessionManager {
             reentrant: false,
             reentrantCount: 1,
           };
-          this.activeLocks.set(sessionId, lock);
+          this.activeLocks.set(lockKey, lock);
           return lock;
         } catch (writeErr: any) {
           if (writeErr.code !== "EEXIST") throw writeErr;
@@ -632,9 +641,10 @@ export class SessionManager {
   }): Promise<SessionLock | null> {
     const timeoutMs = options?.timeoutMs ?? this.config.writeLockTimeoutMs ?? 60000;
     const allowReentrant = options?.allowReentrant ?? false;
+    const lockKey = this.lockKey(agentId, sessionId);
 
     // Check if already held by this process
-    const existing = this.activeLocks.get(sessionId);
+    const existing = this.activeLocks.get(lockKey);
     if (existing) {
       if (allowReentrant) {
         existing.reentrant = true;
@@ -651,8 +661,7 @@ export class SessionManager {
 
     // R23H：锁文件名与 JSONL 层 sessionFilePath 同 sanitize 纪律（sessionId 里的
     // `..`/`/` 此前可让锁文件逃出 .locks 目录）——锁是并发护栏，撞名合并可接受
-    const lockName = sessionId.replace(/[^a-zA-Z0-9_-]/g, "_") || "empty";
-    const lockPath = path.join(lockDir, `${lockName}.lock`);
+    const lockPath = path.join(lockDir, `${lockKey}.lock`);
     const pid = process.pid;
     const startedAt = Date.now();
 
@@ -662,6 +671,7 @@ export class SessionManager {
         try {
           fs.writeFileSync(lockPath, String(pid), { flag: "wx" });
           const lock: SessionLock = {
+            agentId,
             sessionId,
             lockPath,
             acquiredAt: Date.now(),
@@ -669,7 +679,7 @@ export class SessionManager {
             reentrant: false,
             reentrantCount: 1,
           };
-          this.activeLocks.set(sessionId, lock);
+          this.activeLocks.set(lockKey, lock);
           return lock;
         } catch (writeErr: any) {
           if (writeErr.code !== "EEXIST") throw writeErr;
@@ -720,12 +730,13 @@ export class SessionManager {
   /** Release a write lock. Reentrant locks must be released as many times as they were acquired. */
   releaseLock(lock: SessionLock): void {
     lock.reentrantCount--;
+    const lockKey = this.lockKey(lock.agentId, lock.sessionId);
     if (lock.reentrantCount > 0) {
-      this.activeLocks.set(lock.sessionId, lock);
+      this.activeLocks.set(lockKey, lock);
       return;
     }
 
-    this.activeLocks.delete(lock.sessionId);
+    this.activeLocks.delete(lockKey);
     try {
       if (fs.existsSync(lock.lockPath)) {
         fs.unlinkSync(lock.lockPath);
@@ -766,17 +777,42 @@ export class SessionManager {
     }
   }
 
+  /**
+   * 锁键/锁文件名：agentId::sessionId。
+   *
+   * ★ 审计 Q5（2026-12-24）：此前只用 sessionId——SessionManager 明确支持
+   * 「同一 sessionId 跨 agent 不串味」（各自 sessions/<agentId>/<sessionId>），
+   * 但锁却把两棵树合并成一把：A 写锁期间 B 的 appendTurn 直接拿锁失败、
+   * 被 withLock 静默吞掉（turn 丢失）。锁必须与落盘树一一对应。
+   */
+  private lockKey(agentId: string, sessionId: string): string {
+    const sanitize = (v: string): string => v.replace(/[^a-zA-Z0-9_-]/g, "_") || "empty";
+    return `${sanitize(agentId)}::${sanitize(sessionId)}`;
+  }
+
   /** Check if a session is currently locked */
-  isLocked(sessionId: string): boolean {
-    return this.activeLocks.has(sessionId);
+  isLocked(sessionId: string, agentId?: string): boolean {
+    if (agentId !== undefined) return this.activeLocks.has(this.lockKey(agentId, sessionId));
+    // 未给 agentId：任一 agent 持有即视为锁定（旧签名兼容）
+    for (const lock of this.activeLocks.values()) {
+      if (lock.sessionId === sessionId) return true;
+    }
+    return false;
   }
 
   /** Get the lock holder PID (if any) */
-  getLockHolder(sessionId: string): number | null {
-    const lock = this.activeLocks.get(sessionId);
-    if (lock) return lock.processId;
+  getLockHolder(sessionId: string, agentId?: string): number | null {
+    if (agentId !== undefined) {
+      const lock = this.activeLocks.get(this.lockKey(agentId, sessionId));
+      if (lock) return lock.processId;
+    } else {
+      for (const lock of this.activeLocks.values()) {
+        if (lock.sessionId === sessionId) return lock.processId;
+      }
+    }
+    agentId ??= "default";
 
-    const lockPath = path.join(this.getLockDir(), `${sessionId.replace(/[^a-zA-Z0-9_-]/g, "_") || "empty"}.lock`);
+    const lockPath = path.join(this.getLockDir(), `${this.lockKey(agentId, sessionId)}.lock`);
     if (!fs.existsSync(lockPath)) return null;
 
     try {

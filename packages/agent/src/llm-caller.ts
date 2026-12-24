@@ -398,6 +398,18 @@ export async function nativeFetch(
             // 错误体：只保留上限内的前缀
             if (!errorBodyCapped) {
               chunks.push(chunk);
+              // ★ 审计 2026-12-24：非 2xx 在流式模式下同样要进 body stream——
+              // 旧实现只缓冲不 enqueue，callLLMOnce 的 `!response.ok` 分支经
+              // readBoundedBodyText 读 body 恒得空串：400 上下文超长的措辞、
+              // 429 计费/quota 措辞、Retry-After 全部不可见 → 分类器退化为
+              // 无状态码文本分支（健康 provider 被拉黑、该压缩时不压缩）。
+              if (wantsStream && streamController) {
+                try {
+                  streamController.enqueue(new Uint8Array(chunk));
+                } catch {
+                  // stream 已 close/error：吞掉
+                }
+              }
               const total = chunks.reduce((n, c) => n + c.byteLength, 0);
               if (total >= ERROR_BODY_CAP_BYTES) {
                 errorBodyCapped = true;
@@ -3755,7 +3767,10 @@ function extractAnthropicContentBlocks(
   const blocks: Array<Record<string, unknown>> = [];
 
   if (typeof content === "string") {
-    blocks.push({ type: "text", text: content });
+    // ★ 审计 2026-12-24（P2-3）：带 tool_use 的 assistant 轮正文常为空串，
+    // 旧实现仍 push `{type:"text",text:""}` → Anthropic 侧空 text 块（部分网关 400）。
+    // 只在非空时产出 text 块。
+    if (content) blocks.push({ type: "text", text: content });
   } else if (Array.isArray(content)) {
     for (const partRaw of content as Array<unknown>) {
       const part = partRaw as AnthropicContentPart | null | undefined;
@@ -3904,6 +3919,25 @@ export function convertMessagesToAnthropic(
 }
 
 /**
+ * ★ 审计 2026-12-24（P1-5）：非流式工具调用 id 归一（缺失/重复 → 唯一 id）。
+ * 参数结构原样保留（只动 id）。
+ */
+function normalizeToolCallIds<T extends { id?: string }>(calls: T[] | undefined): T[] | undefined {
+  if (!Array.isArray(calls) || calls.length === 0) return calls;
+  const seen = new Set<string>();
+  return calls.map((c) => {
+    const id = typeof c.id === "string" ? c.id : "";
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      return c;
+    }
+    const fresh = `tc_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+    seen.add(fresh);
+    return { ...c, id: fresh };
+  });
+}
+
+/**
  * Anthropic 非流式响应 → OpenAI Chat Completions 形状。
  * content blocks 中的 text 拼接为 content；tool_use blocks 转 tool_calls；
  * usage 的 input/output tokens 映射为 total/prompt/completion，并透传
@@ -3912,6 +3946,7 @@ export function convertMessagesToAnthropic(
 function convertAnthropicResponseToOpenAI(data: unknown): Record<string, unknown> {
   const d = (data ?? {}) as {
     content?: Array<Record<string, unknown>>;
+    stop_reason?: string | null;
     usage?: {
       input_tokens?: number;
       output_tokens?: number;
@@ -3948,9 +3983,19 @@ function convertAnthropicResponseToOpenAI(data: unknown): Record<string, unknown
   const usage = d.usage ?? {};
   const inputTokens = usage.input_tokens ?? 0;
   const outputTokens = usage.output_tokens ?? 0;
+  // ★ 审计 2026-12-24（P2-3）：旧转换不映射 stop_reason → 非流式 Anthropic 的
+  // `max_tokens` 截断永远读不到（truncatedByLength 恒 false）。流式路径
+  // （:4328）已归一，此处对齐：max_tokens→length，tool_use→tool_calls，
+  // end_turn/stop_sequence→stop。
+  const finishReason =
+    d.stop_reason === "max_tokens" ? "length"
+      : d.stop_reason === "tool_use" ? "tool_calls"
+        : d.stop_reason === "end_turn" || d.stop_reason === "stop_sequence" ? "stop"
+          : d.stop_reason ?? undefined;
   return {
     choices: [{
       message: messageObj,
+      ...(finishReason ? { finish_reason: finishReason } : {}),
     }],
     usage: {
       total_tokens: inputTokens + outputTokens,
@@ -3999,6 +4044,48 @@ async function readBoundedBodyText(response: NativeFetchResponse, maxBytes: numb
 }
 
 // ── parseStreamingResponse ──
+
+/** 流式聚合槽位分配：在已有键之后取下一个整数键（不覆盖已开始的调用）。 */
+function nextToolCallSlot(map: Map<number, { id: string }>): number {
+  let max = -1;
+  for (const k of map.keys()) if (typeof k === "number" && k > max) max = k;
+  return max + 1;
+}
+
+/** 按调用 id 找已分配的槽位（缺 index 的后续 delta 归并到同一调用）。 */
+function findToolCallSlotById(map: Map<number, { id: string }>, id: string): number | undefined {
+  for (const [k, v] of map) if (v.id && v.id === id) return k;
+  return undefined;
+}
+
+/** 最近一次开始（最大键）的工具块槽位（Anthropic 缺 index 的增量回退）。 */
+function latestToolCallSlot(map: Map<number, { id: string }>): number | undefined {
+  let max: number | undefined;
+  for (const k of map.keys()) if (typeof k === "number" && (max === undefined || k > max)) max = k;
+  return max;
+}
+
+/**
+ * ★ 审计 2026-12-24（P1-5）：给聚合出的工具调用补齐缺失/重复的 id。
+ * 旧回退 `tc.id || \`tc_${Date.now()}\`` 在同一个 .map 内恒相同 → 下一轮请求
+ * 的 sanitizeApiMessages 按 id 折叠重复 tool_call_id，丢掉一个工具结果
+ * （模型看到“结果不存在”，重发副作用工具）。这里保证：非空、跨调用唯一。
+ */
+function finalizeToolCalls(
+  entries: Iterable<{ id: string; name: string; arguments: string }>,
+): Array<{ id: string; type: "function"; function: { name: string; arguments: string } }> | undefined {
+  const seen = new Set<string>();
+  const out: Array<{ id: string; type: "function"; function: { name: string; arguments: string } }> = [];
+  for (const tc of entries) {
+    let id = tc.id;
+    if (!id || seen.has(id)) {
+      id = `tc_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+    }
+    seen.add(id);
+    out.push({ id, type: "function", function: { name: tc.name, arguments: tc.arguments } });
+  }
+  return out.length > 0 ? out : undefined;
+}
 
 export async function parseStreamingResponse(
   response: NativeFetchResponse,
@@ -4292,8 +4379,12 @@ export async function parseStreamingResponse(
                   }
                 } else if (d?.type === "input_json_delta" && d.partial_json) {
                   // 工具参数 JSON 分片累积
-                  const idx = chunk.index ?? 0;
-                  const existing = toolCallsMap.get(idx);
+                  // ★ 审计 2026-12-24（P1-5）：缺 index 时旧实现回退 0，会把
+                  // 第二个（及以后）工具块的参数拼到第一个块上。回退到“最近
+                  // 开始的工具块”（input_json_delta 在协议上总跟随其
+                  // content_block_start）。
+                  const idx = typeof chunk.index === "number" ? chunk.index : latestToolCallSlot(toolCallsMap);
+                  const existing = idx === undefined ? undefined : toolCallsMap.get(idx);
                   if (existing) existing.arguments += d.partial_json;
                 } else if (d?.type === "thinking_delta" && d.thinking) {
                   // 推理增量（Anthropic extended thinking）：与 reasoning_content 同路径
@@ -4415,9 +4506,19 @@ export async function parseStreamingResponse(
 
           if (choice.delta.tool_calls) {
             for (const tc of choice.delta.tool_calls) {
-              const existing = toolCallsMap.get(tc.index);
+              // ★ 审计 2026-12-24（P1-5）：缺 index 的 delta 旧实现全落到
+              // `Map.get(undefined)` 同一键 → 两个独立调用的 name/arguments
+              // 被拼成一个（参数 JSON 直接损坏）。有 id 时按 id 归并；既无
+              // index 也无 id 时分配新的单调槽位（视为新调用）。
+              const byId = typeof tc.id === "string" && tc.id
+                ? findToolCallSlotById(toolCallsMap, tc.id)
+                : undefined;
+              const slot = typeof tc.index === "number"
+                ? tc.index
+                : byId ?? nextToolCallSlot(toolCallsMap);
+              const existing = toolCallsMap.get(slot);
               if (!existing) {
-                toolCallsMap.set(tc.index, {
+                toolCallsMap.set(slot, {
                   id: tc.id || "",
                   name: tc.function?.name || "",
                   arguments: tc.function?.arguments || "",
@@ -4470,6 +4571,15 @@ export async function parseStreamingResponse(
 
   // 流读取错误时，记录失败指标并尝试流式恢复（fix-4）
   if (streamReadError) {
+    // ★ 审计 2026-12-24（P1-2）：用户/外部取消（abortSignal 已触发）不是 provider
+    // 故障。旧实现把它当 stream_read_error 记账（连续两次取消即熔断），并在
+    // 「部分流恢复」里把半截 tool_calls 修好返回 → 取消后仍派发副作用工具。
+    // 取消一律不记失败、不做部分恢复；返回 null，由 tryCallLLM 的轮首 abort
+    // 检查收尾（round-top 与 6902 的 null 分支都已按 abort 豁免）。
+    if (deps.abortSignal?.aborted) {
+      asyncLog(`[AgentModelExecutor] Stream read aborted (user/external cancel) for ${provider.name} — not recording as provider failure\n`);
+      return null;
+    }
     const obs = deps.registry?.resolveService<any>("observability");
     if (obs) {
       const latency = Date.now() - startTime;
@@ -4515,13 +4625,7 @@ export async function parseStreamingResponse(
           `(partial was ${content.length} chars)\n`,
         );
         // 构造 tool_calls（与正常路径一致）
-        const recoveredToolCalls = toolCallsMap.size > 0
-          ? Array.from(toolCallsMap.entries()).map(([, tc]) => ({
-              id: tc.id || `tc_${Date.now()}`,
-              type: "function" as const,
-              function: { name: tc.name, arguments: tc.arguments },
-            }))
-          : undefined;
+        const recoveredToolCalls = finalizeToolCalls(toolCallsMap.values());
         // ── 4a reasoning promotion（对齐 Hermes extract_content_or_reasoning）──
         // 流中断恢复后正文为空但推理含完整答案 → 晋升推理为 content；
         // 工具轮（有 tool_calls）不晋升（空正文在工具轮是合法形态）。
@@ -4552,13 +4656,7 @@ export async function parseStreamingResponse(
 
   const latency = Date.now() - startTime;
 
-  const toolCalls = toolCallsMap.size > 0
-    ? Array.from(toolCallsMap.entries()).map(([, tc]) => ({
-        id: tc.id || `tc_${Date.now()}`,
-        type: "function",
-        function: { name: tc.name, arguments: tc.arguments },
-      }))
-    : undefined;
+  const toolCalls = finalizeToolCalls(toolCallsMap.values());
 
   // 流结束时 flush 清洗器，处理持留的缓冲区
   const flushedTail = tagScrubber.flush();
@@ -5091,12 +5189,16 @@ const response = await nativeFetch(apiURL, {
     if (!msg.tool_calls?.length && !visibleContent.trim() && rc && String(rc).trim()) {
       msg.content = String(rc);
     }
+    // ★ 审计 2026-12-24（P1-5）：非流式响应原样透传 msg.tool_calls，缺 id 的调用
+    // 会以 `undefined` 进入历史 → 下一轮 sanitizeApiMessages 丢弃其 tool 结果
+    // （网关 400 或模型重发副作用工具）。此处补齐/去重。
+    const normalizedToolCalls = normalizeToolCallIds(msg.tool_calls);
 
     return {
       message: {
         role: msg.role || "assistant",
         content: msg.content ?? null,
-        tool_calls: msg.tool_calls,
+        tool_calls: normalizedToolCalls,
       },
       tokensUsed: Number((data.usage as Record<string, unknown>)?.total_tokens ?? 0) || 0,
       promptTokens: Number((data.usage as Record<string, unknown>)?.prompt_tokens ?? 0) || 0,
@@ -5587,7 +5689,12 @@ export async function tryCallLLM(
     // 借鉴 hermes-agent 的 auth failover 持久化机制：
     // provider 发生 AUTH/BILLING 等 non-transient 错误后，加入 skip list，
     // 同 session 内不再重复尝试（TTL 5 分钟后自动重试）。
-    const skipEntry = getProviderSkipList().shouldSkip(sessionId, provider.id);
+    // ★ 审计 2026-12-24（P1-8）：skip 键必须含模型。`models` 级联把同一
+    // provider 展开成多个 {id 相同, model 不同} 的条目；旧键只有 provider.id →
+    // 首个模型 404（model_not_found）把整个 provider 拉黑，配置的备用模型 5 分钟
+    // 内不再被尝试。
+    const skipKey = `${provider.id}::${provider.model ?? ""}`;
+    const skipEntry = getProviderSkipList().shouldSkip(sessionId, skipKey);
     if (skipEntry) {
       asyncLog(
         `[LLMCaller] Skipping provider "${provider.name}" — in skip list (reason: ${skipEntry.reason}, expires in ${Math.round((skipEntry.expiresAt - Date.now()) / 1000)}s)\n`,
@@ -6800,6 +6907,11 @@ if (deps.contextPruningManager && !prunerNoop) {
         const result = await callLLMOnce(callProvider, callMessages, tools, tc, onProgress, deps, trace, includeAccumulatedReplyInTokenEvents);
 
         if (!result) {
+          // ★ 审计 2026-12-24（P1-2）：用户取消导致的 null 不算 provider 失败。
+          if (deps.abortSignal?.aborted) {
+            asyncLog(`[AgentModelExecutor] LLM call aborted for session "${sessionId}" — not counting as provider failure\n`);
+            break;
+          }
           consecutiveErrors++;
           consecutiveDeterministicEmpty++;
           recordProviderFailure(provider.name);
@@ -7139,7 +7251,7 @@ if (deps.contextPruningManager && !prunerNoop) {
           if (classified.shouldSkipProvider) {
             process.stderr.write(`[AgentModelExecutor] Skipping provider "${provider.name}" due to ${classified.type} (non-transient)\n`);
             // R1-2: 持久化到 skip list，同 session 内不再重复尝试
-            getProviderSkipList().add(sessionId, provider.id, classified.type);
+            getProviderSkipList().add(sessionId, skipKey, classified.type);
             // ★ v36：退出原因如实描述**本次**失败。此前所有 non-transient 跳过
             //   都记 "guardrail_halt"，终末说明会谎称「某个工具调用被安全策略阻止」
             //   （实际是 provider 拒了请求，根本没跑工具）。工具循环护栏仍然用
@@ -8765,7 +8877,10 @@ if (deps.contextPruningManager && !prunerNoop) {
           // 的第二次写入被误判为重复而**静默跳过**，风险高于收益。
           if (IDEMPOTENT_TOOLS.has(toolName)) {
             cleanIdempotencyCache();
-            const cacheKey = argsKey;
+            // ★ 审计 2026-12-24（P1-3）：键必须含会话 + 工作区根。旧键只有
+            // `工具:参数`，会话 B（或 POST /api/workspace 切到另一工作区后）用
+            // 相同 {path,content} 写文件时 handler 根本不被调用——静默跳过写入。
+            const cacheKey = `${sessionId}::${deps.workspacePath ?? ""}::${argsKey}`;
             const cached = idempotencyCache.get(cacheKey);
             if (cached && Date.now() - cached.timestamp < IDEMPOTENCY_TTL) {
               asyncLog(`[AgentModelExecutor] Idempotent cache hit for ${toolName}\n`);
@@ -8982,9 +9097,6 @@ if (deps.contextPruningManager && !prunerNoop) {
               if (deps.toolResultCache && !NO_RESULT_CACHE_TOOLS.has(toolName)) {
                 deps.toolResultCache.set(argsKey, { result: toolResult, timestamp: Date.now() });
               }
-              if (IDEMPOTENT_TOOLS.has(toolName)) {
-                idempotencyCache.set(argsKey, { result: toolResult, timestamp: Date.now() });
-              }
 
               // ★ 只在**真的执行过搜索类工具**时才注入。
               // 事故（2026-10-07 15:2x）：`skill_manage` 明明返回
@@ -9050,6 +9162,12 @@ if (deps.contextPruningManager && !prunerNoop) {
               //   只记一条（ok:false），且不计入成功数。
               const failure = extractToolFailure(toolName, rawResult);
               const semanticallyFailed = failure !== null && failure !== undefined;
+              // ★ 审计 2026-12-24（P1-3）：幂等缓存只收**成功**结果（键同读取侧）。
+              // 旧实现先写缓存再判失败：file_write 返回「文件已被外部修改」也被
+              // 缓存 5 分钟，模型修正磁盘状态后同参重试一直拿到旧失败。
+              if (IDEMPOTENT_TOOLS.has(toolName) && !semanticallyFailed) {
+                idempotencyCache.set(`${sessionId}::${deps.workspacePath ?? ""}::${argsKey}`, { result: toolResult, timestamp: Date.now() });
+              }
               if (semanticallyFailed) {
                 failedTools.push({ name: toolName, error: failure, target: extractToolTarget(toolName, args) });
                 asyncLog(

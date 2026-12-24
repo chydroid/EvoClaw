@@ -197,4 +197,45 @@ describe("Logger 文件日志集成", () => {
       expect(line!).toMatch(/^\[.+?\] \[INFO\] \[s1\] \[gateway\] format test/);
     });
   });
+  describe("审计 2026-12-24 P2-2：SENSITIVE_KEYS 大小写/分隔符变体", () => {
+    it("大写/驼峰/kebab 变体都脱敏", () => {
+      logger.info("test", "redaction", {
+        Authorization: "Bearer abc.def.ghi",
+        API_KEY: "plain-secret-value",
+        AccessToken: "tok-xyz",
+        "api-key": "kebab-secret",
+        NORMAL_FIELD: "visible",
+      });
+      const entry = logger.getRecentEntries({ limit: 1 })[0];
+      const data = entry.data as Record<string, unknown>;
+      expect(data.Authorization).toBe("[REDACTED]");
+      expect(data.API_KEY).toBe("[REDACTED]");
+      expect(data.AccessToken).toBe("[REDACTED]");
+      expect(data["api-key"]).toBe("[REDACTED]");
+      // 非敏感键保留
+      expect(data.NORMAL_FIELD).toBe("visible");
+    });
+  });
+
+
+  describe("审计 2026-12-24 P2-1：循环引用不爆栈", () => {
+    it("日志 data 含循环引用时脱敏不抛 RangeError，循环位点为 [Circular]", () => {
+      const a: Record<string, unknown> = { token: "secret-x" };
+      a.self = a;
+      expect(() => logger.info("t", "circular", { a })).not.toThrow();
+      const data = logger.getRecentEntries({ limit: 1 })[0].data as Record<string, unknown>;
+      const nested = data.a as Record<string, unknown>;
+      expect(nested.token).toBe("[REDACTED]");
+      expect(nested.self).toBe("[Circular]");
+    });
+
+    it("非循环的共享引用仍完整展开（祖先链移出后不误判）", () => {
+      const shared = { v: 1 };
+      logger.info("t", "shared", { x: shared, y: shared });
+      const data = logger.getRecentEntries({ limit: 1 })[0].data as Record<string, unknown>;
+      expect(data.x).toEqual({ v: 1 });
+      expect(data.y).toEqual({ v: 1 });
+    });
+  });
+
 });

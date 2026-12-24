@@ -46,14 +46,15 @@ export const SCHED_DANGEROUS_PATTERNS: RegExp[] = [
  */
 function isSchedulerRmBlocked(command: string): boolean {
   for (const inv of parseRmInvocations(command)) {
-    const t = inv.target;
-    if (!t) continue;
-    const quoted = t.startsWith('"') || t.startsWith("'");
-    const bare = t.replace(/^["']|["']$/g, "");
-    if (bare.startsWith("/")) {
-      if (quoted ? inv.flags.recursive || inv.flags.force : inv.flags.recursive) return true;
-    } else if (inv.flags.recursive && inv.flags.force && /^(\$HOME|\$\{HOME\}|~|\*|--no-preserve-root|\.)/.test(bare)) {
-      return true;
+    // ★ 审计 2026-12-24：扫描全部操作数（此前只看首个，`rm -rf ./x /` 漏判）
+    for (const raw of inv.targets) {
+      const quoted = raw.startsWith('"') || raw.startsWith("'");
+      const bare = raw.replace(/^["']|["']$/g, "");
+      if (bare.startsWith("/")) {
+        if (quoted ? inv.flags.recursive || inv.flags.force : inv.flags.recursive) return true;
+      } else if (inv.flags.recursive && inv.flags.force && /^(\$HOME|\$\{HOME\}|~|\*|--no-preserve-root|\.)/.test(bare)) {
+        return true;
+      }
     }
   }
   return false;

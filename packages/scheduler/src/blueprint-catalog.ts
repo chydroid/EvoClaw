@@ -76,7 +76,7 @@ const BUILTIN_BLUEPRINTS: AutomationBlueprint[] = [
     title: "晨间简报",
     description: "每天早上自动汇总昨日重要动态",
     category: "daily",
-    scheduleTemplate: "0 ${time:HH:MM} * * *",
+    scheduleTemplate: "${time:MM} ${time:HH} * * *",
     promptTemplate: "汇总昨日的重要动态、新闻和待办事项，生成简洁的晨间简报。",
     slots: [
       { name: "time", type: "time", label: "发送时间", default: "09:00", help: "格式 HH:MM" },
@@ -89,7 +89,7 @@ const BUILTIN_BLUEPRINTS: AutomationBlueprint[] = [
     title: "工作日启动",
     description: "工作日早上提醒今日重点",
     category: "daily",
-    scheduleTemplate: "0 ${time:HH:MM} * * 1-5",
+    scheduleTemplate: "${time:MM} ${time:HH} * * 1-5",
     promptTemplate: "提醒用户今日重点事项和待办任务。",
     slots: [
       { name: "time", type: "time", label: "发送时间", default: "08:30" },
@@ -102,7 +102,7 @@ const BUILTIN_BLUEPRINTS: AutomationBlueprint[] = [
     title: "晚间收尾",
     description: "每日晚上提醒复盘今日工作",
     category: "daily",
-    scheduleTemplate: "0 ${time:HH:MM} * * *",
+    scheduleTemplate: "${time:MM} ${time:HH} * * *",
     promptTemplate: "提醒用户复盘今日完成的工作、未完成的任务和明日计划。",
     slots: [
       { name: "time", type: "time", label: "发送时间", default: "20:00" },
@@ -129,7 +129,7 @@ const BUILTIN_BLUEPRINTS: AutomationBlueprint[] = [
     title: "新闻摘要",
     description: "每日聚合科技/行业新闻摘要",
     category: "daily",
-    scheduleTemplate: "0 ${time:HH:MM} * * *",
+    scheduleTemplate: "${time:MM} ${time:HH} * * *",
     promptTemplate: "聚合今日科技和行业重要新闻，生成简洁摘要。",
     slots: [
       { name: "time", type: "time", label: "发送时间", default: "08:00" },
@@ -173,7 +173,7 @@ const BUILTIN_BLUEPRINTS: AutomationBlueprint[] = [
     title: "价格监控",
     description: "监控产品价格变动",
     category: "shopping",
-    scheduleTemplate: "0 ${time:HH:MM} * * *",
+    scheduleTemplate: "${time:MM} ${time:HH} * * *",
     promptTemplate: "检查产品 ${text:product} 的价格变动，如有降价则提醒用户。",
     slots: [
       { name: "time", type: "time", label: "检查时间", default: "10:00" },
@@ -187,7 +187,7 @@ const BUILTIN_BLUEPRINTS: AutomationBlueprint[] = [
     title: "习惯打卡",
     description: "每日习惯养成提醒",
     category: "daily",
-    scheduleTemplate: "0 ${time:HH:MM} * * *",
+    scheduleTemplate: "${time:MM} ${time:HH} * * *",
     promptTemplate: "提醒用户完成今日习惯打卡：${text:habit}。",
     slots: [
       { name: "time", type: "time", label: "打卡时间", default: "21:00" },
@@ -217,7 +217,7 @@ const BUILTIN_BLUEPRINTS: AutomationBlueprint[] = [
     title: "餐食规划",
     description: "每日餐食建议",
     category: "daily",
-    scheduleTemplate: "0 ${time:HH:MM} * * *",
+    scheduleTemplate: "${time:MM} ${time:HH} * * *",
     promptTemplate: "根据用户饮食偏好生成今日餐食建议。",
     slots: [
       { name: "time", type: "time", label: "发送时间", default: "11:00" },
@@ -230,7 +230,7 @@ const BUILTIN_BLUEPRINTS: AutomationBlueprint[] = [
     title: "每日学习",
     description: "每日推送一个知识点",
     category: "learning",
-    scheduleTemplate: "0 ${time:HH:MM} * * *",
+    scheduleTemplate: "${time:MM} ${time:HH} * * *",
     promptTemplate: "推送一个关于 ${text:topic} 的知识点或学习卡片。",
     slots: [
       { name: "time", type: "time", label: "推送时间", default: "14:00" },
@@ -244,7 +244,7 @@ const BUILTIN_BLUEPRINTS: AutomationBlueprint[] = [
     title: "感恩日记",
     description: "每晚提醒记录感恩事项",
     category: "daily",
-    scheduleTemplate: "0 ${time:HH:MM} * * *",
+    scheduleTemplate: "${time:MM} ${time:HH} * * *",
     promptTemplate: "提醒用户记录今日感恩的三件事。",
     slots: [
       { name: "time", type: "time", label: "提醒时间", default: "21:30" },
@@ -268,7 +268,9 @@ const BUILTIN_BLUEPRINTS: AutomationBlueprint[] = [
     title: "竞品监控",
     description: "定期监控竞品动态",
     category: "business",
-    scheduleTemplate: "0 ${time:HH:MM} * * ${weekdays:1-5}",
+    // ★ 审计 Q10：原模板引用 ${weekdays:1-5}，但该蓝图没有 weekdays slot →
+    //   占位符原样残留、cron 非法。按「工作日上午监控」语义写死 1-5。
+    scheduleTemplate: "${time:MM} ${time:HH} * * 1-5",
     promptTemplate: "检查竞品 ${text:competitor} 的最新动态和公告。",
     slots: [
       { name: "time", type: "time", label: "检查时间", default: "09:00" },
@@ -364,31 +366,38 @@ export function fillBlueprint(
     }
   }
 
-  // 解析时间值（HH:MM → HH MM 用于 cron）
+  // ★ 审计 Q10（2026-12-24）：时间槽位解析与校验。
+  //   旧模板写 "0 ${time:HH:MM} * * *"，解析器却把整段 ${time:HH:MM} 展开成
+  //   "HH MM"，拼出 "0 09 00 * * *"——6 字段非法 cron，定时任务永远建不出来
+  //   （而 /blueprint 仍回复「已创建」）。现在模板统一用 "${time:MM} ${time:HH}"，
+  //   此处先用原始 HH:MM 值解析 HH/MM 分段，再做范围校验（0-23 / 0-59）。
+  const scheduleValues: Record<string, string> = {};
   for (const slot of blueprint.slots) {
-    if (slot.type === "time" && merged[slot.name]) {
-      const parts = merged[slot.name].split(":");
-      if (parts.length !== 2 || !/^\d{1,2}$/.test(parts[0]) || !/^\d{2}$/.test(parts[1])) {
-        throw new BlueprintFillError(`slot "${slot.label}" 的时间格式无效: "${merged[slot.name]}"（应为 HH:MM）`);
-      }
-      // 在 scheduleTemplate 中，time slot 占位符期望的是 "HH MM" 格式
-      // 但我们的模板用的是 ${time:HH:MM}，所以直接传递原始值
-      // cron 表达式中 "0 9 * * *" 表示 9:00
-      // 模板 "0 ${time:HH:MM} * * *" → "0 09:00 * * *" 是无效的
-      // 需要特殊处理：time slot 在 scheduleTemplate 中应该展开为 "HH MM"
+    scheduleValues[slot.name] = merged[slot.name] ?? "";
+  }
+  const timeParts: Array<{ name: string; hh: string; mm: string }> = [];
+  for (const slot of blueprint.slots) {
+    if (slot.type !== "time" || !scheduleValues[slot.name]) continue;
+    const parts = scheduleValues[slot.name].split(":");
+    const hh = Number(parts[0]);
+    const mm = Number(parts[1]);
+    if (parts.length !== 2 || !/^\d{1,2}$/.test(parts[0]) || !/^\d{1,2}$/.test(parts[1])
+      || hh > 23 || mm > 59) {
+      throw new BlueprintFillError(`slot "${slot.label}" 的时间格式无效: "${scheduleValues[slot.name]}"（应为 HH:MM）`);
     }
+    const normH = String(hh).padStart(2, "0");
+    const normM = String(mm).padStart(2, "0");
+    timeParts.push({ name: slot.name, hh: normH, mm: normM });
+    scheduleValues[slot.name] = `${normH}:${normM}`;
+  }
+  let scheduleTemplate = blueprint.scheduleTemplate;
+  for (const t of timeParts) {
+    scheduleTemplate = scheduleTemplate
+      .replace(new RegExp(`\\$\\{${t.name}:HH\\}`, "g"), t.hh)
+      .replace(new RegExp(`\\$\\{${t.name}:MM\\}`, "g"), t.mm);
   }
 
-  // 特殊处理 time slot：在 scheduleTemplate 中替换为 "HH MM"
-  const scheduleValues: Record<string, string> = { ...merged };
-  for (const slot of blueprint.slots) {
-    if (slot.type === "time" && scheduleValues[slot.name]) {
-      const parts = scheduleValues[slot.name].split(":");
-      scheduleValues[slot.name] = `${parts[0]} ${parts[1]}`;
-    }
-  }
-
-  const cronExpression = resolveScheduleTemplate(blueprint.scheduleTemplate, scheduleValues);
+  const cronExpression = resolveScheduleTemplate(scheduleTemplate, scheduleValues);
   const prompt = resolvePromptTemplate(blueprint.promptTemplate, merged);
 
   return {

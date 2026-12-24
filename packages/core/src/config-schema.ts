@@ -243,6 +243,18 @@ export const CONFIG_SCHEMA: SchemaDefinition = {
   security: { type: "object", properties: SECURITY_SCHEMA, description: "Security settings" },
 };
 
+/**
+ * config.json 的顶层合法键集合。
+ *
+ * ★ P0-1（2026-12-24 审计）：热重载路径（ConfigWatcher → ConfigValidator.loadFromFile）
+ * 曾对整份 config.json 施加 CONFIG_SCHEMA 的 strict 校验，而生产配置文件天然含
+ * CONFIG_SCHEMA 之外的合法顶层键（server / auth / other …），于是任何一次热重载
+ * 都 100% 判非法 → markDegraded + 配置永不生效。顶层键是否合法改由本集合判定：
+ * 只拦截 schema 已知顶层段的拼写错误（gatewy/gateway 等）；非顶层键不受 strict 约束。
+ */
+const CONFIG_FILE_TOP_LEVEL_KEYS = new Set(Object.keys(CONFIG_SCHEMA));
+
+
 // ─── Config Validator ──────────────────────────────────────────────────────────
 
 export interface ConfigValidationResult {
@@ -312,6 +324,36 @@ function stripJson5Comments(source: string): string {
   return result;
 }
 
+/**
+ * 判断一个非 schema 顶层键是否疑似已知顶层段的拼写错误（编辑距离 <= 2）。
+ * 仅用于给出告警错误文案，命中时也只拦截「整段被误写的段名」而不会误杀
+ * server/auth 这类与 schema 段名相距很远的合法键。
+ */
+function findTopLevelTypo(key: string): string | null {
+  const lower = key.toLowerCase();
+  for (const known of CONFIG_FILE_TOP_LEVEL_KEYS) {
+    if (levenshteinLower(lower, known.toLowerCase()) <= 2) return known;
+  }
+  return null;
+}
+
+/** 小写化后的 Levenshtein 编辑距离（仅用于顶层段名拼写提示）。 */
+function levenshteinLower(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) dp[i][0] = i;
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      dp[i][j] = a[i - 1] === b[j - 1]
+        ? dp[i - 1][j - 1]
+        : 1 + Math.min(dp[i - 1][j - 1], dp[i - 1][j], dp[i][j - 1]);
+    }
+  }
+  return dp[m][n];
+}
+
 export class ConfigValidator {
   private schema: SchemaDefinition;
 
@@ -365,6 +407,36 @@ export class ConfigValidator {
     return result;
   }
 
+  /**
+   * 逐顶层段校验 config.json（热重载路径）。
+   *
+   * 只校验 CONFIG_SCHEMA 已知的顶层段（agent/gateway/llm/llmProviders/security）；
+   * 其余顶层键（server/auth/other…）属合法生产键，放行不校验。段内键仍按
+   * strict 校验（拦截拼写错误），校验通过后按段补齐默认值（仅作用于 schema 段）。
+   */
+  private validateConfigFile(config: unknown): ConfigValidationResult {
+    if (typeof config !== "object" || config === null || Array.isArray(config)) {
+      return { valid: false, errors: ["Root config must be an object"], warnings: [], data: {} };
+    }
+    const obj = config as Record<string, unknown>;
+    const errors: string[] = [];
+    for (const [key, value] of Object.entries(obj)) {
+      const field = CONFIG_SCHEMA[key];
+      if (!field) {
+        // 顶层段名疑似拼写错误时告警，但绝不因此拒绝整份配置
+        if (findTopLevelTypo(key) !== null) {
+          errors.push(`config.${key}: unknown configuration key`);
+        }
+        continue;
+      }
+      errors.push(...validateField(value, field, `config.${key}`));
+    }
+    if (errors.length > 0) {
+      return { valid: false, errors, warnings: [], data: {} };
+    }
+    return { valid: true, errors: [], warnings: [], data: this.applyDefaults(obj, CONFIG_SCHEMA) };
+  }
+
   /** Load and validate a config file (JSON or JSON5) */
   static loadFromFile(filePath: string): ConfigValidationResult {
     if (!fs.existsSync(filePath)) {
@@ -381,7 +453,7 @@ export class ConfigValidator {
 
       const config = JSON.parse(cleaned);
       const validator = new ConfigValidator();
-      return validator.validateAndFill(config);
+      return validator.validateConfigFile(config);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       if (message.includes("JSON")) {

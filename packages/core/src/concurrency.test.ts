@@ -104,6 +104,37 @@ describe("Semaphore", () => {
       await p;
       expect(acquired).toBe(true);
     });
+
+    it("缩容后再扩容回原上限不得唤醒等待者造成超发（P2-1）", async () => {
+      // 旧实现用 available + excessPermits 两套计数：max=2、2 个活跃 + 1 个等待者时，
+      // 先缩到 1 再扩回 2，扩容分支清 excessPermits 并唤醒等待者——此时活跃仍是 2
+      //（=新上限），却把第 3 个请求也放行 → 同时持有 3 个 permit（超发）。
+      const sem = new Semaphore(2);
+      let active = 0;
+      const r1 = await sem.acquire(); active++;
+      const r2 = await sem.acquire(); active++;
+      const third = sem.acquire().then((r) => { active++; return r; });
+      let thirdResolved = false;
+      third.then(() => { thirdResolved = true; });
+
+      sem.setMaxConcurrency(1);
+      sem.setMaxConcurrency(2);
+
+      // 让微任务/宏任务队列排空，确认等待者未被错误唤醒（活跃数不得超过新上限 2）
+      await new Promise((r) => setTimeout(r, 0));
+      expect(thirdResolved).toBe(false);
+      expect(active).toBe(2);
+      expect(sem.tryAcquire()).toBeNull();
+
+      // 释放一个活跃 permit 后才把空位交接给等待者
+      r1(); active--;
+      const r3 = await third;
+      expect(thirdResolved).toBe(true);
+      expect(active).toBe(2);
+      r2(); active--;
+      r3(); active--;
+      expect(sem.getStats().available).toBe(2);
+    });
   });
 
   describe("cancelAll", () => {

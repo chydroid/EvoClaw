@@ -3,6 +3,48 @@ import { Command } from "commander";
 import { c, ICONS, section } from "../utils/colors";
 import { apiRequest, checkServer, serverRequired } from "../utils/api";
 
+/**
+ * `/api/system/providers` 的运行时形状（protocol-adapter 实测）：
+ * { name, provider, model, status, lastError?, successCount?, failureCount? }。
+ * 不含 models 数组 / id / enabled / apiKeySet——旧 CLI 却按 ProviderInfo 读
+ * `p.models` 迭代，直接 TypeError 崩溃。此处按真实形状声明，并归一化。
+ */
+interface ProviderStatus {
+  name?: string;
+  provider?: string;
+  model?: string;
+  status?: string;
+  lastError?: string;
+  successCount?: number;
+  failureCount?: number;
+}
+
+/** 归一化后的提供商视图（供展示/过滤使用）。 */
+interface ProviderView {
+  id: string;
+  name: string;
+  models: string[];
+  enabled: boolean;
+  apiKeySet: boolean;
+}
+
+/** 把 /api/system/providers 的条目归一化，容忍新旧两种形状（缺失字段不崩）。 */
+function normalizeProvider(raw: ProviderStatus | ProviderInfo): ProviderView {
+  const r = raw as ProviderStatus & Partial<ProviderInfo>;
+  const models = Array.isArray(r.models)
+    ? r.models
+    : (typeof r.model === "string" && r.model ? [r.model] : []);
+  return {
+    id: r.provider || r.id || r.name || "",
+    name: r.name || r.id || r.provider || "",
+    models,
+    // status:"active" 为启用；旧形状用 enabled 布尔
+    enabled: r.enabled !== undefined ? r.enabled : r.status !== "inactive",
+    // 新形状不带密钥状态（provider 已登记即视为已配置）；旧形状读 apiKeySet
+    apiKeySet: r.apiKeySet !== undefined ? r.apiKeySet : true,
+  };
+}
+
 interface ProviderInfo {
   id: string;
   name: string;
@@ -40,7 +82,8 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
       if (!alive) { serverRequired(); return; }
       try {
         const { data } = await apiRequest<{ providers: ProviderInfo[] }>("GET", "/api/system/providers");
-        const providers = Array.isArray(data) ? data : (data?.providers || []);
+        const rawProviders = Array.isArray(data) ? data : (data?.providers || []);
+        const providers = rawProviders.map(normalizeProvider);
         const filtered = provider ? providers.filter(p => p.id === provider) : providers;
         if (opts.json) { console.log(JSON.stringify(filtered, null, 2)); return; }
         console.log(section("Available Models"));
@@ -70,7 +113,8 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
       try {
         const { data: providersData } = await apiRequest<ProviderInfo[] | { providers: ProviderInfo[] }>("GET", "/api/system/providers");
         const { data: config } = await apiRequest<LlmConfig>("GET", "/api/config/llm");
-        const providers: any = Array.isArray(providersData) ? providersData : (providersData?.providers || []);
+        const rawProvList = Array.isArray(providersData) ? providersData : (providersData?.providers || []);
+        const providers = rawProvList.map(normalizeProvider);
         if (opts.json) { console.log(JSON.stringify({ providers, config }, null, 2)); return; }
         console.log(section("Model Status"));
         console.log(`  Default Model:   ${config.defaultModel ? c("green", config.defaultModel) : c("gray", "not set")}`);
@@ -78,8 +122,7 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
         console.log(`  Fallbacks:       ${config.fallbacks && config.fallbacks.length > 0 ? config.fallbacks.join(" → ") : c("gray", "none")}`);
         console.log(`  Provider Order:  ${config.providerOrder && config.providerOrder.length > 0 ? config.providerOrder.join(", ") : c("gray", "default")}`);
         console.log();
-        const provList = Array.isArray(providers) ? providers : (providers?.providers || []);
-        for (const p of provList) {
+        for (const p of providers) {
           const keyIcon = p.apiKeySet ? c("green", "API key set") : c("red", "API key missing");
           const enabledIcon = p.enabled ? c("green", "enabled") : c("gray", "disabled");
           console.log(`  ${ICONS.bullet()} ${c("cyan", p.name || p.id)}  ${keyIcon}  ${enabledIcon}  models: ${p.models.length}`);
@@ -96,19 +139,20 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
       const alive = await checkServer();
       if (!alive) { serverRequired(); return; }
       try {
-        const { data: config } = await apiRequest<LlmConfig>("GET", "/api/config/llm");
+        // ★ 2026-12-24 审计修复（P1-9）：此前 PUT /api/config/llm 塞
+        //   {defaultModel, defaultProvider}，但该端点只处理 providers 数组、
+        //   顶层字段被丢弃 → 「设置成功」却完全无效。改走真正生效并落盘的
+        //   POST /api/models/switch（provider/model 取裸模型名，由服务端按
+        //   已保存提供商解析；未配置则返回 404 并如实报错）。
         const parts = providerModel.split("/");
-        let provider: string | undefined;
-        let model: string;
-        if (parts.length >= 2) {
-          provider = parts[0];
-          model = parts.slice(1).join("/");
-        } else {
-          model = parts[0];
+        const model = parts.length >= 2 ? parts.slice(1).join("/") : parts[0];
+        const r = await apiRequest<{ previous?: string; current?: string; error?: string }>(
+          "POST", "/api/models/switch", { modelId: model },
+        );
+        if (r.status >= 400 || r.data?.error) {
+          console.log(c("red", `${ICONS.error()} Failed to set model: ${r.data?.error || `HTTP ${r.status}`}`));
+          return;
         }
-        const update: any = { ...config, defaultModel: model };
-        if (provider) update.defaultProvider = provider;
-        await apiRequest("PUT", "/api/config/llm", update);
         console.log(c("green", `${ICONS.ok()} Default model set to ${c("cyan", providerModel)}`));
       } catch (err: any) {
         console.log(c("red", `${ICONS.error()} Failed to set model: ${err.message}`));
@@ -123,7 +167,7 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
       if (!alive) { serverRequired(); return; }
       try {
         const { data } = await apiRequest<{ providers: ProviderInfo[] }>("GET", "/api/system/providers");
-        const providers = Array.isArray(data) ? data : (data?.providers || []);
+        const providers = (Array.isArray(data) ? data : (data?.providers || [])).map(normalizeProvider);
         console.log(section("Scanned Models"));
         if (providers.length === 0) {
           console.log(c("gray", "  No providers found. Configure API keys first."));

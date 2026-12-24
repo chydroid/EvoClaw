@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { getSafe, getSafeResult, errorMessage } from "./api-client";
+import { getSafe, getSafeResult, errorMessage, secretsApi } from "./api-client";
 
 describe("api-client getSafe / getSafeResult", () => {
   beforeEach(() => {
@@ -47,6 +47,28 @@ describe("api-client getSafe / getSafeResult", () => {
     const result = await getSafeResult<string>("/api/x", "fb");
     expect(result.data).toBe("fb");
     expect(result.error).toBe("not found");
+  });
+});
+
+describe("★ 审计 2026-12-24：204 / 空体 2xx 不再抛 Unexpected end of JSON input", () => {
+  beforeEach(() => vi.unstubAllGlobals());
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("撤销密钥（204 空体）成功 resolve 为 undefined，调用方可刷新列表", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 204 })));
+    await expect(secretsApi.revoke("k1")).resolves.toBeUndefined();
+  });
+
+  it("删除密钥（200 空体）同样 resolve", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 200 })));
+    await expect(secretsApi.delete("k1")).resolves.toBeUndefined();
+  });
+
+  it("2xx 但正文不是 JSON → 转成带路径的 ApiError（不裸抛 SyntaxError）", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>oops</html>", { status: 200 })));
+    const r = await getSafeResult<{ a: number }>("/api/secrets", { a: 0 });
+    expect(r.error).toBeTruthy();
+    expect(r.error).not.toContain("Unexpected token");
   });
 });
 

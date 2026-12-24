@@ -477,7 +477,10 @@ export class TuiRepl {
         const cmd = this.selectionCommands[idx - 1]!;
         this.selectionCommands = [];
         this.selectingCommands = false;
-        await this.handleSlash(cmd.usage.split(" ")[0]!.replace(/^\//, ""));
+        // ★ 2026-12-24 审计修复（P2）：handleSlash 期望带前导 "/"（内部 slice(1)），
+        //   此前 replace(/^\//,"") 去掉斜杠后传入 "help"，slice(1)→"elp" 匹配不到
+        //   任何命令，面板选中的命令静默失效。保留 usage 的前导斜杠。
+        await this.handleSlash(cmd.usage.split(" ")[0]!);
         return; // handleSlash 已 prompt
       }
       if (raw2) {

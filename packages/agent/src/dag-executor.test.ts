@@ -134,6 +134,15 @@ describe("DAGExecutor", () => {
     expect(ids).toContain("c");
   });
 
+  it("★ 审计 Q11：skill 节点在 skillManager 不可用时失败，而不是 stub 假成功", async () => {
+    const nodes: DAGNode[] = [
+      { id: "a", dependencies: [], action: "run", skill: "my-skill", params: {}, timeout: 60000 },
+    ];
+    const task = makeTask(nodes);
+    const result = await executor.executeDAG(task);
+    expect(result.steps[0].status).not.toBe("completed");
+  });
+
   it("should execute skill nodes via skillManager", async () => {
     const skillExecuted = vi.fn().mockResolvedValue({ output: "skill-result" });
     registry.registerService("skillManager", {

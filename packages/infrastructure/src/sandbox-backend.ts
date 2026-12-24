@@ -64,6 +64,57 @@ export interface ISandboxBackend {
   dispose(): Promise<void>;
 }
 
+/**
+ * 脚本是否使用 CommonJS（模块作用域的顶层 require( 调用）。
+ * 剥离注释与字符串字面量后，按标识符边界匹配 require(；前面紧跟 `.`、`$`
+ * 或标识符字符（如 foo.require( / myrequire(）的不算。
+ * 模板字面量内的 ${...} 插值是真实代码，原样保留参与匹配。
+ */
+export function looksLikeCommonJs(script: string): boolean {
+  let cleaned = "";
+  let i = 0;
+  while (i < script.length) {
+    const c = script[i];
+    if (c === "/" && script[i + 1] === "/") {
+      while (i < script.length && script[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "/" && script[i + 1] === "*") {
+      const end = script.indexOf("*/", i + 2);
+      i = end < 0 ? script.length : end + 2;
+      cleaned += " ";
+      continue;
+    }
+    if (c === "'" || c === '"' || c === "`") {
+      const quote = c;
+      i++;
+      while (i < script.length) {
+        if (script[i] === "\\") { i += 2; continue; }
+        if (script[i] === quote) { i++; break; }
+        if (quote === "`" && script[i] === "$" && script[i + 1] === "{") {
+          // 模板插值：跳过 ${，把插值体按代码扫描到配对的 }
+          i += 2;
+          let depth = 1;
+          while (i < script.length && depth > 0) {
+            if (script[i] === "{") depth++;
+            else if (script[i] === "}") { depth--; if (depth === 0) break; }
+            cleaned += script[i];
+            i++;
+          }
+          i++; // 跳过配对的 }
+          continue;
+        }
+        i++;
+      }
+      cleaned += " ";
+      continue;
+    }
+    cleaned += c;
+    i++;
+  }
+  return /(^|[^.\w$])require\s*\(/.test(cleaned);
+}
+
 // ── LocalSandboxBackend ───────────────────────────────────
 
 /**
@@ -138,7 +189,11 @@ export class LocalSandboxBackend implements ISandboxBackend {
     // 出现 `require(`（CommonJS 用法）→ .cjs（ESM 作用域里 require 不存在，
     // 评测事故 2026-10-15：模型写 require('fs') 被当 ESM 跑 → ReferenceError 死循环）。
     // 其余默认 .mjs（import 语法 / 纯计算脚本均可用，顶层 await 可用）。
-    const cjsStyle = /\brequire\s*\(/.test(script);
+    // ★ 审计 2026-12-24（P1-5）：旧判定任何 "require(" 子串都算 CJS——注释、字符串、
+    //   .method.require( 、属性 require( 都会把 ESM 脚本（import/顶层 await）写成 .cjs，
+    //   以 CommonJS 解析直接 SyntaxError。改为只认模块作用域的顶层 require( 调用：
+    //   剥掉注释与字符串字面量，且标识符前不得有 . / $ 或其它标识符字符。
+    const cjsStyle = looksLikeCommonJs(script);
     const ext = interpreter === "node" ? (cjsStyle ? "cjs" : "mjs") : "py";
     // 将脚本写入临时文件，通过解释器执行
     const tmpFile = path.join(cwd, `.sandbox-script-${randomUUID()}.${ext}`);
@@ -277,10 +332,16 @@ export class LocalSandboxBackend implements ISandboxBackend {
         // 反而使最终字节数超过 maxOutputBytes。
         let cut = slice.length;
         if (chunk.length > remaining) {
-          // 从尾部回退到最近一个 UTF-8 字符起始字节（非 continuation byte 0b10xxxxxx），
-          // 丢弃被截断的半个字符，避免 U+FFFD 导致字节数反超上限。
-          while (cut > 0 && (slice[cut - 1] & 0xc0) === 0x80) cut--;
-          if (cut > 0) cut--; // 同时丢弃该字符的前导字节
+          // ★ 审计 2026-12-24（P1-4）：旧实现无条件 `cut--` 丢弃「最后一个字符的首字节」，
+          //   即便边界恰落在完整字符之后（ASCII / 恰好完整的汉字）也少保留 1 字节。
+          //   正确做法：定位最后一个字符的首字节，按 UTF-8 前导字节推算其应有长度；
+          //   仅在字节不足（被截断成半个字符）时才丢弃该字符，完整字符一律保留。
+          let start = slice.length;
+          while (start > 0 && (slice[start - 1] & 0xc0) === 0x80) start--; // 越过 continuation 字节
+          const lead = start > 0 ? slice[start - 1] : -1;
+          const need = lead < 0 ? 0 : lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+          const have = slice.length - (start - 1); // 含首字节在内的已到位字节数
+          if (need > 0 && have < need) cut = start - 1; // 半字符 → 连同首字节一起丢弃
         }
         return {
           text: current + slice.subarray(0, cut).toString("utf-8"),
@@ -334,9 +395,30 @@ export class LocalSandboxBackend implements ISandboxBackend {
         process.stderr.write(`[SandboxBackend] stderr error: ${err.message}\n`);
       });
 
+      // ★ 审计 2026-12-24（P1-3）：超时击杀后，若孙进程继承了 stdout/stderr 管道
+      //   仍存活，流永不 EOF → close 永不触发 → 本 Promise 永久挂起（execute_code 的
+      //   调用方无限等待）。超时路径在击杀后给 close 一个有界宽限，到点强制结算。
+      let settleTimer: NodeJS.Timeout | null = null;
+      const forceSettleAfterKill = (): void => {
+        if (settleTimer) return;
+        settleTimer = setTimeout(() => {
+          resolve({
+            success: false,
+            exitCode: -1,
+            stdout,
+            stderr,
+            durationMs: Date.now() - start,
+            timedOut,
+            error: `Command timed out after ${opts.timeoutMs}ms`,
+          });
+        }, 2000);
+        settleTimer.unref?.();
+      };
+
       const timer = setTimeout(() => {
         timedOut = true;
         killGroup();
+        forceSettleAfterKill();
       }, opts.timeoutMs);
       timer.unref?.();
 
@@ -355,6 +437,7 @@ export class LocalSandboxBackend implements ISandboxBackend {
 
       child.on("close", (code) => {
         clearTimeout(timer);
+        if (settleTimer) clearTimeout(settleTimer);
         const errMsg = truncated ? "Output truncated at maxOutputBytes limit" : undefined;
         resolve({
           success: !timedOut && code === 0,

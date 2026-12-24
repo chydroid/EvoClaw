@@ -4,11 +4,12 @@
 import * as fs from "fs";
 import * as path from "path";
 import type { MemoryEntry, MemorySearchQuery, MemorySearchResult, PluginManager } from "@evoclaw/core";
+import { atomicWriteFileSync } from "@evoclaw/core";
 import { estimateMessagesTokens } from "./error-classifier";
 import { redactContent, redactMetadata } from "./transcript-redactor";
 import type { CompactionManager, CompactionSummary } from "./compaction-manager";
 import type { AgentLifecycleManager } from "./agent-lifecycle";
-import type { SessionManager } from "./session-manager";
+import type { SessionManager, SessionTurn } from "./session-manager";
 import { shouldIdleCompact, idleFloorTokens, type IdleCompactionTracker } from "./idle-compaction";
 import { anchoredContextTokens, type UsageAnchor } from "./usage-anchor";
 import { takePreparedSummary, discardPreparedCompaction } from "./prepared-compaction";
@@ -323,6 +324,35 @@ export function persistToolExecutionCheckpoint(
   }
 }
 
+/**
+ * ★ Q1（2026-12-24 审计）：/reset 的「持久层」清空——仅删内存 Map 不够。
+ * chatInner 每轮先 reloadSessionHistory 从 transcript 重载，磁盘不清则旧上下文
+ * 下一轮原样复活。这里清空 SessionManager transcript（rewrite 空数组）并登记
+ * 一次性标记，让 /reset 当轮的 persistEarlyReturn 不再把旧回复拼回历史。
+ */
+export function clearSessionContext(deps: SessionPersistenceDeps, sessionId: string): void {
+  if (!sessionId) return;
+  deps.conversationHistory.delete(sessionId);
+  resetPurgedSessions.add(sessionId);
+  if (!deps.sessionManager) return;
+  try {
+    const agentId = deps.agentIdForSession?.(sessionId) ?? "default";
+    deps.sessionManager.getOrCreateSession(agentId, sessionId);
+    deps.sessionManager.rewriteTranscript(agentId, sessionId, []);
+  } catch (err) {
+    process.stderr.write(`[SessionPersistence] clearSessionContext failed: ${err instanceof Error ? err.message : String(err)}\n`);
+  }
+  // 旧 JSONL 同样清空（loadSessionHistory 是 todo 水合等恢复路径的来源）。
+  try {
+    if (deps.sessionPersistenceEnabled) atomicWriteFileSync(sessionFilePath(deps, sessionId), "");
+  } catch (err) {
+    process.stderr.write(`[SessionPersistence] clearSessionContext JSONL failed: ${err instanceof Error ? err.message : String(err)}\n`);
+  }
+}
+
+/** Q1：本进程内 /reset 后、下一条用户消息前的会话（persistEarlyReturn 跳过旧上下文拼接）。 */
+const resetPurgedSessions = new Set<string>();
+
 /** Persist a conversation turn for early-return paths (skill install, config query, etc.) */
 export function persistEarlyReturn(
   deps: SessionPersistenceDeps,
@@ -331,6 +361,28 @@ export function persistEarlyReturn(
   assistantReply: string,
 ): void {
   if (!sessionId || !assistantReply) return;
+  // ★ Q1：/reset 当轮的早返回只记这一对问答，不得把已清除的旧上下文拼回内存/磁盘历史。
+  if (resetPurgedSessions.delete(sessionId)) {
+    if (deps.sessionManager) {
+      try {
+        const agentId = deps.agentIdForSession?.(sessionId) ?? "default";
+        deps.sessionManager.getOrCreateSession(agentId, sessionId);
+        deps.sessionManager.appendTurn(agentId, sessionId, { turnIndex: 0, role: "assistant", content: assistantReply, timestamp: new Date().toISOString() });
+      } catch (err) {
+        process.stderr.write(`[SessionPersistence] persistEarlyReturn (reset) SessionManager failed: ${err}\n`);
+      }
+    }
+    if (deps.sessionPersistenceEnabled) {
+      try {
+        const line = JSON.stringify({ role: "assistant", content: redactContent(assistantReply), timestamp: new Date().toISOString() }) + "\n";
+        atomicWriteFileSync(sessionFilePath(deps, sessionId), line);
+      } catch (err) {
+        process.stderr.write(`[SessionPersistence] reset JSONL rewrite failed: ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+    }
+    deps.conversationHistory.set(sessionId, [{ role: "assistant", content: assistantReply }]);
+    return;
+  }
   // Persist via SessionManager (primary)
   // Note: user turn was already persisted at chat() entry, so only persist assistant turn
   if (deps.sessionManager) {
@@ -544,7 +596,7 @@ export async function compactConversationHistory(
   // 连续无效压缩（<10%×2）或摘要失败冷却期内 → 不再重烧 LLM 摘要；
   // 超阈值但被挡时按会话去重警告（阻塞期只报一次），运维可看到「卡在哪」。
   // 此前自动路径零记账零跳过门——坏摘要 provider/坏 transcript 时逐轮重烧 LLM 摘要。
-  if (deps.compactionManager?.shouldSkipCompaction()) {
+  if (deps.compactionManager?.shouldSkipCompaction(sessionId)) {
     warnBlockedOverThreshold(sessionId);
     return false;
   }
@@ -664,10 +716,10 @@ async function runCompactionBody(
       const outcome = await runLlmSummaryWithBudget(deps, llmPrompt);
       if (outcome.truncated) {
         // ★ R15：max_tokens 截断的摘要不入库（质量骤降且用户无感知）。
-        deps.compactionManager.recordSummaryFailure("transient");
+        deps.compactionManager.recordSummaryFailure("transient", sessionId);
         process.stderr.write(`[SessionPersistence] LLM summary truncated (finish_reason=length) — falling back to rule-based, 30s cooldown armed\n`);
       } else if (outcome.failed) {
-        deps.compactionManager.recordSummaryFailure("transient");
+        deps.compactionManager.recordSummaryFailure("transient", sessionId);
         process.stderr.write(`[SessionPersistence] LLM summarizer failed (${outcome.error ?? "timeout"}), falling back to rule-based: cooldown armed\n`);
       } else if (outcome.text && outcome.text.trim()) {
         compaction = {
@@ -677,7 +729,7 @@ async function runCompactionBody(
         summaryMethod = "llm";
       } else {
         // 空摘要视同失败（hermes：空结果不提交）
-        deps.compactionManager.recordSummaryFailure("transient");
+        deps.compactionManager.recordSummaryFailure("transient", sessionId);
         process.stderr.write(`[SessionPersistence] LLM summarizer returned empty — falling back to rule-based: cooldown armed\n`);
       }
     }
@@ -833,17 +885,42 @@ async function runCompactionBody(
         `[SessionPersistence] Compaction REFUSED for session "${sessionId}": compacted ${tokensAfter} > original ${tokensBefore} tokens after salvage. ` +
         `Keeping the original transcript; ineffective-compaction strike recorded (further compaction attempts blocked until state resets).\n`,
       );
-      deps.compactionManager?.recordSummaryFailure("transient");
+      deps.compactionManager?.recordSummaryFailure("transient", sessionId);
       emitCompactionAttemptRecord({ sessionId, trigger: deps.compactionReason ?? "auto", outcome: "refused_would_grow", method: summaryMethod, tokensBefore, tokensAfter });
       return false;
     }
     // 提交成功 → 记录压缩效果（有效压缩重置反抖计数；<10% 节省计 strike）+ 清阻塞警告去重。
-    deps.compactionManager?.recordCompressionEffect(tokensBefore, tokensAfter);
+    deps.compactionManager?.recordCompressionEffect(tokensBefore, tokensAfter, sessionId);
     clearCompactionBlockedWarning(sessionId);
     emitCompactionAttemptRecord({ sessionId, trigger: deps.compactionReason ?? "auto", outcome: "committed", method: summaryMethod, tokensBefore, tokensAfter });
   }
 
+  // ★ Q7：压缩已通过提交门（防膨胀守卫放行）→ 此刻才把摘要链入库并落盘。
+  if (memoryCompaction && deps.compactionManager) {
+    deps.compactionManager.commitSummary(memoryCompaction);
+  }
   deps.conversationHistory.set(sessionId, compacted);
+  // ★ Q1（2026-12-24 审计）：压缩结果必须同步回写 SessionManager transcript。
+  //   此前只改内存 Map，而 chatInner 每轮入口先 reloadSessionHistory 用磁盘
+  //   transcript 全量覆盖内存历史 → 压缩在下一轮被静默回滚，token 预算照旧超限、
+  //   反复重烧摘要 LLM。transcript 是重启恢复的唯一事实源，必须与内存同源。
+  if (deps.sessionManager) {
+    try {
+      const agentId = deps.agentIdForSession?.(sessionId) ?? "default";
+      deps.sessionManager.rewriteTranscript(
+        agentId,
+        sessionId,
+        compacted.map((t, i) => ({
+          turnIndex: i,
+          role: t.role as SessionTurn["role"],
+          content: t.content ?? "",
+          timestamp: new Date().toISOString(),
+        })),
+      );
+    } catch (err) {
+      process.stderr.write(`[SessionPersistence] Transcript rewrite after compaction failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    }
+  }
   // R11 GAP-1：压缩改写了已计价前缀 → usage anchor 指纹必然失配，立即清锚
   // （fail-closed：下次 LLM 调用重新捕获新锚）。不清的话 anchoredContextTokens
   // 返回 null 也是回退，但显式清掉避免每轮白算一次前缀指纹。
@@ -997,7 +1074,7 @@ export async function maybeIdleCompact(
 
   const tokensBefore = estimateRequestTokens(deps, sessionId, systemPrompt);
   const floorTokens = idleFloorTokens(deps.compactionTokenThreshold);
-  const cooldownActive = deps.compactionManager?.shouldSkipCompaction() ?? false;
+  const cooldownActive = deps.compactionManager?.shouldSkipCompaction(sessionId) ?? false;
   const lastCompactionTokens = tracker.getLastCompactionTokens(sessionId);
 
   if (!shouldIdleCompact({

@@ -227,3 +227,57 @@ describe("redactSensitiveText — 凭据语境裸值（回归）", () => {
     expect(r.kinds).toContain("credential_value");
   });
 });
+
+describe("★ 审计 2026-12-24（F-15）：私钥整块 / JWT 专用优先于通用模式", () => {
+  it("PEM 私钥正文不残留（BEGIN→END 整块脱敏）", () => {
+    const pem = [
+      "-----BEGIN RSA PRIVATE KEY-----",
+      "MIIEpAIBAAKCAQEAtXyzSecretMaterial0123456789",
+      "abcdefghijklmnop",
+      "-----END RSA PRIVATE KEY-----",
+    ].join("\n");
+    const out = redactSensitiveText(`配置如下：\n${pem}\n请勿外传`).redacted;
+    expect(out).not.toContain("MIIEpAIBAAKCAQEA");
+    expect(out).not.toContain("abcdefghijklmnop");
+    expect(out).not.toContain("PRIVATE KEY-----");
+    expect(out).toContain("[REDACTED:private_key]");
+    expect(out).toContain("请勿外传");
+  });
+
+  it("OPENSSH / EC / PKCS8 私钥同样整块脱敏", () => {
+    for (const head of ["OPENSSH PRIVATE KEY", "EC PRIVATE KEY", "PRIVATE KEY", "ENCRYPTED PRIVATE KEY"]) {
+      const body = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW";
+      const pem = `-----BEGIN ${head}-----\n${body}\n-----END ${head}-----`;
+      const out = redactSensitiveText(pem).redacted;
+      expect(out).not.toContain("b3BlbnNzaC1rZXk");
+      expect(out).toContain("[REDACTED:private_key]");
+    }
+  });
+
+  it("截断私钥（只有 BEGIN 头）也脱敏（minLength ≤ 27）", () => {
+    const out = redactSensitiveText("-----BEGIN PRIVATE KEY-----").redacted;
+    expect(out).toContain("[REDACTED:private_key]");
+  });
+
+  it("带 key= 前缀的 JWT 整体按 jwt 脱敏，不被 generic_api_key 截断", () => {
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+    const r = redactSensitiveText(`token: ${jwt}`);
+    expect(r.redacted).not.toContain("eyJzdWIiOiIxMjM0NTY3ODkwIn0");
+    expect(r.redacted).not.toContain(".dozjgNryP4J3");
+    expect(r.kinds).toContain("jwt");
+    expect(r.kinds).not.toContain("generic_api_key");
+  });
+
+  it("Bearer JWT 整体按 jwt 脱敏，不残留签名段", () => {
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+    const out = redactSensitiveText(`Authorization: Bearer ${jwt}`).redacted;
+    expect(out).not.toContain("eyJzdWIiOiIxMjM0NTY3ODkwIn0");
+    expect(out).toContain("[REDACTED:jwt]");
+  });
+
+  it("通用 key=value 仍兜底脱敏（priority 不为负影响）", () => {
+    const out = redactSensitiveText("api_key = Zx9Qw7Er5Ty3Ui1AbCdEf2").redacted;
+    expect(out).not.toContain("Zx9Qw7Er5Ty3Ui1AbCdEf2");
+    expect(out).toContain("[REDACTED:generic_api_key]");
+  });
+});

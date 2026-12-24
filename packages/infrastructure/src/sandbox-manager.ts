@@ -227,8 +227,34 @@ export class SandboxManager {
       return this.errorResult("Session not found");
     }
 
+    // ★ 审计 2026-12-24（P1-6）：与 execute() 同一会话状态门禁——已销毁/创建失败的
+    //   会话不得再执行脚本。
+    if (session.status !== "ready" && session.status !== "executing") {
+      return this.errorResult(`Session is in ${session.status} state`);
+    }
+
     const interpreter = options?.interpreter ?? "node";
 
+    session.status = "executing";
+    session.lastActivityAt = new Date();
+    try {
+      return await this.executeScriptInSession(sessionId, session, script, interpreter, options);
+    } catch (err) {
+      session.lastError = err instanceof Error ? err.message : String(err);
+      return this.errorResult(err instanceof Error ? err.message : String(err));
+    } finally {
+      // 状态复位放到 finally：后端异常不再让会话永久卡在 executing
+      if (session.status === "executing") session.status = "ready";
+    }
+  }
+
+  private async executeScriptInSession(
+    sessionId: string,
+    session: SandboxSession,
+    script: string,
+    interpreter: string,
+    options?: { timeoutMs?: number; workdir?: string }
+  ): Promise<SandboxResult> {
     if (session.backend === "docker") {
       if (interpreter === "python") {
         return this.dockerSandbox.runPython(script, { timeoutMs: options?.timeoutMs });

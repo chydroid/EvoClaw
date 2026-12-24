@@ -241,6 +241,26 @@ export function isMcpOutputSchemaValidationError(err: unknown): boolean {
 }
 
 /**
+ * 判定一个已发现的工具是否可安全重放（会话过期重连 / outputSchema 降级重取）。
+ *
+ * ★ 审计 2026-12-24（F-17）：旧判据 `readOnlyHint !== false` 把「未声明注解」与
+ * 「工具名未找到」都当成只读——MCP 规范里 readOnlyHint 默认是 **false**，绝大多数
+ * server 不声明注解，于是写工具（发消息/下单/删记录）在会话过期后被重放一次，
+ * 且 outputSchema 校验失败时无条件再发一次 tools/call，副作用翻倍。
+ * 现改为白名单：必须显式 `readOnlyHint === true`，且未声明 destructiveHint / 未把
+ * idempotentHint 声明为 false。
+ */
+export function isSafeToReplayTool(
+  tool: { annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean } } | undefined,
+): boolean {
+  const ann = tool?.annotations;
+  if (!ann || ann.readOnlyHint !== true) return false;
+  if (ann.destructiveHint === true) return false;
+  if (ann.idempotentHint === false) return false;
+  return true;
+}
+
+/**
  * MCPClientTransport — 连接单个外部 MCP server。
  *
  * 生命周期：
@@ -431,11 +451,12 @@ export class MCPClientTransport {
    *
    * R23F/G（hermes f0d79f0963f + b4ddedee64a 同族）：
    * - 会话过期（server 重启，旧 session 400 拒答）→ 经 reconnectHook 重连 +
-   *   仅**只读**工具（annotations.readOnlyHint !== false）原地重放**一次**；
+   *   仅**只读**工具（显式 readOnlyHint === true，见 isSafeToReplayTool）原地重放**一次**；
    *   写工具保持 at-most-once（原样抛出，下轮调用自然到达新会话）。
    * - outputSchema 校验/缺失（RPC 已完成，可用文本内容被 SDK 校验抛错丢弃）
    *   → 绕过 SDK 校验的原始 request 重取结果（数据不变，只跳过客户端侧
-   *   再校验），文本内容照常服务，不判调用失败。
+   *   再校验），文本内容照常服务，不判调用失败。重取同样是「再执行一次」
+   *   tools/call，因此仅对只读工具放行（F-17）；写工具抛原始错误。
    */
   async callTool(params: {
     toolName: string;
@@ -459,7 +480,7 @@ export class MCPClientTransport {
       // 写工具 at-most-once 不重放（崩溃的 stdio 可能已施加副作用，见 hermes 同族判据）。
       if (allowReplay && this.reconnectHook) {
         const tool = this.tools.find((t) => t.name === params.toolName);
-        const readOnly = tool?.annotations?.readOnlyHint !== false && !tool?.annotations?.destructiveHint;
+        const readOnly = isSafeToReplayTool(tool);
         if (readOnly) {
           process.stderr.write(
             `[MCPClient:${this.name}] connection lost for "${params.toolName}" (stdio crashed?) — reconnecting + replaying read-only call\n`,
@@ -512,7 +533,7 @@ export class MCPClientTransport {
         (isMcpSessionExpiredError(err) || isMcpConnectionLostError(err))
       ) {
         const tool = this.tools.find((t) => t.name === params.toolName);
-        const readOnly = tool?.annotations?.readOnlyHint !== false && !tool?.annotations?.destructiveHint;
+        const readOnly = isSafeToReplayTool(tool);
         if (readOnly) {
           process.stderr.write(
             `[MCPClient:${this.name}] session expired / connection lost for "${params.toolName}" (server restarted?) — reconnecting + replaying read-only call\n`,
@@ -535,7 +556,16 @@ export class MCPClientTransport {
       }
 
       // ── R23G：outputSchema 降级 —— 绕过 SDK 校验的原始 request 重取结果 ──
+      // F-17：降级 = 再发一次 tools/call（server 会再执行一次）。原调用已执行完，
+      // 只有显式只读的工具才允许重取；写工具抛原始错误，保持 at-most-once。
       if (isMcpOutputSchemaValidationError(err)) {
+        const tool = this.tools.find((t) => t.name === params.toolName);
+        if (!isSafeToReplayTool(tool)) {
+          process.stderr.write(
+            `[MCPClient:${this.name}] tool "${params.toolName}" outputSchema mismatch on a non-read-only tool — not re-sending tools/call (at-most-once)\n`,
+          );
+          throw err;
+        }
         process.stderr.write(
           `[MCPClient:${this.name}] tool "${params.toolName}" outputSchema validation degraded — serving its content unvalidated\n`,
         );

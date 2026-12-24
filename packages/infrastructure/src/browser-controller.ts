@@ -43,7 +43,13 @@ const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 export class BrowserController {
   private static readonly MAX_COOKIES = 1000;
-  private cookies: Map<string, string> = new Map();
+  /**
+   * 按 host 隔离的 cookie 罐：host → (name → value)。
+   * ★ 审计 2026-12-24（P1-1）：旧实现单一全局 Map，navigate 到 A 站捕获的 Set-Cookie
+   *   会随后续任意站点的 navigate/submitForm/fetchJSON 一并发出——共享服务器实例上
+   *   即跨站会话 cookie 泄漏。改为仅在**目标同 host** 时附带。
+   */
+  private cookiesByHost: Map<string, Map<string, string>> = new Map();
   private userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36 EvoClaw/1.0";
   private currentPage: NavigationResult | null = null;
   private tabs: Map<string, NavigationResult> = new Map();
@@ -60,23 +66,57 @@ export class BrowserController {
     this.userAgent = ua;
   }
 
-  setCookie(name: string, value: string): void {
-    this.cookies.set(name, value);
+  /** 无 host 上下文时存入默认桶（仅向后兼容显式 setCookie 调用；不参与任何请求） */
+  setCookie(name: string, value: string, host?: string): void {
+    const key = host ?? "";
+    let jar = this.cookiesByHost.get(key);
+    if (!jar) {
+      jar = new Map();
+      this.cookiesByHost.set(key, jar);
+    }
+    jar.set(name, value);
     this.enforceCookieLimit();
   }
 
   private enforceCookieLimit(): void {
-    while (this.cookies.size > BrowserController.MAX_COOKIES) {
-      const firstKey = this.cookies.keys().next().value;
-      if (!firstKey) break;
-      this.cookies.delete(firstKey);
+    let total = 0;
+    for (const jar of this.cookiesByHost.values()) total += jar.size;
+    while (total > BrowserController.MAX_COOKIES) {
+      const firstHost = this.cookiesByHost.keys().next().value;
+      if (!firstHost) break;
+      const jar = this.cookiesByHost.get(firstHost)!;
+      const firstName = jar.keys().next().value;
+      if (firstName) jar.delete(firstName);
+      if (jar.size === 0) this.cookiesByHost.delete(firstHost);
+      total--;
     }
   }
 
-  private getCookieHeader(): string {
-    return Array.from(this.cookies.entries())
+  /** 只返回与 url 同 host 的 cookie（跨站不泄漏） */
+  private getCookieHeader(url: string): string {
+    const host = BrowserController.hostOf(url);
+    const jar = this.cookiesByHost.get(host);
+    if (!jar) return "";
+    return Array.from(jar.entries())
       .map(([k, v]) => `${k}=${v}`)
       .join("; ");
+  }
+
+  /** 为某个 URL 克隆 headers 并替换为该 host 专属的 Cookie（重定向跨站时防止泄漏） */
+  private headersFor(url: string, base: Record<string, string>): Record<string, string> {
+    const out = { ...base };
+    const cookieHeader = this.getCookieHeader(url);
+    if (cookieHeader) out["Cookie"] = cookieHeader;
+    else delete out["Cookie"];
+    return out;
+  }
+
+  private static hostOf(url: string): string {
+    try {
+      return new URL(url).host.toLowerCase();
+    } catch {
+      return "";
+    }
   }
 
   /**
@@ -212,7 +252,7 @@ export class BrowserController {
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
       };
 
-      const cookieHeader = this.getCookieHeader();
+      const cookieHeader = this.getCookieHeader(normalizedUrl);
       if (cookieHeader) {
         headers["Cookie"] = cookieHeader;
       }
@@ -249,7 +289,7 @@ export class BrowserController {
           };
         }
         currentUrl = redirectUrl;
-        finalResponse = await fetch(redirectUrl, { method: "GET", headers, redirect: "manual", signal: AbortSignal.timeout(30_000) });
+        finalResponse = await fetch(redirectUrl, { method: "GET", headers: this.headersFor(redirectUrl, headers), redirect: "manual", signal: AbortSignal.timeout(30_000) });
         redirectCount++;
       }
 
@@ -262,8 +302,7 @@ export class BrowserController {
       if (setCookie) {
         const match = setCookie.match(/^([^=]+)=([^;]+)/);
         if (match) {
-          this.cookies.set(match[1], match[2]);
-          this.enforceCookieLimit();
+          this.setCookie(match[1], match[2], BrowserController.hostOf(currentUrl));
         }
       }
 
@@ -473,7 +512,7 @@ export class BrowserController {
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       };
 
-      const cookieHeader = this.getCookieHeader();
+      const cookieHeader = this.getCookieHeader(url);
       if (cookieHeader) headers["Cookie"] = cookieHeader;
 
       const method = formData.method || "get";
@@ -517,7 +556,7 @@ export class BrowserController {
           };
         }
         currentUrl = redirectUrl;
-        response = await fetch(redirectUrl, { method: "GET", headers, redirect: "manual", signal: AbortSignal.timeout(30_000) });
+        response = await fetch(redirectUrl, { method: "GET", headers: this.headersFor(redirectUrl, headers), redirect: "manual", signal: AbortSignal.timeout(30_000) });
         redirectCount++;
       }
 
@@ -618,7 +657,7 @@ export class BrowserController {
         "User-Agent": this.userAgent,
         "Accept": "application/json",
       };
-      const cookieHeader = this.getCookieHeader();
+      const cookieHeader = this.getCookieHeader(normalizedUrl);
       if (cookieHeader) headers["Cookie"] = cookieHeader;
 
       const response = await fetch(normalizedUrl, { headers, redirect: "manual", signal: AbortSignal.timeout(30_000) });
@@ -637,7 +676,7 @@ export class BrowserController {
           return { error: `Blocked by SSRF protection on redirect: ${redirectSsrf.reason}`, url: redirectUrl };
         }
         currentUrl = redirectUrl;
-        finalResponse = await fetch(redirectUrl, { headers, redirect: "manual", signal: AbortSignal.timeout(30_000) });
+        finalResponse = await fetch(redirectUrl, { headers: this.headersFor(redirectUrl, headers), redirect: "manual", signal: AbortSignal.timeout(30_000) });
         redirectCount++;
       }
 

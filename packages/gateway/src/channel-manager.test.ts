@@ -189,6 +189,22 @@ describe("ChannelManager", () => {
       expect(cm.getDMPolicy("whatsapp")).toBe("pairing");
     });
 
+    it("★ 审计 P0：适配器投递的入站消息经过 DM 配对门禁（此前直挂业务 handler 绕过）", async () => {
+      cm.registerChannel({ type: "whatsapp", enabled: true, label: "WA", dmPolicy: "pairing", allowFrom: [], blockFrom: [], settings: {} });
+      const handled: ChannelMessage[] = [];
+      cm.setMessageHandler(async (msg) => { handled.push(msg); });
+      const adapter = createMockAdapter("whatsapp");
+      await cm.attachAdapter(adapter);
+
+      // 未配对陌生人私聊，经适配器真实投递路径
+      await (adapter as unknown as { _triggerMessage(m: ChannelMessage): Promise<void> })._triggerMessage({
+        messageId: "stranger-1", channel: "whatsapp", from: "stranger", to: "bot",
+        text: "hi", timestamp: new Date().toISOString(), isDirect: true, isGroup: false, raw: {},
+      });
+      // 业务 handler 不得被调用（配对门禁生效）
+      expect(handled).toHaveLength(0);
+    });
+
     it("should block unapproved peer in closed policy", async () => {
       cm.registerChannel({ type: "whatsapp", enabled: true, label: "WA", dmPolicy: "closed", allowFrom: [], blockFrom: [], settings: {} });
 

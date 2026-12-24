@@ -207,6 +207,99 @@ describe("ConfigManager", () => {
     manager.stopWatching();
   });
 
+  // P1-4：config-rpc 读取端点曾原样返回 jwtSecret/apiKey 等敏感值
+  describe("config-rpc reads mask secrets (P1-4)", () => {
+    it("getValueAt 掩码 jwtSecret，但非敏感键原样返回", () => {
+      const manager = new ConfigManager();
+      const auth = manager.getValueAt("auth.jwtSecret");
+      expect(auth?.value).toBe("***");
+      const port = manager.getValueAt("server.port");
+      expect(port?.value).toBe(defaultConfig.server.port);
+    });
+
+    it("getValueAt 对对象值递归掩码敏感叶子（gateway 段）", () => {
+      const manager = new ConfigManager();
+      const gw = manager.getValueAt("gateway")?.value as Record<string, unknown>;
+      expect(gw.jwtSecret).toBe("***");
+      // 非敏感键不被误掩码
+      expect(gw.port).toBe(defaultConfig.gateway.port);
+      expect(gw.enableMCP).toBe(defaultConfig.gateway.enableMCP);
+    });
+
+    it("batchGet 同样掩码敏感键", () => {
+      const manager = new ConfigManager();
+      const res = manager.batchGet(["auth.jwtSecret", "server.port"]);
+      const byPath = Object.fromEntries(res.map((r) => [r.path, r.value]));
+      expect(byPath["auth.jwtSecret"]).toBe("***");
+      expect(byPath["server.port"]).toBe(defaultConfig.server.port);
+    });
+
+    it("list(prefix) 掩码叶子敏感键且不误伤 tokenExpiry/maxTokens", () => {
+      const manager = new ConfigManager();
+      const authEntries = manager.list("auth");
+      const authMap = Object.fromEntries(authEntries.map((e) => [e.path, e.value]));
+      expect(authMap["auth.jwtSecret"]).toBe("***");
+      expect(authMap["auth.tokenExpiry"]).toBe(defaultConfig.auth.tokenExpiry);
+
+      const agentEntries = manager.list("agent");
+      const agentMap = Object.fromEntries(agentEntries.map((e) => [e.path, e.value]));
+      expect(agentMap["agent.defaultTimeout"]).toBe(defaultConfig.agent.defaultTimeout);
+    });
+
+    it("llmProviders 数组内的 apiKey 被掩码", async () => {
+      const manager = new ConfigManager();
+      await manager.update({ llmProviders: [{ id: "x", name: "X", provider: "openai", model: "m", apiKey: "sk-secret" }] } as never);
+      const providers = manager.getValueAt("llmProviders")?.value as Array<Record<string, unknown>>;
+      expect(providers[0].apiKey).toBe("***");
+      expect(providers[0].model).toBe("m");
+    });
+  });
+
+  // P1-2：从文件重建配置曾抹掉启动时的 env 覆盖（port 回退 27788、jwtSecret 回退 dev secret）
+  describe("env overrides survive file load (P1-2)", () => {
+    it("loadFromEnv 的覆盖在随后 loadFromFile 后仍生效", async () => {
+      process.env.EvoClaw_PORT = "39999";
+      process.env.JWT_SECRET = "prod-env-secret-0123456789";
+      try {
+        const manager = new ConfigManager();
+        manager.loadFromEnv();
+        const filePath = path.join(tmpDir, "env-cfg.json");
+        fs.writeFileSync(filePath, JSON.stringify({ gateway: { port: 11111 } }), "utf-8");
+        await manager.loadFromFile(filePath);
+
+        expect(manager.get("server").port).toBe(39999);
+        expect(manager.get("auth").jwtSecret).toBe("prod-env-secret-0123456789");
+        expect(manager.get("gateway").jwtSecret).toBe("prod-env-secret-0123456789");
+      } finally {
+        delete process.env.EvoClaw_PORT;
+        delete process.env.JWT_SECRET;
+      }
+    });
+
+    it("热重载重建配置后 env 覆盖同样保持", async () => {
+      process.env.EvoClaw_PORT = "39998";
+      try {
+        const manager = new ConfigManager();
+        manager.loadFromEnv();
+        const filePath = path.join(tmpDir, "env-hot.json");
+        fs.writeFileSync(filePath, JSON.stringify({ gateway: { port: 19999 } }), "utf-8");
+        const watcher = new ConfigWatcher();
+        manager.startWatching(filePath, watcher);
+
+        fs.writeFileSync(filePath, JSON.stringify({ gateway: { port: 20000 } }), "utf-8");
+        watcher.forceReload(filePath);
+
+        await vi.waitFor(() => {
+          expect(manager.get("gateway").port).toBe(20000);
+        });
+        expect(manager.get("server").port).toBe(39998);
+        manager.stopWatching();
+      } finally {
+        delete process.env.EvoClaw_PORT;
+      }
+    });
+  });
+
   // P8：配置降级标记 —— 读失败 fail-open 但响亮，写回 fail-closed
   describe("degraded status (P8)", () => {
     it("marks degraded and keeps current config when the file is corrupt", async () => {
@@ -254,6 +347,24 @@ describe("ConfigManager", () => {
       expect(status.fileSignature).toMatch(/^[0-9a-f]{16}$/);
       expect(status.doctor).toBeDefined();
       expect(manager.get("gateway").port).toBe(21001);
+    });
+
+    it("auto LKG snapshot 脱敏 jwtSecret 且文件为 0600（P2-3）", async () => {
+      const manager = new ConfigManager();
+      const filePath = path.join(tmpDir, "lkg-redact.json");
+      fs.writeFileSync(filePath, JSON.stringify({ gateway: { port: 21003 } }), "utf-8");
+      await manager.loadFromFile(filePath);
+
+      const lkgDir = path.join(path.dirname(filePath), ".lkg-config");
+      const files = fs.readdirSync(lkgDir).filter((f) => f.endsWith(".json"));
+      expect(files.length).toBeGreaterThanOrEqual(1);
+      const raw = fs.readFileSync(path.join(lkgDir, files[0]), "utf-8");
+      // 默认 dev secret 明文不得出现在快照里
+      expect(raw).not.toContain("evoclaw-dev-secret-change-in-production");
+      const parsed = JSON.parse(raw) as { content: Record<string, unknown> };
+      expect((parsed.content.auth as Record<string, unknown>).jwtSecret).toBe("***");
+      const mode = fs.statSync(path.join(lkgDir, files[0])).mode & 0o777;
+      expect(mode).toBe(0o600);
     });
 
     it("treats a missing file as loaded (defaults) rather than degraded", async () => {

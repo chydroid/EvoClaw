@@ -1225,7 +1225,10 @@ export class GatewayServer {
         if (!executor) { res.status(503).json({ error: "Agent not available" }); return; }
         const board = executor.getWorkboard?.();
         if (!board) { res.status(503).json({ error: "Workboard not available" }); return; }
-        const task = board.updateTaskStatus?.(id, status);
+        // ★ 审计 2026-12-24：Workboard 只有 updateTask(id, updates)，没有 updateTaskStatus
+        // ——旧实现 `board.updateTaskStatus?.()` 的可选链把拼写错吞掉，恒 404，
+        // 看板拖拽改状态整体不可用。
+        const task = typeof status === "string" ? board.updateTask?.(id, { status }) : null;
         if (!task) { res.status(404).json({ error: "Task not found" }); return; }
         res.json(task);
       } catch (err) {
@@ -3122,11 +3125,16 @@ export class GatewayServer {
         return;
       }
       const blacklist = scanner.getBlacklist();
+      // ★ 审计 2026-12-24：扫描器条目真实字段是 createdAt(number)（addBlacklistPattern
+      // 返回），旧实现读 b.addedAt → 每次刷新回落到 new Date()，黑名单「添加时间」
+      // 随刷新漂移。现按 createdAt 映射为 ISO，缺失时才用当前时间兜底。
       const entries = (blacklist || []).map((b: any, i: number) => ({
         id: b.id ?? `bl-${i}`,
         pattern: b.pattern ?? "",
         reason: b.reason ?? "",
-        addedAt: b.addedAt ?? new Date().toISOString(),
+        addedAt: typeof b.createdAt === "number"
+          ? new Date(b.createdAt).toISOString()
+          : (b.addedAt ?? new Date().toISOString()),
       }));
       res.json({ entries, count: entries.length });
     });

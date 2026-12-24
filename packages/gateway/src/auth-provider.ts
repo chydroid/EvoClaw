@@ -56,7 +56,12 @@ export class AuthProvider {
     const publicExactPaths = new Set([
       "/health", "/healthz", "/live", "/ready", "/readyz",
       "/api/health", "/api/auth/login", "/api/auth/register", "/api/auth/refresh",
-      "/api/status", "/api/bootstrap", "/api/skills",
+      // ★ 审计 2026-12-24（P1）：/api/bootstrap 与 /api/status 已移出免鉴权白名单。
+      //   /api/bootstrap 返回 bootstrap 文件全文（AGENTS/USER/SOUL.md 人设与规则）
+      //   及 workspacePath；/api/status 返回各会话 sessionId、currentAction 与工具
+      //   结果。此前 publicExactPaths 对任意方法命中即放行，任何未认证主机可读。
+      //   WebUI 两个页面均为同源 cookie 自动携带，移出后无回归。
+      "/api/skills",
       // 技能市场只读端点：search/trending/categories 仅返回 catalog 元数据，
       // 不触及本地技能安装或状态变更，安全可公开。安装端点 /api/marketplace/install
       // 仍需认证，防止未认证攻击者通过安装恶意技能实现 RCE。

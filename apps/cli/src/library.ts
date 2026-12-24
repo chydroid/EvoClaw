@@ -161,7 +161,9 @@ export async function loadConfig(configPath?: string): Promise<unknown> {
     await (cm as unknown as { loadFromFile: (p: string) => Promise<void> }).loadFromFile(configPath);
   }
   (cm as unknown as { loadFromEnv: () => void }).loadFromEnv();
-  return (cm as unknown as { getConfig: () => unknown }).getConfig();
+  // ★ 2026-12-24 审计修复（P2-14）：ConfigManager 没有 getConfig()（此前调用会
+  //   抛 TypeError）；返回整份配置的公开方法是 getAll()。
+  return (cm as unknown as { getAll: () => unknown }).getAll();
 }
 
 /**

@@ -600,3 +600,32 @@ describe("v36 — 安全档切换可逆（规则对象不可变）", () => {
     }
   });
 });
+
+// ═══════════════════════════════════════════════════════════
+// ★ 审计 2026-12-24（P2-6）：tool-path-traversal 单跳 `../` 与数组 paths 绕过。
+//   旧 argPattern `(?:\.[\\/]){2,}` 要求两段以上；shell_exec/git 无 realpath 兜底，
+//   本层是唯一防线。数组型路径参数（paths）旧实现 typeof!==string 直接跳过。
+// ═══════════════════════════════════════════════════════════
+describe("guardrails tool-path-traversal 单跳/数组（P2-6）", () => {
+  const gm = new GuardrailsManager();
+
+  it("单跳 ../ 路径被拦（旧规则要求两段）", () => {
+    for (const p of ["../outside.txt", "../etc/passwd", "a/../b", "..\\x"]) {
+      expect(gm.checkToolCall("file_read", { path: p }).passed, p).toBe(false);
+    }
+  });
+
+  it("数组型 paths 的穿越被拦", () => {
+    expect(gm.checkToolCall("git", { action: "add", paths: ["ok.txt", "../../etc/passwd"] }).passed).toBe(false);
+  });
+
+  it("正常相对/绝对路径不误拦", () => {
+    for (const p of ["src/index.ts", "./a/b.txt", "/abs/path/x", "data/workspace/report.json"]) {
+      expect(gm.checkToolCall("file_read", { path: p }).passed, p).toBe(true);
+    }
+  });
+
+  it("文件名含连续点（report..json）不误判为穿越段", () => {
+    expect(gm.checkToolCall("file_read", { path: "a/report..json" }).passed).toBe(true);
+  });
+});

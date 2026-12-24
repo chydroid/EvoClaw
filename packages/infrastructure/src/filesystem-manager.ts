@@ -101,11 +101,16 @@ export class CrossProcessLock {
     }
   }
 
-  /** 轮询等待一个间隔（定时器 unref，不阻止进程退出） */
+  /**
+   * 轮询等待一个间隔。
+   * ★ 审计 2026-12-24（P0-2）：定时器**不能** unref——acquire 期间唯一挂住
+   *   事件循环的就是这个定时器；unref 后「仅有等待锁的异步操作」的进程会被
+   *   Node 判定无事可做而直接以退出码 0 静默退出（既不获得锁、也不抛超时错误，
+   *   调用方还以为写盘/更新成功）。等待即真实待办，必须保持 ref。
+   */
   private async pollWait(): Promise<void> {
     await new Promise((resolve) => {
-      const t = setTimeout(resolve, CrossProcessLock.POLL_INTERVAL_MS);
-      t.unref?.();
+      setTimeout(resolve, CrossProcessLock.POLL_INTERVAL_MS);
     });
   }
 
@@ -607,19 +612,31 @@ async modifyFile(relativePath: string, content: string): Promise<{ path: string;
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === "ENOENT") {
-        // 目标文件不存在（create 场景）：校验父目录 realpath，防止通过符号链接父目录逃逸
-        try {
-          const parentDir = path.dirname(normalizedFull);
-          const realParent = await fsSync.promises.realpath(parentDir);
-          if (!realParent.startsWith(realBase + path.sep) && realParent !== realBase) {
+        // 目标文件不存在（create 场景）：校验**最近已存在祖先目录**的 realpath，
+        // 防止通过符号链接父目录逃逸。
+        // ★ 审计 2026-12-24（P0-3）：旧实现父目录不存在就直接放行。多级新目录
+        //   （a/b/x.txt，其中 a 不存在）会跳过校验，ensureDir 的 recursive mkdir
+        //   会沿 base/evil（symlink → 外部目录）把 a/b 建到 workspace 外。
+        //   现在向上找到第一个存在的祖先，解析其真实路径后再判定是否仍在 base 内。
+        let ancestor = path.dirname(normalizedFull);
+        while (true) {
+          let realAncestor: string | null = null;
+          try {
+            realAncestor = await fsSync.promises.realpath(ancestor);
+          } catch (ancestorErr: unknown) {
+            const ancestorCode = (ancestorErr as NodeJS.ErrnoException)?.code;
+            const parentOfAncestor = path.dirname(ancestor);
+            if (ancestorCode === "ENOENT" && parentOfAncestor !== ancestor) {
+              ancestor = parentOfAncestor;
+              continue;
+            }
+            throw ancestorErr;
+          }
+          if (!realAncestor.startsWith(realBase + path.sep) && realAncestor !== realBase) {
             throw new Error(`Access denied: parent symlink escapes base directory`);
           }
-        } catch (parentErr: unknown) {
-          const parentCode = (parentErr as NodeJS.ErrnoException)?.code;
-          if (parentCode === "ENOENT") return; // 父目录也不存在，允许后续 ensureDir 创建
-          throw parentErr;
+          return;
         }
-        return;
       }
       throw err;
     }

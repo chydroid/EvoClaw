@@ -898,8 +898,13 @@ export interface RmOptionFlags {
 /** 单个 rm 调用的解析结果。 */
 export interface RmInvocation {
   flags: RmOptionFlags;
-  /** 首个非选项目标 token；无目标时为 undefined */
+  /** 首个非选项目标 token（向后兼容）；无目标时为 undefined */
   target?: string;
+  /**
+   * ★ 审计 2026-12-24：全部非选项目标 token。此前只记录首个目标，
+   * `rm -rf ./node_modules /etc` 的后续破坏性操作数被完全忽略。
+   */
+  targets: string[];
 }
 
 const RM_LONG_OPT_RE = /^--(recursive|force)(?:=true)?/i;
@@ -918,15 +923,15 @@ export function parseRmInvocations(command: string): RmInvocation[] {
   let m: RegExpExecArray | null;
   while ((m = rmRe.exec(command)) !== null) {
     const parsed = parseRmOptionsFrom(command, m.index + m[0].length);
-    invocations.push({ flags: parsed.flags, target: parsed.target });
+    invocations.push({ flags: parsed.flags, target: parsed.target, targets: parsed.targets });
   }
   return invocations;
 }
 
-function parseRmOptionsFrom(command: string, start: number): { flags: RmOptionFlags; target?: string } {
+function parseRmOptionsFrom(command: string, start: number): { flags: RmOptionFlags; target?: string; targets: string[] } {
   const flags: RmOptionFlags = { recursive: false, force: false };
   let i = start;
-  let target: string | undefined;
+  const targets: string[] = [];
   // ★ 2026-12-22 审计修复：GNU 选项终止符 `--` 后全是操作数，不再解析选项。
   //   此前 `--` 落入"未识别长选项→目标起点"分支，后续 `-rf` 被当选项簇，
   //   `rm -- -rf file`（只删名为 `-rf` 的文件）被误判为递归强制删除。
@@ -944,7 +949,7 @@ function parseRmOptionsFrom(command: string, start: number): { flags: RmOptionFl
       // `--` 之后：只记录目标，不再解析选项
       const tm = /^[^\s;|&]+/.exec(rest);
       if (!tm) break;
-      if (target === undefined) target = tm[0];
+      targets.push(tm[0]);
       i += tm[0].length;
       continue;
     }
@@ -974,13 +979,13 @@ function parseRmOptionsFrom(command: string, start: number): { flags: RmOptionFl
         continue;
       }
     }
-    // 操作数 / 未识别选项形态：记录首个目标后继续扫描（选项可在操作数后）
+    // 操作数 / 未识别选项形态：记录目标后继续扫描（选项可在操作数后）
     const tm = /^[^\s;|&]+/.exec(rest);
     if (!tm) break;
-    if (target === undefined) target = tm[0];
+    targets.push(tm[0]);
     i += tm[0].length;
   }
-  return { flags, target };
+  return { flags, target: targets[0], targets };
 }
 
 /** 是否存在「递归 + 强制」组合的 rm 调用（短/长选项任意次序、任意混合）。 */

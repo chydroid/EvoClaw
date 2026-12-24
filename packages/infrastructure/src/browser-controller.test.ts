@@ -141,3 +141,35 @@ describe("BrowserController.navigate — file:// 本地页面导航（★ R17）
     expect(r.error).toContain("Local file not readable");
   });
 });
+
+describe("审计 2026-12-24 P1-1：cookie 按 host 隔离（跨站不泄漏）", () => {
+  it("A 站 Set-Cookie 不会随后续对 B 站的请求发出", async () => {
+    const ctrl = new BrowserController(new ServiceRegistry(), new EventBus());
+    // 放行 SSRF（本用例不走真实网络，仅验证请求头）
+    (ctrl as unknown as { ssrfProtection: { checkURL: (u: string) => Promise<{ allowed: boolean }> } })
+      .ssrfProtection.checkURL = async () => ({ allowed: true });
+
+    const seen: Array<{ url: string; cookie?: string }> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const h = new Headers(init?.headers);
+      seen.push({ url, cookie: h.get("cookie") ?? undefined });
+      const headers = new Headers();
+      if (url.includes("a.example")) headers.set("set-cookie", "sid=SECRET_A; Path=/");
+      return new Response("<html><title>t</title></html>", { status: 200, headers });
+    }) as typeof fetch;
+    try {
+      await ctrl.navigate("https://a.example/");
+      await ctrl.navigate("https://b.example/");
+      const bReq = seen.find((r) => r.url.includes("b.example"))!;
+      expect(bReq.cookie ?? "").not.toContain("SECRET_A");
+      // 同站仍应带上
+      const aReq2 = seen.filter((r) => r.url.includes("a.example"))[1];
+      if (aReq2) expect(aReq2.cookie).toContain("sid=SECRET_A");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+});

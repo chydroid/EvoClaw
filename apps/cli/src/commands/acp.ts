@@ -1,7 +1,7 @@
 import { Command } from "commander";
 import * as readline from "readline";
 import { c, ICONS, section } from "../utils/colors";
-import { apiRequest, checkServer, serverRequired, getPort, VERSION } from "../utils/api";
+import { apiRequest, checkServer, serverRequired, getPort, VERSION, LLM_REQUEST_TIMEOUT_MS } from "../utils/api";
 
 interface ChatResponse {
   reply?: string;
@@ -64,11 +64,12 @@ async function startInteractiveSession(sessionId: string): Promise<void> {
     }
 
     try {
+      // ★ 2026-12-24 审计修复（P1-13）：LLM 推理请求用放宽超时，避免默认 10s 必超时
       const { data, status } = await apiRequest<ChatResponse>("POST", "/api/chat", {
         message: input,
         sessionId,
         agentId: "default",
-      });
+      }, { timeoutMs: LLM_REQUEST_TIMEOUT_MS });
 
       if (status === 200 && data?.reply) {
         console.log(`${c("green", "agent>")} ${data.reply}`);

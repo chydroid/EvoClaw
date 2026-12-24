@@ -419,6 +419,42 @@ describe("SessionManager", () => {
       expect(turns).toHaveLength(50);
     });
 
+    it("★ 审计 Q5：同一 sessionId 跨 agent 不共享写锁（锁键 = agentId::sessionId）", () => {
+      const a = sm.createSession("agent-1", { sessionId: "shared-id" });
+      const b = sm.createSession("agent-2", { sessionId: "shared-id" });
+      const lockA = sm.acquireLock("agent-1", "shared-id");
+      expect(lockA).not.toBeNull();
+      // 非重入模式下，B 的树不受 A 的锁阻塞
+      const lockB = sm.acquireLock("agent-2", "shared-id");
+      expect(lockB).not.toBeNull();
+      // A 写锁期间 B 的 appendTurn 不丢
+      sm.appendTurn("agent-2", b.sessionId, {
+        turnIndex: 0, role: "user", content: "B only", timestamp: new Date().toISOString(),
+      });
+      expect(sm.loadTranscript("agent-2", "shared-id")).toHaveLength(1);
+      expect(sm.loadTranscript("agent-1", "shared-id")).toHaveLength(0);
+      sm.releaseLock(lockB!);
+      sm.releaseLock(lockA!);
+      void a;
+    });
+
+    it("★ 审计 Q5：锁被外部进程持有且超时 → appendTurn 抛错而不是静默丢轮次", () => {
+      // 外部进程持有：直接落一个指向存活进程（本进程父级 pid 1 兜底）的锁文件
+      const lockDir = path.join(config.sessionsDir, ".locks");
+      fs.mkdirSync(lockDir, { recursive: true });
+      fs.writeFileSync(path.join(lockDir, "agent-1::busy.lock"), String(process.ppid || 1));
+      const fast = new SessionManager({ ...config, writeLockTimeoutMs: 200 });
+      expect(() => fast.appendTurn("agent-1", "busy", {
+        turnIndex: 0, role: "user", content: "x", timestamp: new Date().toISOString(),
+      })).toThrow(/write lock unavailable/);
+      fs.unlinkSync(path.join(lockDir, "agent-1::busy.lock"));
+      const session = sm.createSession("agent-1");
+      sm.appendTurn("agent-1", session.sessionId, {
+        turnIndex: 0, role: "user", content: "y", timestamp: new Date().toISOString(),
+      });
+      expect(sm.loadTranscript("agent-1", session.sessionId)).toHaveLength(1);
+    });
+
     it("should not deadlock when updateSessionMeta is called inside withLock", () => {
       const session = sm.createSession("agent-1");
       const result = sm.withLock("agent-1", session.sessionId, () => {

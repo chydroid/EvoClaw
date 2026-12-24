@@ -12,6 +12,7 @@
  */
 
 import { spawn } from "node:child_process";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ISandboxBackend, SandboxExecuteOptions, SandboxScriptOptions } from "./sandbox-backend";
 import type { SandboxBackendType } from "./sandbox-manager";
@@ -49,6 +50,41 @@ function errorResult(error: string): SandboxResult {
 
 function shellQuote(arg: string): string {
   return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * 解释器 + 内联脚本 → 命令行参数。
+ * ★ 审计 2026-12-24（P1-2）：python 没有 -e 选项（`python -e` 报 Unknown option，
+ *   脚本从不执行）；node 的 -c 只做语法检查不执行。旧实现统一用 "-c" 让云端
+ *   python 执行恒失败。按解释器选正确标志。
+ */
+export function scriptInvocation(interpreter: string, script: string): string[] {
+  const exe = interpreter.slice(interpreter.lastIndexOf("/") + 1);
+  const isPython = exe === "python" || exe === "python3";
+  return [interpreter, isPython ? "-c" : "-e", script];
+}
+
+/**
+ * 构造 `singularity exec` 的参数（纯函数，便于测试）。
+ * 仅在存在持久化 overlay 目录时才带 --writable-overlay（且目录须已建）。
+ */
+export function buildSingularityExecArgs(input: {
+  overlayDir?: string;
+  workdir: string;
+  image: string;
+  command: string[];
+}): string[] {
+  const overlayArgs = input.overlayDir ? ["--writable-overlay", input.overlayDir] : [];
+  return [
+    "exec",
+    "--containall",
+    "--no-home",
+    ...overlayArgs,
+    "--pwd", input.workdir,
+    input.image,
+    "bash", "-c",
+    input.command.map(shellQuote).join(" "),
+  ];
 }
 
 // ── SingularitySandbox ─────────────────────────────────
@@ -112,24 +148,28 @@ export class SingularitySandbox implements ISandboxBackend {
     if (!exe) return errorResult("Neither 'apptainer' nor 'singularity' found in PATH");
 
     const timeoutMs = options?.timeoutMs ?? 30_000;
-    const args = [
-      "exec",
-      "--containall",
-      "--no-home",
-      "--writable-overlay",
-      this.overlayDir ?? "/tmp/singularity-overlay.sif",
-      "--pwd", this.workdir,
-      this.image,
-      "bash", "-c",
-      command.map(shellQuote).join(" "),
-    ];
+    // ★ 审计 2026-12-24（P2-8）：--writable-overlay 的参数必须是**已存在**的 overlay
+    //   目录（不持久化时旧实现传一个从不创建的 /tmp/*.sif，singularity 直接拒绝启动，
+    //   默认后端不可用）；持久化目录也不存在，需先建。无持久化时不加该标志。
+    if (this.overlayDir) {
+      try {
+        fs.mkdirSync(this.overlayDir, { recursive: true });
+      } catch (err) {
+        return errorResult(`Failed to create overlay dir ${this.overlayDir}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    const args = buildSingularityExecArgs({
+      overlayDir: this.overlayDir,
+      workdir: this.workdir,
+      image: this.image,
+      command,
+    });
 
     return this.runCmd([exe, ...args], timeoutMs, options?.env);
   }
 
   async executeScript(script: string, options?: SandboxScriptOptions): Promise<SandboxResult> {
-    const interpreter = options?.interpreter ?? "node";
-    return this.execute([interpreter, "-c", script], options);
+    return this.execute(scriptInvocation(options?.interpreter ?? "node", script), options);
   }
 
   async dispose(): Promise<void> {
@@ -237,8 +277,7 @@ export class ModalSandboxBackend implements ISandboxBackend {
   }
 
   async executeScript(script: string, options?: SandboxScriptOptions): Promise<SandboxResult> {
-    const interpreter = options?.interpreter ?? "node";
-    return this.execute([interpreter, "-c", script], options);
+    return this.execute(scriptInvocation(options?.interpreter ?? "node", script), options);
   }
 
   async dispose(): Promise<void> {
@@ -344,8 +383,7 @@ export class DaytonaSandboxBackend implements ISandboxBackend {
   }
 
   async executeScript(script: string, options?: SandboxScriptOptions): Promise<SandboxResult> {
-    const interpreter = options?.interpreter ?? "node";
-    return this.execute([interpreter, "-c", script], options);
+    return this.execute(scriptInvocation(options?.interpreter ?? "node", script), options);
   }
 
   async dispose(): Promise<void> {
@@ -449,8 +487,7 @@ export class VercelSandboxBackend implements ISandboxBackend {
   }
 
   async executeScript(script: string, options?: SandboxScriptOptions): Promise<SandboxResult> {
-    const interpreter = options?.interpreter ?? "node";
-    return this.execute([interpreter, "-c", script], options);
+    return this.execute(scriptInvocation(options?.interpreter ?? "node", script), options);
   }
 
   async dispose(): Promise<void> {

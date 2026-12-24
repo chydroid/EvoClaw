@@ -193,7 +193,7 @@ export class SSRFProtection {
 
     // 3. Check for metadata endpoints by hostname
     if (this.config.blockMetadataEndpoints) {
-      if (METADATA_ENDPOINTS.includes(hostname)) {
+      if (isMetadataEndpoint(hostname)) {
         return { allowed: false, reason: `Metadata endpoint blocked: ${hostname}` };
       }
     }
@@ -408,7 +408,7 @@ export class SSRFProtection {
     }
 
     if (this.config.blockMetadataEndpoints) {
-      if (METADATA_ENDPOINTS.includes(hostname)) {
+      if (isMetadataEndpoint(hostname)) {
         return { allowed: false, reason: `Metadata endpoint blocked: ${hostname}` };
       }
     }
@@ -487,5 +487,8 @@ export function isPrivateIP(ip: string): boolean {
  * Quick check: is this a known cloud metadata IP?
  */
 export function isMetadataEndpoint(host: string): boolean {
-  return METADATA_ENDPOINTS.includes(host);
+  // ★ 审计 2026-12-24（F-7）：元数据端点是主机名白名单匹配，必须大小写无关、
+  // 并剥离绝对 FQDN 尾点（`metadata.google.internal.` 解析结果与无点写法相同）。
+  const h = host.replace(/\.$/, "").toLowerCase();
+  return METADATA_ENDPOINTS.some((e) => e.toLowerCase() === h);
 }

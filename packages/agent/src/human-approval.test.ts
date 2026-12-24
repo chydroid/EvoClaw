@@ -172,6 +172,33 @@ describe("HumanApprovalManager — HITL 非阻塞审批登记", () => {
     expect(manager.requiresApproval("file_delete", { path: "/tmp/a.txt", recursive: false })).toBe(true);
   });
 
+  it("★ 审计 Q9：过期信任规则被剪掉（新增规则时与落盘时），不再无限累积", async () => {
+    setActiveSecurityLevel("normal");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "evoclaw-approval-q9-"));
+    const storePath = path.join(dir, "state.json");
+    manager = new HumanApprovalManager({ storePath });
+    const now = Date.now();
+    manager.addTrustRule({ toolName: "file_delete", trustedBy: "x", createdAt: now - 10_000, expiresAt: now - 5_000 });
+    // 过期规则不参与信任判定（仍要求审批）
+    expect(manager.requiresApproval("file_delete", { path: "/tmp/q9.txt" })).toBe(true);
+    // 后续新增规则时剪掉已过期的 file_delete
+    manager.addTrustRule({ toolName: "t2", trustedBy: "x", createdAt: now, expiresAt: now + 60_000 });
+    expect(manager.getTrustRules().map(r => r.toolName)).toEqual(["t2"]);
+    // 落盘同样不含过期规则
+    (manager as unknown as { flush(): void }).flush();
+    const saved = JSON.parse(fs.readFileSync(storePath, "utf-8")) as { trustRules: Array<{ toolName: string }> };
+    expect(saved.trustRules.map(r => r.toolName)).toEqual(["t2"]);
+    // 载入端过滤过期规则
+    manager.destroy();
+    fs.writeFileSync(storePath, JSON.stringify({ trustRules: [
+      { toolName: "old", trustedBy: "x", createdAt: now - 10_000, expiresAt: now - 5_000 },
+      { toolName: "new", trustedBy: "x", createdAt: now, expiresAt: now + 60_000 },
+    ] }));
+    manager = new HumanApprovalManager({ storePath });
+    expect(manager.getTrustRules().map(r => r.toolName)).toEqual(["new"]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   it("同一个 id 重复登记不会产生重复条目", () => {
     manager = new HumanApprovalManager();
     const pending = makePending({ id: "hitl-dup" });

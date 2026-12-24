@@ -5,7 +5,7 @@
  * 借鉴 Claude Code 的 LLM 交互模式：System Prompt → Context → Task → Response → Verify
  */
 
-import { ServiceRegistry, EventBus, buildChatCompletionsUrl } from "@evoclaw/core";
+import { ServiceRegistry, EventBus, buildChatCompletionsUrl, buildAnthropicMessagesUrl } from "@evoclaw/core";
 import type { SubTask, SubTaskResult, TaskType } from "./task-decomposer";
 
 // ── Types ──────────────────────────────────────────────────
@@ -567,7 +567,12 @@ export class LLMDispatcher {
   ): Promise<LLMDispatchResponse> {
     const startTime = Date.now();
 
-    let apiURL = buildChatCompletionsUrl(provider.baseURL || "");
+    // P1-1：anthropic 走 Messages API（/v1/messages）而非 OpenAI 兼容的
+    // /v1/chat/completions——后者对 Anthropic 网关返回 404。两种协议按 provider
+    // 分流构造端点，避免把 Messages 体打到 chat/completions。
+    const apiURL = provider.provider === "anthropic"
+      ? buildAnthropicMessagesUrl(provider.baseURL || "")
+      : buildChatCompletionsUrl(provider.baseURL || "");
 
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (provider.apiKey) {
@@ -619,8 +624,9 @@ export class LLMDispatcher {
         signal: controller.signal,
       });
 
-      clearTimeout(timeoutId);
-
+      // P1-3：拿到响应头后不清除超时。abort 信号贯穿到 body 读取阶段——
+      // 否则响应头一到就 clearTimeout，body 读取不再受超时约束，慢速/挂死的
+      // 响应流会让整个 dispatch 永久挂起（finally 已兜底清理定时器）。
       if (!response.ok) {
         const errorText = await response.text().catch(() => "");
         throw new Error(`LLM API HTTP ${response.status}: ${errorText.slice(0, 300)}`);

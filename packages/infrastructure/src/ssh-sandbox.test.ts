@@ -152,4 +152,56 @@ describe("SandboxManager", () => {
       expect(manager.listSessions()).toEqual([]);
     });
   });
+  describe("审计 2026-12-24 P1-2：runScript 解释器标志", () => {
+    it("python 使用 -c（旧实现 -e：python 无此选项，脚本从不执行）", async () => {
+      const ssh = new SSHSandbox({ host: "h", user: "u" });
+      const spy = vi.spyOn(ssh, "execute").mockResolvedValue({
+        success: true, exitCode: 0, stdout: "", stderr: "", durationMs: 0, timedOut: false,
+      });
+      await ssh.runScript("print(1)", { interpreter: "python3" });
+      expect(spy.mock.calls[0][0]).toMatch(/^python3 -c '/);
+    });
+
+    it("node 使用 -e（执行而非只做语法检查）", async () => {
+      const ssh = new SSHSandbox({ host: "h", user: "u" });
+      const spy = vi.spyOn(ssh, "execute").mockResolvedValue({
+        success: true, exitCode: 0, stdout: "", stderr: "", durationMs: 0, timedOut: false,
+      });
+      await ssh.runScript("console.log(1)");
+      expect(spy.mock.calls[0][0]).toMatch(/^node -e '/);
+    });
+  });
+
+
+  describe("审计 2026-12-24 P2-7：runSSH 输出跨 chunk 不得出现 U+FFFD", () => {
+    it("大段中文 stdout/stderr 逐字节完整（旧实现逐 chunk toString 腐蚀）", async () => {
+      const os = await import("node:os");
+      const fs = await import("node:fs");
+      const path = await import("node:path");
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fake-ssh-"));
+      const shim = path.join(dir, "ssh");
+      // 伪 ssh：把约 300KB 中文（远超 64KB 管道块）写到 stdout/stderr，正常退出
+      fs.writeFileSync(
+        shim,
+        `#!${process.execPath}\n` +
+          `process.stdout.write("中".repeat(100000));\n` +
+          `process.stderr.write("文".repeat(100000));\n`,
+        { mode: 0o755 },
+      );
+      const origPath = process.env.PATH;
+      process.env.PATH = `${dir}${path.delimiter}${origPath}`;
+      try {
+        const ssh = new SSHSandbox({ host: "h", user: "u", port: 22 });
+        const r = await ssh.execute("true", { timeoutMs: 15_000 });
+        expect(r.stdout.includes("\uFFFD")).toBe(false);
+        expect(r.stderr.includes("\uFFFD")).toBe(false);
+        expect(r.stdout).toBe("中".repeat(100000));
+        expect(r.stderr).toBe("文".repeat(100000));
+      } finally {
+        process.env.PATH = origPath;
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }, 30_000);
+  });
+
 });

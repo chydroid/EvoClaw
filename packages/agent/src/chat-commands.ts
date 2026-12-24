@@ -239,7 +239,8 @@ export function dispatchCommand(
             const sid = ctx.sessionId || "";
             const history = executorWithHistory.getChatHistory(sid);
             if (history && history.length > 4) {
-              compactionManager.buildSummary(sid, history as Array<{ role: string; content: string }>);
+              // ★ Q7：buildSummary 只构造，需显式提交摘要链
+              compactionManager.commitSummary(compactionManager.buildSummary(sid, history as Array<{ role: string; content: string }>));
             }
           }
         }

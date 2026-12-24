@@ -216,32 +216,19 @@ async function configureGateway(): Promise<void> {
       console.log(c("red", `${ICONS.error()} Invalid port number.`));
       return;
     }
-    if (alive) {
-      try {
-        await apiRequest("PUT", "/api/config/llm", { gatewayPort: port });
-        console.log(c("green", `${ICONS.ok()} Gateway port set to ${port}. Restart required.`));
-      } catch (err: any) {
-        console.log(c("red", `${ICONS.error()} Failed to update: ${err.message}`));
-      }
-    } else {
-      console.log(c("yellow", `${ICONS.warn()} Server not running. Set EvoClaw_PORT in .env manually.`));
-    }
+    // ★ 2026-12-24 审计修复（P1-9）：PUT /api/config/llm 只处理 providers 数组，
+    //   网关 port/mode 属进程环境变量（EvoClaw_PORT / EvoClaw_MODE），服务端无
+    //   持久化端点。此前 PUT {gatewayPort} 被丢弃却打印「set」成功，属静默无效。
+    //   改为如实提示需在 .env 修改（与离线分支口径一致）。
+    console.log(c("yellow", `${ICONS.warn()} 网关端口为环境变量 EvoClaw_PORT，无法通过服务端接口持久化；请修改 .env 后重启。`));
   } else if (action.toLowerCase() === "mode") {
     const newMode = await prompt("  Mode (production/development): ");
     if (newMode !== "production" && newMode !== "development") {
       console.log(c("red", `${ICONS.error()} Invalid mode. Use 'production' or 'development'.`));
       return;
     }
-    if (alive) {
-      try {
-        await apiRequest("PUT", "/api/config/llm", { gatewayMode: newMode });
-        console.log(c("green", `${ICONS.ok()} Gateway mode set to ${newMode}. Restart required.`));
-      } catch (err: any) {
-        console.log(c("red", `${ICONS.error()} Failed to update: ${err.message}`));
-      }
-    } else {
-      console.log(c("yellow", `${ICONS.warn()} Server not running. Set EvoClaw_MODE in .env manually.`));
-    }
+    // 同上：EvoClaw_MODE 为环境变量，服务端无持久化端点，不再假报成功。
+    console.log(c("yellow", `${ICONS.warn()} 网关模式为环境变量 EvoClaw_MODE，无法通过服务端接口持久化；请修改 .env 后重启。`));
   }
 }
 

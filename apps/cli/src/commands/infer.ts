@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import { c, ICONS, section } from "../utils/colors";
-import { apiRequest, checkServer, serverRequired } from "../utils/api";
+import { apiRequest, checkServer, serverRequired, LLM_REQUEST_TIMEOUT_MS } from "../utils/api";
 
 interface ChatResponse {
   reply?: string;
@@ -50,7 +50,9 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
           body.thinking = level;
         }
 
-        const { data, status } = await apiRequest<ChatResponse>("POST", "/api/chat", body);
+        // ★ 2026-12-24 审计修复（P1-13）：/api/chat 是 LLM 推理请求，用默认
+        //   10s 会让思考型模型几乎每次超时。改用放宽的 LLM 超时。
+        const { data, status } = await apiRequest<ChatResponse>("POST", "/api/chat", body, { timeoutMs: LLM_REQUEST_TIMEOUT_MS });
 
         if (status >= 400) {
           console.log(c("red", `${ICONS.error()} Inference failed (HTTP ${status})`));

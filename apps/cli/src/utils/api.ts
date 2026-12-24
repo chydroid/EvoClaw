@@ -122,7 +122,15 @@ export function apiRequest<T = unknown>(
   options?: { token?: string; timeoutMs?: number },
 ): Promise<ApiResponse<T>> {
   return new Promise((resolve, reject) => {
-    const url = new URL(endpoint, `http://localhost:${port}`);
+    const base = `http://localhost:${port}`;
+    // ★ 2026-12-24 审计修复（P1-8）：new URL(absolute, base) 会让绝对/协议相对
+    //   端点覆盖 base，把 web_ui_token Cookie 发到任意主机。CLI 的 endpoint 一律
+    //   应为相对路径（/api/...）；任何解析后 origin 不等于本地 base 的端点拒绝。
+    const url = new URL(endpoint, base);
+    if (url.origin !== base) {
+      reject(new Error(`Refusing to send request to non-local endpoint: ${endpoint}`));
+      return;
+    }
     const payload = body ? JSON.stringify(body) : undefined;
     const headers = authHeaders(options?.token, {
       "Content-Type": "application/json",

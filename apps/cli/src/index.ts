@@ -11,43 +11,13 @@
  */
 import { Command } from "commander";
 import * as path from "path";
-import * as fs from "fs";
-import { VERSION, DEFAULT_PORT, DEV_PORT, setPort, OPENCLAW_COMPAT_VERSION } from "./utils/api";
-import { setColorEnabled, c, divider, ICONS } from "./utils/colors";
-import { setLogLevel, getValidLevels } from "./utils/logger";
+import { VERSION, OPENCLAW_COMPAT_VERSION } from "./utils/api";
+import { c, ICONS } from "./utils/colors";
+import { getValidLevels } from "./utils/logger";
+import { sharedFlags, applySharedOptions } from "./utils/shared-options";
 
-// ── Shared flags factory ──────────────────────────────────────────
-function sharedFlags(cmd: Command): Command {
-  return cmd
-    .option("--no-color", "Disable colored output")
-    .option("--dev", "Use development port and config")
-    .option("--profile <name>", "Run under a named profile", (v) => v.replace(/[^a-zA-Z0-9_-]/g, ""))
-    .option("--log-level <level>", `Set log level (${getValidLevels().join("|")})`, "info");
-}
-
-function applySharedOptions(opts: Record<string, unknown>): void {
-  if (opts.noColor) setColorEnabled(false);
-  if (opts.logLevel && !setLogLevel(String(opts.logLevel))) {
-    const { setLogLevel: sl } = require("./utils/logger");
-    const { c: cc } = require("./utils/colors");
-    process.stderr.write(cc("yellow", `⚠ Invalid log level "${opts.logLevel}". Expected: ${getValidLevels().join(", ")}\n`));
-  }
-  if (opts.dev) {
-    process.env.EvoClaw_DEV = "1";
-    setPort(DEV_PORT);
-    const baseDir = path.join(process.cwd(), ".evoclaw-dev");
-    if (!fs.existsSync(baseDir)) fs.mkdirSync(baseDir, { recursive: true });
-  }
-  if (opts.profile) {
-    const profileName = String(opts.profile);
-    if (profileName) {
-      process.env.EvoClaw_PROFILE = profileName;
-      if (!opts.dev) setPort(DEFAULT_PORT);
-      const baseDir = path.join(process.cwd(), `.evoclaw-${profileName}`);
-      if (!fs.existsSync(baseDir)) fs.mkdirSync(baseDir, { recursive: true });
-    }
-  }
-}
+// 共享全局标志（--no-color / --dev / --profile / --log-level）从
+// utils/shared-options 引入，便于单元测试直接驱动（P1-7）。
 
 // ── Brand banner ───────────────────────────────────────────────────
 function brandBanner(): string {

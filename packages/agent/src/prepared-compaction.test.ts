@@ -190,6 +190,8 @@ describe("R11 GAP-2: compactConversationHistory 取用预压缩摘要", () => {
       // 有 CompactionManager 才走 llmSummarizer 内联路径；用桩模拟最小面
       compactionManager: {
         buildSummary: () => ({ id: "t", parentSessionId: sid, successorSessionId: sid, summary: "", keyFacts: [], decisions: [], pendingItems: [], compactedTurnCount: 0, timestamp: new Date().toISOString() }),
+        // ★ Q7：压缩通过提交门后显式提交摘要链（mock 与生产 manager 同接口）
+        commitSummary: () => {},
         buildLLMSummaryPrompt: () => "内联 prompt",
         buildSuccessorPrompt: (c: { summary: string }) => c.summary,
         buildMemoryEntry: () => ({ content: "", type: "system", metadata: { source: "compaction", tags: [], importance: 0 } }),
@@ -223,6 +225,8 @@ describe("R11 GAP-2: compactConversationHistory 取用预压缩摘要", () => {
       },
       compactionManager: {
         buildSummary: () => ({ id: "t", parentSessionId: sid, successorSessionId: sid, summary: "", keyFacts: [], decisions: [], pendingItems: [], compactedTurnCount: 0, timestamp: new Date().toISOString() }),
+        // ★ Q7：压缩通过提交门后显式提交摘要链（mock 与生产 manager 同接口）
+        commitSummary: () => {},
         buildLLMSummaryPrompt: () => "内联 prompt",
         buildSuccessorPrompt: (c: { summary: string }) => c.summary,
         buildMemoryEntry: () => ({ content: "", type: "system", metadata: { source: "compaction", tags: [], importance: 0 } }),

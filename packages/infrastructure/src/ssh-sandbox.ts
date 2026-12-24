@@ -1,5 +1,6 @@
 import { spawn } from "child_process";
 import * as crypto from "crypto";
+import { StringDecoder } from "node:string_decoder";
 
 export interface SSHSandboxConfig {
   host: string;
@@ -265,7 +266,12 @@ export class SSHSandbox {
     if (!/^[a-zA-Z0-9_\-\/]+$/.test(interpreter)) {
       throw new Error(`Invalid interpreter: ${interpreter}`);
     }
-    const command = `${interpreter} -e '${script.replace(/'/g, "'\\''")}'`;
+    // ★ 审计 2026-12-24（P1-2）：python 无 -e 选项（`python -e` 直接 "Unknown option"，
+    //   脚本从不执行）；node 的 -c 只做语法检查不执行。解释器按基名选正确的「执行脚本」标志。
+    const exe = interpreter.slice(interpreter.lastIndexOf("/") + 1);
+    const isPython = exe === "python" || exe === "python3";
+    const scriptFlag = isPython ? "-c" : "-e";
+    const command = `${interpreter} ${scriptFlag} '${script.replace(/'/g, "'\\''")}'`;
     return this.execute(command, { timeoutMs: options?.timeoutMs });
   }
 
@@ -316,6 +322,10 @@ export class SSHSandbox {
       let resolved = false;
       let timedOut = false;
       let killLaunched = false;
+      // ★ 审计 2026-12-24（P2-7）：逐 chunk toString("utf-8") 会在多字节字符跨 chunk
+      //   边界时解出 U+FFFD（解码不可逆，输出永久损坏）。StringDecoder 保留半个字符。
+      const stdoutDecoder = new StringDecoder("utf8");
+      const stderrDecoder = new StringDecoder("utf8");
 
       const launchKill = () => {
         // R24A：杀本地 ssh 客户端只断连不杀远端树（无 pty 时 sshd 不发信号）——
@@ -336,7 +346,7 @@ export class SSHSandbox {
       timeout.unref?.();
 
       child.stdout?.on("data", (data: Buffer) => {
-        stdout += data.toString("utf-8");
+        stdout += stdoutDecoder.write(data);
         if (stdout.length > maxOutputBytes) {
           stdout = stdout.slice(0, maxOutputBytes) + "\n[output truncated]";
           launchKill();
@@ -345,7 +355,7 @@ export class SSHSandbox {
       });
 
       child.stderr?.on("data", (data: Buffer) => {
-        stderr += data.toString("utf-8");
+        stderr += stderrDecoder.write(data);
         if (stderr.length > maxOutputBytes) {
           stderr = stderr.slice(0, maxOutputBytes) + "\n[output truncated]";
           launchKill();
@@ -363,6 +373,8 @@ export class SSHSandbox {
 
       child.on("close", (code) => {
         clearTimeout(timeout);
+        stdout += stdoutDecoder.end();
+        stderr += stderrDecoder.end();
         if (!resolved) {
           resolved = true;
           resolve({

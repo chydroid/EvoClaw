@@ -224,12 +224,10 @@ describe("process-registry", () => {
       expect(reg.pruneExpired()).toBe(0); // 在途通知 → 豁免
       expect(reg.listFinished().some((s) => s.id === session.id)).toBe(true);
 
-      // 按会话取走通知（事件出队但尚未 markConsumed）→ 仍受保护
+      // 按会话取走通知即视为已投递（审计 2026-12-24 P1-11：take 同事务 markConsumed）→ 可剪。
+      // 旧实现取走不标记，finished 永久豁免、pruneExpired 永不回收。
       const taken = reg.takeNotificationsForSession("S1");
       expect(taken.some((e) => e.sessionId === session.id)).toBe(true);
-      expect(reg.pruneExpired()).toBe(0);
-
-      reg.markConsumed(session.id);
       expect(reg.pruneExpired()).toBe(1);
       expect(reg.listFinished().some((s) => s.id === session.id)).toBe(false);
     });
@@ -435,6 +433,22 @@ describe("process-registry", () => {
       reg.dispose();
     });
 
+    it("P1-11：takeNotificationsForSession 取走后视为已消费 → finished 会话可被 prune", () => {
+      // 旧实现取走事件不 markConsumed：finished 被 retainedForDelivery 永久豁免，
+      // pruneExpired 永远剪不掉（进程表只增不减）。
+      vi.useFakeTimers();
+      try {
+        const a = reg.register({ command: "a", sessionKey: "s1", notifyOnComplete: true });
+        reg.markCompleted(a.id, 0);
+        expect(reg.takeNotificationsForSession("s1").map((e) => e.sessionId)).toEqual([a.id]);
+        vi.advanceTimersByTime(1_800_000 + 1);
+        expect(reg.pruneExpired()).toBe(1);
+        expect(reg.listFinished().some((x) => x.id === a.id)).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("takeNotificationsForSession 只取本会话，其余保留", () => {
       const a = reg.register({ command: "a", sessionKey: "s1", notifyOnComplete: true });
       const b = reg.register({ command: "b", sessionKey: "s2", notifyOnComplete: true });
@@ -606,6 +620,33 @@ describe("process-registry", () => {
       const json = reg.serializeCheckpoint();
       expect(json).not.toContain("supersecret123");
       expect(json).toContain("--api-key ***");
+    });
+
+    it("P2-5：serializeCheckpoint 保留 finishedAt，往返恢复后按完成时刻计龄", () => {
+      // 旧实现 serializeCheckpoint 丢弃 finishedAt → restoreFromCheckpoint 回填 null
+      // → pruneExpired 退到 startedAt 计龄，长任务一恢复即过期被剪，日志读取窗口丢失。
+      const json = JSON.stringify({
+        version: 1,
+        savedAt: Date.now(),
+        sessions: [{
+          id: "proc_old",
+          command: "long-job",
+          startedAt: Date.now() - 2_000_000, // 启动于很久以前（> TTL）
+          finishedAt: Date.now() - 1_000,     // 刚刚完成
+          exited: true,
+          exitCode: 0,
+        }],
+      });
+      const r = new ProcessRegistry();
+      try {
+        expect(r.restoreFromCheckpoint(json)).toBe(1);
+        // 再序列化 → 反序列化往返，finishedAt 必须仍存活
+        expect(r.serializeCheckpoint()).toContain('"finishedAt"');
+        expect(r.pruneExpired()).toBe(0);
+        expect(r.listFinished().some((x) => x.id === "proc_old")).toBe(true);
+      } finally {
+        r.dispose();
+      }
     });
 
     it("markCompleted 自动写 checkpoint（完成态落盘）", async () => {

@@ -9,7 +9,7 @@
  *  - SandboxManager process 后端端到端
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { SandboxManager } from "./sandbox-manager";
 import { LocalSandboxBackend } from "./sandbox-backend";
 import type { SandboxPolicy } from "@evoclaw/core";
@@ -300,4 +300,69 @@ describe("SandboxManager process 后端", () => {
     expect(result.success).toBe(false);
     expect(result.error).toContain("allowedPaths");
   });
+
+  it("P1-6：executeScript 后端抛错 → 返回错误结果而非 reject，且会话不卡在 executing", async () => {
+    // 旧实现无 try-catch：localBackend.executeScript 抛错直接冒泡给调用方，
+    // 且 session.status 无人复位（此后 execute() 因 status !== ready 一直拒执行）。
+    const session = await manager.createSession({ backend: "process" });
+    const backend = (manager as unknown as { localBackend: { executeScript: () => Promise<never> } }).localBackend;
+    const spy = vi.spyOn(backend, "executeScript").mockRejectedValue(new Error("boom"));
+    try {
+      const result = await manager.executeScript(session.id, "x", { interpreter: "node" });
+      expect(result.success).toBe(false);
+      expect(String(result.error)).toContain("boom");
+      expect(manager.getSession(session.id)?.status).toBe("ready");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+// ── 审计 2026-12-24（P1-3 / P1-5）──────────────────────────────────────────
+
+describe("审计 2026-12-24：runSpawn 超时结算 + CommonJS 判定", () => {
+  it("P1-3：超时后孙进程持管道不退出 → 仍按超时有界返回（旧实现永久挂起）", async () => {
+    const backend = new LocalSandboxBackend();
+    const start = Date.now();
+    // setsid + & 让 sleep 成为脱离进程组的孙进程：进程组击杀够不着它，
+    // 它继承的 stdout 管道持续打开 → close 永不触发。
+    const result = await backend.execute(
+      ["sh", "-c", "setsid sleep 30 & echo started"],
+      { timeoutMs: 300, workdir: os.tmpdir() },
+    );
+    const elapsed = Date.now() - start;
+    expect(result.timedOut).toBe(true);
+    expect(result.success).toBe(false);
+    expect(elapsed).toBeLessThan(5000);
+  }, 15_000);
+
+  it("P1-5：字符串/注释/属性访问里的 require( 不再把 ESM 脚本误判为 CJS", async () => {
+    const backend = new LocalSandboxBackend();
+    const script = [
+      "// 旧实现会把注释里的 require( 当 CJS 证据",
+      "const note = \"call require('x') later\";",
+      "const obj = { require: () => 1 };",
+      "const v = await Promise.resolve(41);",
+      "console.log('esm-ok', v + 1, note.length > 0, obj.require());",
+    ].join("\n");
+    const result = await backend.executeScript(script, {
+      interpreter: "node",
+      timeoutMs: 5000,
+      workdir: os.tmpdir(),
+    });
+    // .cjs 以 CommonJS 解析：顶层 await → SyntaxError
+    expect(result.success).toBe(true);
+    expect(result.stdout).toContain("esm-ok 42 true 1");
+  });
+
+  it("P1-4：截断边界恰为完整字符时不多丢字节（ASCII 恰好 100 字节应保留 100）", async () => {
+    const backend = new LocalSandboxBackend();
+    const result = await backend.execute(
+      ["node", "-e", "process.stdout.write('x'.repeat(10000))"],
+      { timeoutMs: 5000, workdir: os.tmpdir(), maxOutputBytes: 100 },
+    );
+    // 旧实现无条件 cut-- → 只保留 99 字节
+    expect(result.stdout).toBe("x".repeat(100));
+  });
+
 });

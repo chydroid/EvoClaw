@@ -116,12 +116,26 @@ export class ProviderSkipList {
     const session = this.sessions.get(sessionId);
     if (!session) return undefined;
 
-    const entry = session.entries.get(providerId);
+    // ★ 审计 2026-12-24（P1-8）：条目键可能是 `providerId::model`（models 级联按
+    // 模型分别拉黑，避免首个模型 404 拖累备用模型）。调用方用裸 providerId 查询
+    // 时（旧契约 / 旧持久化文件）应匹配该 provider 的任一模型条目。
+    let entry = session.entries.get(providerId);
+    let matchKey = providerId;
+    if (!entry) {
+      const prefix = `${providerId}::`;
+      for (const [k, v] of session.entries) {
+        if (k.startsWith(prefix)) {
+          entry = v;
+          matchKey = k;
+          break;
+        }
+      }
+    }
     if (!entry) return undefined;
 
     // 过期则移除
     if (Date.now() >= entry.expiresAt) {
-      session.entries.delete(providerId);
+      session.entries.delete(matchKey);
       this.persist();
       return undefined;
     }

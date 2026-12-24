@@ -5,7 +5,7 @@
  * 借鉴 Claude Code 的任务规划理念：Plan → Decompose → Schedule → Execute → Verify
  */
 
-import { ServiceRegistry, EventBus, buildChatCompletionsUrl } from "@evoclaw/core";
+import { ServiceRegistry, EventBus, buildChatCompletionsUrl, buildAnthropicMessagesUrl } from "@evoclaw/core";
 import { randomUUID } from "crypto";
 import { assertSafeLlmUrl } from "./llm-dispatcher";
 
@@ -636,7 +636,10 @@ export class TaskDecomposer {
     },
     userPrompt: string,
   ): Promise<{ content: string }> {
-    let apiURL = buildChatCompletionsUrl(provider.baseURL || "");
+    // P1-1：anthropic 走 Messages API（/v1/messages），否则打到 chat/completions 会 404
+    const apiURL = provider.provider === "anthropic"
+      ? buildAnthropicMessagesUrl(provider.baseURL || "")
+      : buildChatCompletionsUrl(provider.baseURL || "");
 
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (provider.apiKey) {
@@ -688,8 +691,7 @@ export class TaskDecomposer {
         signal: controller.signal,
       });
 
-      clearTimeout(timeoutId);
-
+      // P1-3：不清除超时——abort 贯穿 body 读取阶段，避免响应流挂死时永久挂起。
       if (!response.ok) {
         throw new Error(`LLM API HTTP ${response.status}`);
       }

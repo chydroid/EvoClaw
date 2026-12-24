@@ -33,6 +33,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 /** runner 侧单 cell 捕获上限（字符），宿主另施 100K 截断 */
 export const RUNNER_CAPTURE_LIMIT = 1_000_000;
@@ -318,8 +319,13 @@ class SessionKernel {
   private attachListeners(): void {
     const proc = this.proc!;
     let stdoutBuf = "";
+    // ★ 审计 2026-12-24（P1-9）：逐 chunk toString("utf-8") 会在多字节字符跨 chunk
+    //   边界时解出 U+FFFD（且 UTF-8 解码不可逆，该字符永久损坏）。用 StringDecoder
+    //   保留半个字符到下一 chunk。stderr 同理。
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     proc.stdout?.on("data", (chunk: Buffer) => {
-      stdoutBuf += chunk.toString("utf-8");
+      stdoutBuf += stdoutDecoder.write(chunk);
       let nl: number;
       while ((nl = stdoutBuf.indexOf("\n")) >= 0) {
         const line = stdoutBuf.slice(0, nl);
@@ -331,7 +337,7 @@ class SessionKernel {
       // stderr 归属当前 cell（cell 串行化），settle 时 drain
       if (this.stderrBuf.length < RUNNER_CAPTURE_LIMIT) {
         const room = RUNNER_CAPTURE_LIMIT - this.stderrBuf.length;
-        this.stderrBuf += chunk.toString("utf-8").slice(0, room);
+        this.stderrBuf += stderrDecoder.write(chunk).slice(0, room);
       }
     });
     proc.on("error", (err: Error) => {

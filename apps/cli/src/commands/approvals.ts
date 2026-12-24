@@ -164,10 +164,13 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
           operation: entryPath,
           target: entryPath,
         });
-        if (r.data?.success || r.status === 200) {
+        // ★ 2026-12-24 审计修复（P1-11）：服务端 DELETE 恒返回 200 + {success:removed}，
+        //   条目不存在时 success:false。此前 `r.status === 200` 把它当成功 → 恒打印
+        //   「Removed」。只认 success 字段。
+        if (r.data?.success === true) {
           console.log(c("green", `✅ Removed ${entryPath} from allowlist`));
         } else {
-          console.log(c("yellow", `⚠ Could not remove allowlist entry`));
+          console.log(c("yellow", `⚠ Could not remove allowlist entry（条目不存在或已被移除）`));
         }
       } catch (err) {
         console.log(c("red", `❌ Failed to remove allowlist entry: ${err instanceof Error ? err.message : String(err)}`));

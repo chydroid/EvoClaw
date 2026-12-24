@@ -41,6 +41,30 @@ export interface LongTermLike {
   search(query: MemorySearchQuery): Promise<MemorySearchResult[]>;
 }
 
+/** 归档游标标记（见 SessionArchiveStore.readMarker）。 */
+interface ArchiveMarker {
+  archivedCount: number;
+  /** 已归档前缀 [0, archivedCount) 的内容指纹；缺失 = 旧格式标记。 */
+  archivedPrefixHash?: string;
+}
+
+/**
+ * 计算前 n 条历史的内容指纹（FNV-1a 32 位 + 长度，十六进制）。
+ * 只覆盖内容与角色，不覆盖 timestamp（时钟回拨/重写不该误判为换 transcript）。
+ */
+function hashTurnPrefix(turns: readonly ArchiveTurn[], n: number): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < n && i < turns.length; i++) {
+    const t = turns[i];
+    const chunk = `${t.role}\u0001${t.content ?? ""}\u0002`;
+    for (let j = 0; j < chunk.length; j++) {
+      h ^= chunk.charCodeAt(j);
+      h = Math.imul(h, 0x01000193);
+    }
+  }
+  return `${(h >>> 0).toString(16)}-${n}`;
+}
+
 export interface WindowResult {
   /** 保留窗口的起始下标；entries[0..keepFrom-1] 进入归档 */
   keepFrom: number;
@@ -99,22 +123,32 @@ export class SessionArchiveStore {
   /** 读取「已归档到第几条」游标；不存在或损坏时返回 0 */
   readArchivedCount(sessionId: string): number {
     try {
-      const p = this.markerPath(sessionId);
-      if (!fs.existsSync(p)) return 0;
-      const raw = fs.readFileSync(p, "utf-8");
-      const n = Number(JSON.parse(raw).archivedCount);
-      return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+      const marker = this.readMarker(sessionId);
+      return marker?.archivedCount ?? 0;
     } catch {
       return 0;
     }
   }
 
-  private writeArchivedCount(sessionId: string, count: number): void {
+  private readMarker(sessionId: string): ArchiveMarker | null {
+    const p = this.markerPath(sessionId);
+    if (!fs.existsSync(p)) return null;
+    const raw = fs.readFileSync(p, "utf-8");
+    const data = JSON.parse(raw) as Partial<ArchiveMarker>;
+    const n = Number(data.archivedCount);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return {
+      archivedCount: Math.floor(n),
+      archivedPrefixHash: typeof data.archivedPrefixHash === "string" ? data.archivedPrefixHash : undefined,
+    };
+  }
+
+  private writeArchivedCount(sessionId: string, count: number, archivedPrefixHash?: string): void {
     try {
       fs.mkdirSync(this.markerDir, { recursive: true });
       atomicWriteFileSync(
         this.markerPath(sessionId),
-        JSON.stringify({ sessionId, archivedCount: count, updatedAt: new Date().toISOString() }, null, 2)
+        JSON.stringify({ sessionId, archivedCount: count, archivedPrefixHash, updatedAt: new Date().toISOString() }, null, 2)
       );
     } catch (err) {
       process.stderr.write(
@@ -136,8 +170,20 @@ export class SessionArchiveStore {
   ): Promise<WindowResult> {
     try {
       const keepFrom = computeKeepFromIndex(turns.map((t) => t.role), rounds);
-      // transcript 若被重写/压缩导致长度变化，用 Math.min 夹住游标，避免越界
-      const alreadyArchived = Math.min(this.readArchivedCount(sessionId), keepFrom);
+      // ★ 审计 Q8（2026-12-24）：游标带前缀指纹校验。此前只有裸下标 + Math.min
+      // 夹住——transcript 被压缩重写（长度骤减、内容全部改写）后，旧游标被夹到
+      // 新 transcript 中部，等于宣称「重写后的前 N 条已归档」：真正未归档的历史
+      // 永远跳过，且被跳过的是最需要归档的旧轮次。指纹失配 = 换了一份 transcript，
+      // 游标归零（重复归档优于丢失，长期记忆按条目追加）。
+      const marker = this.readMarker(sessionId);
+      const rawArchived = marker?.archivedCount ?? 0;
+      let cursorValid = rawArchived > 0;
+      if (cursorValid && marker?.archivedPrefixHash) {
+        cursorValid = rawArchived <= turns.length
+          && hashTurnPrefix(turns, rawArchived) === marker.archivedPrefixHash;
+      }
+      // 旧格式标记（无指纹）按越界夹住，保持既有语义
+      const alreadyArchived = cursorValid ? Math.min(rawArchived, keepFrom) : 0;
 
       if (keepFrom <= alreadyArchived || !longTerm) {
         return { keepFrom, newlyArchived: 0, alreadyArchived };
@@ -181,7 +227,7 @@ export class SessionArchiveStore {
 
       const newCursor = alreadyArchived + written;
       if (newCursor > alreadyArchived) {
-        this.writeArchivedCount(sessionId, newCursor);
+        this.writeArchivedCount(sessionId, newCursor, hashTurnPrefix(turns, newCursor));
       }
 
       return { keepFrom, newlyArchived: written, alreadyArchived };

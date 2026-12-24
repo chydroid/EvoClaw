@@ -55,4 +55,27 @@ describe("RotatingFileAppender 异步滚动", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("P1-10：滚动进行中 close() 不得丢弃 pendingBuffer（关闭前同步落盘）", () => {
+    // 旧实现 close() 只 end 流，pendingBuffer 直接丢失：异步 rotate 的 end 回调
+    // 尚未执行时进程退出，这批日志永久消失。
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rot-close-"));
+    try {
+      const file = path.join(dir, "app.log");
+      const appender = new RotatingFileAppender({ filePath: file, maxFileSize: 10_000, maxFiles: 3, sync: false });
+      // 直接注入「滚动中」状态，模拟异步 rotate 的 end 回调窗口
+      const state = (appender as unknown as { state: { rotating: boolean; pendingBuffer: string[] } }).state;
+      state.rotating = true;
+      appender.append("pending-line-1\n");
+      appender.append("pending-line-2\n");
+      expect(state.pendingBuffer.length).toBe(2);
+      appender.close();
+      const content = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+      expect(content).toContain("pending-line-1");
+      expect(content).toContain("pending-line-2");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
 });

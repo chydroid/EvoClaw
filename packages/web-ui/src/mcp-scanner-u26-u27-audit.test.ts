@@ -64,7 +64,10 @@ describe("MCPScannerPage 黑名单与审计（U26+U27 回归）", () => {
     // loadData 中对审计列表做 slice(-AUDIT_LIMIT)：服务端 getAuditLog 对 append 数组
     // slice(-limit) 返回旧→新的最新 100 条，客户端取最新 50 条（slice(0) 会丢最新条目）
     const loadRegion = src.slice(src.indexOf("const loadData"), src.indexOf("useEffect(() => { loadData()"));
-    expect(loadRegion).toContain("auditList.slice(-AUDIT_LIMIT)");
+    // ★ 2026-12-24：审计列表先经 asArray 归一（非数组/503 {error} → []），再客户端切片；
+    // 语义不变（取最新 AUDIT_LIMIT 条）。
+    expect(loadRegion).toContain(".slice(-AUDIT_LIMIT)");
+    expect(loadRegion).toContain('asArray<AuditEntry>(auditRes, "entries", "audit")');
   });
 
   it("U27：乐观添加 addedAt 由 entry.createdAt 映射，不自造 ISO 时间", () => {

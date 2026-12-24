@@ -396,7 +396,11 @@ const BUILTIN_TOOL_RULES: ToolRule[] = [
     // ★ v36：此前对整段 args 序列化做匹配，「写检测 ../ 的测试代码」被误拦
     //   （v35 Task 7 实证：file_write/shell_exec/execute_code/apply_patch 全灭）。
     //   根因对齐 hermes：穿越是**路径意图**，只在路径参数上判定。
-    argPattern: /(?:\.\.[\\/]){2,}/,
+    // ★ 审计 2026-12-24（P2-6）：此前 `(?:\.\.[\\/]){2,}` 要求**两段以上** `../`，
+    //   单个 `../outside.txt`（逃出工作区一层）直接放行；shell_exec/git 等工具没有
+    //   realpath 兜底，本层是唯一防线。改为「任一 `..` 作为独立路径段」即命中
+    //   （`../x`、`../../x`、`a/../b`、`..\\x` 全覆盖），词界限定 `..` 前后是分隔符。
+    argPattern: /(?:^|[\\/])\.\.(?:[\\/]|$)/,
     argKeys:
       /^(?:path|paths|file(?:_?path)?|filePath|dir|directory|target|target_?path|cwd|output|output_?path|save_?path|source|src|dest|destination|dst|from|to|filename|archive_?path|command|cmd|script)$/i,
     // 命令参数先做引号感知掩码：heredoc/引号里的 `../../` 是数据，
@@ -806,18 +810,22 @@ export class ToolGuardrail {
         let argMatched = false;
         if (rule.argKeys) {
           for (const [key, value] of Object.entries(args)) {
-            if (typeof value !== "string") continue;
             rule.argKeys.lastIndex = 0;
             if (!rule.argKeys.test(key)) continue;
-            const hay =
-              rule.shellCommandKeys && rule.shellCommandKeys.test(key)
-                ? shellVisibleText(value)
-                : value;
-            rule.argPattern.lastIndex = 0;
-            if (rule.argPattern.test(hay)) {
-              argMatched = true;
-              break;
+            // ★ 审计 2026-12-24（P2-6）：数组型路径参数（`paths: [...]`）逐元素检查，
+            //   旧实现 `typeof value !== "string"` 直接 continue → `paths` 穿越漏过。
+            const values: unknown[] = Array.isArray(value) ? value : [value];
+            const isShell = rule.shellCommandKeys && rule.shellCommandKeys.test(key);
+            for (const v of values) {
+              if (typeof v !== "string") continue;
+              const hay = isShell ? shellVisibleText(v) : v;
+              rule.argPattern.lastIndex = 0;
+              if (rule.argPattern.test(hay)) {
+                argMatched = true;
+                break;
+              }
             }
+            if (argMatched) break;
           }
         } else {
           rule.argPattern.lastIndex = 0;

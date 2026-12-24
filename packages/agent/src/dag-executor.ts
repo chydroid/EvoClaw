@@ -434,6 +434,10 @@ export class DAGExecutor {
         }
         return result;
       }
+      // ★ 审计 Q11（2026-12-24）：节点声明了 skill 但 skillManager 不可用时，此前
+      // 直接落到下方 stub `{executed, params}` —— 调用方会把「技能根本没执行」
+      // 当成节点成功，下游依赖照常运行（假成功）。技能节点没有降级语义，必须失败。
+      throw new Error(`Node "${node.id}" requires skill "${node.skill}" but skillManager is unavailable`);
     }
 
     return { executed: node.action, params: node.params };

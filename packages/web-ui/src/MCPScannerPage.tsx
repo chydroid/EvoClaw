@@ -15,6 +15,32 @@ import { useTranslation } from "./i18n";
 const API = window.__EVOCLAW_API__ || "";
 
 type RiskLevel = "none" | "low" | "medium" | "high" | "critical";
+
+/**
+ * ★ 审计 2026-12-24：服务端扫描结果 { safe, riskScore(0-100), recommendation } 没有
+ * riskLevel 字段。按「威胁最高严重度」优先，其次 recommendation / riskScore 映射。
+ */
+function mapScanRisk(data: {
+  threats?: Array<{ severity?: string }>;
+  recommendation?: string;
+  riskScore?: number;
+  safe?: boolean;
+}): RiskLevel {
+  const sevRank: Record<string, number> = { none: 0, low: 1, medium: 2, high: 3, critical: 4 };
+  let maxSev = 0;
+  for (const th of data.threats ?? []) {
+    const r = sevRank[String(th.severity ?? "").toLowerCase()] ?? 0;
+    if (r > maxSev) maxSev = r;
+  }
+  if (maxSev > 0) return (Object.keys(sevRank).find((k) => sevRank[k] === maxSev) as RiskLevel);
+  if (data.recommendation === "block") return "high";
+  if (data.recommendation === "warn") return "medium";
+  const score = Number(data.riskScore ?? 0);
+  if (!Number.isFinite(score) || score <= 0) return data.safe === false ? "low" : "none";
+  if (score >= 70) return "high";
+  if (score >= 40) return "medium";
+  return "low";
+}
 type Status = "clean" | "flagged" | "blacklisted";
 type TabId = "overview" | "tools" | "blacklist" | "audit";
 
@@ -132,17 +158,23 @@ export default function MCPScannerPage() {
         fetch(`${API}/api/mcp-scanner/audit?limit=50`).then(r => r.json()).catch((err) => { console.error("[API] request failed:", err); return null; }),
       ]);
 
-      const toolList: MCPTool[] = (toolsRes?.tools || toolsRes || []) as any[];
-      setTools(toolList);
-
-      const blList: BlacklistEntry[] = (blacklistRes?.entries || blacklistRes?.blacklist || blacklistRes || []) as any[];
-      setBlacklist(blList);
-
-      const auditList: AuditEntry[] = (auditRes?.entries || auditRes?.audit || auditRes || []) as any[];
+      // ★ 审计 2026-12-24：服务降级/未注册时返回 503 {error}（对象），旧回退链
+      // `toolsRes?.tools || toolsRes` 会把对象塞进 state → tools.filter 崩溃整页。
+      // 统一只接受数组，否则保持空态。
+      const asArray = <T,>(v: unknown, ...keys: string[]): T[] => {
+        if (Array.isArray(v)) return v as T[];
+        for (const k of keys) {
+          const inner = (v as Record<string, unknown> | null)?.[k];
+          if (Array.isArray(inner)) return inner as T[];
+        }
+        return [];
+      };
+      setTools(asArray<MCPTool>(toolsRes, "tools"));
+      setBlacklist(asArray<BlacklistEntry>(blacklistRes, "entries", "blacklist"));
       // ★ U27（2026-12-21 审计）：服务端忽略 limit 查询参数恒返默认 100 条（getAuditLog
       //   对 append 型审计数组 slice(-limit)，返回旧→新的最新 100 条）；前端在客户端
       //   取最新 AUDIT_LIMIT 条，确保审计页展示最新问题、只展示上限条数。
-      setAudit(auditList.slice(-AUDIT_LIMIT));
+      setAudit(asArray<AuditEntry>(auditRes, "entries", "audit").slice(-AUDIT_LIMIT));
     } catch {
       // Keep empty state
     }
@@ -212,16 +244,21 @@ export default function MCPScannerPage() {
     setScanLoading(true);
     setScanResult(null);
     try {
+      // ★ 审计 2026-12-24：服务端 POST /api/mcp-scanner/scan 要求 name+description
+      // （缺 name 恒 400 {error}），返回 { safe, riskScore(0-100), threats, recommendation }。
+      // 旧实现只发 description 且不查 res.ok：400 错误体被解析成「riskLevel=none / 0 威胁」，
+      // 恶意样本显示「✓ 无威胁」。现补 name、查 ok，并按 riskScore/recommendation 映射档位。
       const res = await fetch(`${API}/api/mcp-scanner/scan`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ description: scanInput }),
+        body: JSON.stringify({ name: scanInput.slice(0, 120), description: scanInput }),
       });
+      if (!res.ok) throw new Error(`scan HTTP ${res.status}`);
       const data = await res.json();
       setScanResult({
-        riskLevel: data.riskLevel ?? data.risk ?? "none",
-        threats: data.threats ?? data.detections ?? [],
-        redacted: data.redacted ?? scanInput,
+        riskLevel: mapScanRisk(data),
+        threats: Array.isArray(data.threats) ? data.threats : [],
+        redacted: data.sanitizedDescription ?? scanInput,
       });
     } catch {
       // Fallback to client-side detection when backend is unavailable

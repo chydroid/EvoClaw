@@ -64,7 +64,11 @@ const SENSITIVE_KEYS = new Set([
   "stripeKey", "stripe_key",
   "webhookSecret", "webhook_secret",
   "signingKey", "signing_key",
-]);
+].map((k) => k.toLowerCase()));
+// ★ 审计 2026-12-24（P2-2）：Set 统一小写存储。旧实现只做 has(key) || has(key.toLowerCase())，
+// 匹配不到大写/驼峰变体（Authorization / X-Api-Key / API_KEY / AccessToken / api-key），
+// 这些 HTTP 头 / 配置键会原样落进 agent.log / errors.log 与内存环形缓冲。
+// 归一化同时去掉 - 与 _ 分隔，覆盖 api-key 等 kebab-case 写法。
 
 // 借鉴 hermes-agent redact.py 的 30+ API key 前缀正则
 const SENSITIVE_VALUE_PATTERNS = [
@@ -388,19 +392,39 @@ export class Logger {
     return line;
   }
 
-  private redactSensitive(data: Record<string, unknown>): Record<string, unknown> {
+  // ★ 审计 2026-12-24（P2-1）：递归脱敏对循环引用对象（如 a.self=a、双向树、
+  //   共享 AST）会无限递归 → RangeError: Maximum call stack size 直接打崩进程。
+  //   日志参数来自运行时任意对象，绝不能让日志调用成为崩溃面。seen 记录**当前祖先链**
+  //   上的对象：重入即替换为 "[Circular]"，正常共享（非祖先）引用照常展开。
+  private redactSensitive(
+    data: Record<string, unknown>,
+    seen: WeakSet<object> = new WeakSet(),
+  ): Record<string, unknown> {
     if (!this.config.enableRedaction) return data;
+    seen.add(data);
+    try {
+      return this.redactEntries(data, seen);
+    } finally {
+      // 仅保留祖先链上的对象：回溯即移出，正常共享引用不会被误判为循环
+      seen.delete(data);
+    }
+  }
 
+  private redactEntries(
+    data: Record<string, unknown>,
+    seen: WeakSet<object>,
+  ): Record<string, unknown> {
     const redacted: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(data)) {
       const lowerKey = key.toLowerCase();
-      if (SENSITIVE_KEYS.has(key) || SENSITIVE_KEYS.has(lowerKey)) {
+      const compactKey = lowerKey.replace(/[-_]/g, "");
+      if (SENSITIVE_KEYS.has(lowerKey) || SENSITIVE_KEYS.has(compactKey)) {
         redacted[key] = "[REDACTED]";
       } else if (typeof value === "string") {
         redacted[key] = this.redactValue(value);
       } else if (Array.isArray(value)) {
         // 安全：递归脱敏数组元素（含嵌套数组），防止 [{ apiKey: "xxx" }] 等嵌套敏感数据泄漏
-        redacted[key] = value.map((v) => this.redactUnknown(v));
+        redacted[key] = value.map((v) => this.redactUnknown(v, seen));
       } else if (value instanceof Map) {
         // 安全：递归脱敏 Map 的值（键假定非敏感），防止 { config: Map([["token","xxx"]]) } 泄漏
         redacted[key] = new Map(
@@ -409,7 +433,7 @@ export class Logger {
             typeof v === "string"
               ? this.redactValue(v)
               : typeof v === "object" && v !== null
-                ? this.redactSensitive(v as Record<string, unknown>)
+                ? this.redactObjectOrCircular(v as Record<string, unknown>, seen)
                 : v,
           ]),
         );
@@ -420,12 +444,12 @@ export class Logger {
             typeof v === "string"
               ? this.redactValue(v)
               : typeof v === "object" && v !== null
-                ? this.redactSensitive(v as Record<string, unknown>)
+                ? this.redactObjectOrCircular(v as Record<string, unknown>, seen)
                 : v
           ),
         );
       } else if (typeof value === "object" && value !== null) {
-        redacted[key] = this.redactSensitive(value as Record<string, unknown>);
+        redacted[key] = this.redactObjectOrCircular(value as Record<string, unknown>, seen);
       } else {
         redacted[key] = value;
       }
@@ -441,18 +465,27 @@ export class Logger {
     return result;
   }
 
+  /** 若对象在当前祖先链上出现过（循环引用）→ 以占位符截断，否则递归脱敏。 */
+  private redactObjectOrCircular(
+    value: Record<string, unknown>,
+    seen: WeakSet<object>,
+  ): unknown {
+    if (seen.has(value)) return "[Circular]";
+    return this.redactSensitive(value, seen);
+  }
+
   /** 脱敏任意类型的值，支持嵌套数组/对象/Map/Set 的递归处理。 */
-  private redactUnknown(value: unknown): unknown {
+  private redactUnknown(value: unknown, seen: WeakSet<object> = new WeakSet()): unknown {
     if (typeof value === "string") return this.redactValue(value);
-    if (Array.isArray(value)) return value.map((v) => this.redactUnknown(v));
+    if (Array.isArray(value)) return value.map((v) => this.redactUnknown(v, seen));
     if (value instanceof Map) {
-      return new Map([...value].map(([k, v]) => [k, this.redactUnknown(v)]));
+      return new Map([...value].map(([k, v]) => [k, this.redactUnknown(v, seen)]));
     }
     if (value instanceof Set) {
-      return new Set([...value].map((v) => this.redactUnknown(v)));
+      return new Set([...value].map((v) => this.redactUnknown(v, seen)));
     }
     if (typeof value === "object" && value !== null) {
-      return this.redactSensitive(value as Record<string, unknown>);
+      return this.redactObjectOrCircular(value as Record<string, unknown>, seen);
     }
     return value;
   }

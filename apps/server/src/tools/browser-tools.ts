@@ -571,6 +571,18 @@ export function registerBrowserTools(
         return { success: false, error: "each field must be an object with string selector and value" };
       }
     }
+    // ★ 2026-12-24 审计修复（P1-12）：fillForm 的 submitAfter 会按 Enter 键
+    //   直接提交表单（对外产生登录/下单/发帖等真实副作用），此前仅 submit
+    //   action 走审批，submitAfter 静默绕过。存在任一 submitAfter 时与
+    //   browser_submit_form 同口径要求审批。
+    const willSubmit = fields.some((f) => f.submitAfter === true);
+    if (willSubmit) {
+      const gate = await requestApproval("browser_submit_form", "(表单填写后回车提交)", {
+        description: "填写表单并提交（submitAfter）",
+        fieldNames: fields.map((f) => f.selector).slice(0, 20),
+      });
+      if (gate) return gate.result;
+    }
     await pwBrowser.fillForm(fields);
     return { success: true, fieldCount: fields.length };
   };

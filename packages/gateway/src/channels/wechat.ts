@@ -44,6 +44,76 @@ export interface WeChatConfig {
   baseURL?: string;
 }
 
+// ── WeCom 智能机器人回调解析 ──────────────────────────────
+
+/**
+ * 企业微信智能机器人（JSON 回调）→ ChannelMessage。
+ *
+ * 报文形态（官方文档「接收消息」）：
+ *   { msgtype, msgid, aibotid, chattype: "single"|"group", chatid, from: { userid },
+ *     create_time, text: { content } | image: { url }, ... }
+ * 旧实现按公众号 XML 字段（FromUserName/MsgType/Content/CreateTime）读取，
+ * JSON 回调永远落到默认值：from="unknown"、text=""、群聊被当成单聊。
+ * 同时兼容 XML 风格字段，便于同一适配器测试/回放两种形态。
+ */
+export function parseWeComCallback(body: Record<string, unknown>): ChannelMessage {
+  const pickStr = (...vals: unknown[]): string | undefined => {
+    for (const v of vals) if (typeof v === "string" && v.length > 0) return v;
+    return undefined;
+  };
+  const asObj = (v: unknown): Record<string, unknown> => (v && typeof v === "object" ? (v as Record<string, unknown>) : {});
+  const from = asObj(body.from);
+  const text = asObj(body.text);
+
+  const msgType = pickStr(body.msgtype, body.MsgType) ?? "unknown";
+  const chatType = pickStr(body.chattype, body.ChatType);
+  const isGroup = chatType === "group" || Boolean(body.MentionedList) || Array.isArray(body.mention);
+
+  // create_time 秒级；CreateTime 同语义
+  const rawTs = Number(body.create_time ?? body.CreateTime);
+  const timestamp = Number.isFinite(rawTs) && rawTs > 0 ? new Date(rawTs * 1000) : new Date();
+
+  let content = "";
+  switch (msgType) {
+    case "text":
+      content = pickStr(text.content, body.Content) ?? "";
+      break;
+    case "image":
+      content = "[图片]";
+      break;
+    case "voice":
+      content = "[语音]";
+      break;
+    case "video":
+      content = "[视频]";
+      break;
+    case "file":
+      content = "[文件]";
+      break;
+    case "mixed":
+      content = pickStr(body.Content) ?? "[图文混排]";
+      break;
+    default:
+      content = msgType === "unknown" ? "" : `[${msgType}]`;
+  }
+
+  const chatId = pickStr(body.chatid);
+  const fromUserId = pickStr(from.userid, body.FromUserName);
+  const to = isGroup ? (chatId ?? "group") : pickStr(body.aibotid, body.ToUserName) ?? "direct";
+
+  return {
+    messageId: pickStr(body.msgid, body.MsgId) ?? `msg_${Date.now()}`,
+    channel: "wechat" as ChannelType,
+    from: fromUserId ?? chatId ?? "unknown",
+    to,
+    text: content,
+    timestamp: timestamp.toISOString(),
+    isDirect: !isGroup,
+    isGroup,
+    raw: body,
+  };
+}
+
 // ── Adapter ───────────────────────────────────────────────
 
 export class WeChatAdapter implements ChannelAdapter {
@@ -228,32 +298,7 @@ export class WeChatAdapter implements ChannelAdapter {
       return;
     }
     if (!this.messageHandler) return;
-
-    const msg: ChannelMessage = {
-      messageId: (body.msgid as string) ?? `msg_${Date.now()}`,
-      channel: "wechat" as ChannelType,
-      from: (body.FromUserName as string) ?? "unknown",
-      to: (body.ToUserName as string) ?? "direct",
-      text: "",
-      timestamp: (Number.isFinite(Number(body.CreateTime)) ? new Date(Number(body.CreateTime) * 1000) : new Date()).toISOString(),
-      isDirect: true,
-      isGroup: false,
-      raw: body,
-    };
-
-    const msgType = body.MsgType as string;
-    if (msgType === "text" && body.Content) {
-      msg.text = body.Content as string;
-    } else if (msgType === "image") {
-      msg.text = "[图片]";
-    }
-
-    // Split @bot_name mentions from direct messages
-    if (body.MentionedList) {
-      msg.isGroup = true;
-    }
-
-    await this.messageHandler(msg);
+    await this.messageHandler(parseWeComCallback(body));
   }
 
   // ── Internal: Token Management ──────────────────────────
@@ -413,7 +458,10 @@ export class WeChatAdapter implements ChannelAdapter {
   private parseWeChatXML(xml: string): Record<string, unknown> | null {
     try {
       const result: Record<string, unknown> = {};
-      const tagRegex = /<(\w+)><!\[CDATA\[(.*?)\]\]><\/\1>/g;
+      // ★ 审计 2026-12-24（P1）：缺 s 标志时 `.` 不匹配换行，用户发多行文本的
+      //   CDATA 正文匹配失败，退到下方 simpleRegex 的 `[^<]+` 把正文吞到第一个 `<`，
+      //   导致 msg.text 截断为第一行、甚至 MsgId 丢失（去重退化为时间戳）。
+      const tagRegex = /<(\w+)><!\[CDATA\[([\s\S]*?)\]\]><\/\1>/g;
       let match: RegExpExecArray | null;
 
       while ((match = tagRegex.exec(xml)) !== null) {

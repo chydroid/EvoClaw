@@ -139,9 +139,9 @@ describe("maybeIdleCompact — 触发并压缩", () => {
     tracker.touch(SESSION, 1_000_000);
     const deps = makeDeps(tracker, { idleAfterSeconds: 3600, threshold: 2000 });
     // 伪造两次无效压缩计数，使 shouldSkipCompaction() 返回 true
-    deps.compactionManager!.recordCompressionEffect(1000, 1000); // 0% 节省
-    deps.compactionManager!.recordCompressionEffect(1000, 1000);
-    expect(deps.compactionManager!.shouldSkipCompaction()).toBe(true);
+    deps.compactionManager!.recordCompressionEffect(1000, 1000, SESSION); // 0% 节省
+    deps.compactionManager!.recordCompressionEffect(1000, 1000, SESSION);
+    expect(deps.compactionManager!.shouldSkipCompaction(SESSION)).toBe(true);
     const out = await maybeIdleCompact(deps, SESSION, SYSTEM, 1_000_000 + 3600_000);
     expect(out.triggered).toBe(false);
     expect(out.skipReason).toBe("cooldown");

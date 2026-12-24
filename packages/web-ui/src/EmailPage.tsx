@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from "react";
+import { normalizeParsedEmail } from "./email-normalize";
 import { useTranslation } from "./i18n";
 
 interface Account {
@@ -25,16 +26,9 @@ interface EmailItem {
   snippet: string;
 }
 
-interface ParsedEmail {
-  uid: string;
-  subject: string;
-  from: string;
-  to: string[];
-  cc?: string[];
-  date: string;
-  body?: { text?: string; html?: string };
-  attachments?: Array<{ filename: string; size: number }>;
-}
+// ★ 审计 2026-12-24：服务端详情无 uid/body 字段、from/to 是 {name,address}[]，
+// 统一经 normalizeParsedEmail 归一（见 ./email-normalize）。
+type ParsedEmail = import("./email-normalize").NormalizedParsedEmail;
 
 const PROVIDERS = [
   { value: "gmail", label: "Gmail" },
@@ -314,7 +308,7 @@ export function EmailPage() {
       const res = await fetch(`/api/email/emails/${encodeURIComponent(accountId)}/${encodeURIComponent(uid)}`);
       if (res.ok) {
         const d = await res.json();
-        setSelectedEmail(d.email || null);
+        setSelectedEmail(normalizeParsedEmail(d.email));
       }
     } catch { /* ignore */ }
   };

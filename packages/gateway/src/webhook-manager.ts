@@ -13,7 +13,27 @@
  */
 
 import * as crypto from "crypto";
-import { isUnsafeRegex } from "@evoclaw/security";
+import { isIP } from "net";
+import { isUnsafeRegex, SSRFProtection, isMetadataEndpoint, isBlockedHostSuffix } from "@evoclaw/security";
+
+/**
+ * 出站 webhook 专用 SSRF 检查器：复用 @evoclaw/security 的统一策略
+ * （私网三族 + CGNAT + 回环 + 链路本地 + 元数据端点 + IPv4-mapped IPv6），
+ * 解析失败按 fail-closed 阻断。
+ */
+const webhookSsrfProtection = new SSRFProtection({ allowLocalFileNavigation: false });
+
+/**
+ * 出站投递前的主机解析校验器（可注入：测试用确定性假解析，生产用 SSRFProtection）。
+ * 入参为完整 URL，返回 null = 通过，否则返回阻断原因。
+ */
+export type WebhookHostValidator = (url: string) => Promise<string | null>;
+
+/** 默认实现：域名解析后按统一 SSRF 策略校验（fail-closed）。 */
+const defaultWebhookHostValidator: WebhookHostValidator = async (url) => {
+  const result = await webhookSsrfProtection.checkURL(url);
+  return result.allowed ? null : (result.reason ?? "Resolved host rejected by SSRF policy");
+};
 import * as fs from "fs";
 import * as path from "path";
 import { atomicWriteFileSync } from "./atomic-write";
@@ -642,6 +662,14 @@ export class WebhookManager {
 
   private maxHistoryPerWebhook = 100;
 
+  /** ★ F-7：投递前主机解析校验（默认 SSRFProtection，测试可注入） */
+  private hostValidator: WebhookHostValidator = defaultWebhookHostValidator;
+
+  /** 测试专用：替换投递前的主机解析校验器 */
+  setHostValidator(validator: WebhookHostValidator): void {
+    this.hostValidator = validator;
+  }
+
   constructor(signingKey?: string) {
     // 移除硬编码默认密钥，避免安全风险
     const envKey = process.env.WEBHOOK_SIGNING_KEY;
@@ -672,7 +700,15 @@ export class WebhookManager {
       if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
         return "Webhook URL must use http or https";
       }
-      const host = parsed.hostname;
+      // ★ 审计 2026-12-24（F-7）：主机名归一化——绝对 FQDN 的尾点
+      // （localhost. / 127.0.0.1. / metadata.google.internal.）解析结果与无点写法
+      // 完全相同，但下面的 startsWith 判断全部漏过，绕过注册校验直达内网。
+      const host = parsed.hostname.replace(/\.$/, "").toLowerCase();
+      // ★ F-7：云元数据主机名与本地专用后缀（.localhost/.local/.lan/.internal）
+      // 与 @evoclaw/security 同口径拦截——旧实现完全没有这两类检查。
+      if (isMetadataEndpoint(host) || isBlockedHostSuffix(host)) {
+        return "Webhook URL must not point to private/internal network";
+      }
       // IPv4 私有/内网/回环地址检查
       if (
         host === "localhost" ||
@@ -737,18 +773,38 @@ export class WebhookManager {
     }
   }
 
+  /**
+   * ★ F-7：域名解析后的真实地址校验（防 DNS 指向内网 / 回环 / 元数据段）。
+   * 字面 IP / localhost 在 validateWebhookUrl 已拦截；这里只处理需要 DNS 的域名。
+   * 返回 null 表示通过，否则返回错误信息。
+   */
+  private async validateResolvedHost(url: string): Promise<string | null> {
+    try {
+      const host = new URL(url).hostname.replace(/\.$/, "").toLowerCase();
+      // 字面 IP 与本地主机名无需解析（已由同步校验处理；解析会误判为失败）
+      if (isIP(host) || host === "localhost" || host.endsWith(".localhost")) return null;
+      return await this.hostValidator(url);
+    } catch (err) {
+      return `Invalid webhook URL: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
   register(config: WebhookConfig): boolean {
     if (this.webhooks.has(config.id)) {
       process.stderr.write(`[WebhookManager] Webhook "${config.id}" already registered\n`);
       return false;
     }
 
-    // SSRF 防护：校验 URL 协议与目标地址
+    // SSRF 防护：同步校验（协议 / 字面 IP / 内网主机名）
     const urlError = this.validateWebhookUrl(config.url);
     if (urlError) {
       process.stderr.write(`[WebhookManager] Rejected webhook "${config.id}": ${urlError}\n`);
       return false;
     }
+    // ★ F-7：域名解析后的真实地址也要过闸（字面检查看不到 DNS）。
+    // register 保持同步签名（调用方遍布 REST / 持久化加载），解析检查放到
+    // 投递路径（deliverToWebhook 每跳 async 校验）——注册即通过、投递时阻断，
+    // 与 URL 中写 IP 的既有语义一致。
 
     this.webhooks.set(config.id, {
       ...config,
@@ -906,6 +962,26 @@ export class WebhookManager {
       );
       timeout.unref?.();
 
+      // ★ F-7：投递前做域名解析校验（字面检查看不到 DNS）。解析失败或任一
+      // 解析地址落在内网/回环/元数据段 → 拒绝投递（与 URL 直写 IP 同语义）。
+      const dnsError = await this.validateResolvedHost(wh.url);
+      if (dnsError) {
+        clearTimeout(timeout);
+        // 安全阻断同样是投递结果：记入历史（可观测），不重试
+        const blocked: WebhookDelivery = {
+          id: deliveryId,
+          webhookId,
+          event: event.type,
+          timestamp: startTime,
+          status: "failed",
+          error: dnsError,
+          attempt,
+          durationMs: Date.now() - startTime,
+        };
+        this.recordDelivery(webhookId, blocked);
+        return blocked;
+      }
+
       // 安全：手动处理重定向，对每个 3xx Location 执行 SSRF 二次校验，
       // 防止外部服务器 302 到内网/元数据端点绕过注册时的 URL 校验。
       let response = await fetch(wh.url, {
@@ -926,17 +1002,37 @@ export class WebhookManager {
         const redirectError = this.validateWebhookUrl(redirectUrl);
         if (redirectError) {
           clearTimeout(timeout);
-          return {
-            id: crypto.randomUUID(),
+          const blocked: WebhookDelivery = {
+            id: deliveryId,
             webhookId,
             event: event.type,
-            timestamp: Date.now(),
+            timestamp: startTime,
             status: "failed",
             statusCode: response.status,
             error: `Redirect blocked: ${redirectError}`,
             attempt,
             durationMs: Date.now() - startTime,
           };
+          this.recordDelivery(webhookId, blocked);
+          return blocked;
+        }
+        // ★ F-7：重定向目标同样做域名解析校验（public 域名 302 到内网域名）
+        const redirectDnsError = await this.validateResolvedHost(redirectUrl);
+        if (redirectDnsError) {
+          clearTimeout(timeout);
+          const blocked: WebhookDelivery = {
+            id: deliveryId,
+            webhookId,
+            event: event.type,
+            timestamp: startTime,
+            status: "failed",
+            statusCode: response.status,
+            error: `Redirect blocked: ${redirectDnsError}`,
+            attempt,
+            durationMs: Date.now() - startTime,
+          };
+          this.recordDelivery(webhookId, blocked);
+          return blocked;
         }
         currentUrl = redirectUrl;
         // 重定向后改用 GET（HTTP 规范：301/302/303 将 POST 转为 GET）

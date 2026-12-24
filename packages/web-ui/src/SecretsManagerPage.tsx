@@ -23,6 +23,9 @@ export default function SecretsManagerPage() {
 
   const [showRegister, setShowRegister] = useState(false);
   const [showGenerateKey, setShowGenerateKey] = useState(false);
+  // ★ 审计 2026-12-24：生成 API Key 时服务端只在此响应里返回一次明文（/get 恒掩码）。
+  // 旧实现只用 res.name 弹 toast，明文被丢弃 → 用户永久拿不到这把 key。
+  const [generatedKey, setGeneratedKey] = useState<{ apiKey: string; name: string } | null>(null);
   const [showReveal, setShowReveal] = useState(false);
   const revealValueRef = useRef<string>("");
   // ★ U7（2026-12-21 审计）：服务端 /api/secrets/:name/get 恒定返回掩码值，
@@ -77,7 +80,11 @@ export default function SecretsManagerPage() {
   const handleGenerateKey = async () => {
     try {
       const res = await secretsApi.generateApiKey(genPrefix || undefined);
-      showToast(t("secrets.generated_ok", "API Key 已生成: {0}").replace("{0}", res.name), "success");
+      // 明文只显示这一次（关闭弹窗即销毁，不留任何副本）
+      setGeneratedKey(res.apiKey ? { apiKey: res.apiKey, name: res.name } : null);
+      if (!res.apiKey) {
+        showToast(t("secrets.generated_ok", "API Key 已生成: {0}").replace("{0}", res.name), "success");
+      }
       setShowGenerateKey(false);
       setGenPrefix("");
       load();
@@ -306,6 +313,31 @@ export default function SecretsManagerPage() {
               <TextInput value={genPrefix} onChange={setGenPrefix} placeholder="e.g. sk-" />
             </div>
           </div>
+        </Modal>
+      )}
+
+      {generatedKey && (
+        <Modal
+          title={t("secrets.generate_apikey")}
+          onClose={() => setGeneratedKey(null)}
+          footer={<SecondaryButton onClick={() => setGeneratedKey(null)}>{t("secrets.close", "关闭")}</SecondaryButton>}
+        >
+          <div style={{
+            padding: "8px 12px", marginBottom: "12px", borderRadius: "8px",
+            background: "var(--bg-warning, #fff3cd)", color: "var(--text-primary, #856404)",
+            fontSize: "13px", border: "1px solid var(--border)",
+          }}>
+            {t("secrets.show_once_notice", "此密钥仅显示一次，关闭后将无法再次查看。请立即妥善保存。")}
+            {generatedKey.name ? ` (${generatedKey.name})` : ""}
+          </div>
+          <pre style={{
+            margin: 0, padding: "12px", borderRadius: "8px",
+            background: "var(--bg-input)", color: "var(--text-primary)",
+            fontSize: "13px", wordBreak: "break-all", whiteSpace: "pre-wrap",
+            border: "1px solid var(--border)",
+          }}>
+            {generatedKey.apiKey}
+          </pre>
         </Modal>
       )}
 

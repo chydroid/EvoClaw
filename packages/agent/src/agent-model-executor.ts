@@ -38,7 +38,7 @@ import { collapseNewlines as collapseNewlinesImpl, stripWebNoise as stripWebNois
 import { tryQuickReply as tryQuickReplyFn, tryQuickReplyExtended as tryQuickReplyExtendedFn, tryUtilityReply as tryUtilityReplyFn, tryAstronomyReply as tryAstronomyReplyFn, generateChatResponse as generateChatResponseFn, hasActionIntent as hasActionIntentFn, type QuickReplyDeps, type SkillManagerLike } from "./quick-reply";
 import { handleSlashCommand as handleSlashCommandFn, type SlashCommandDeps, type SlashCommandResult } from "./slash-commands";
 import { HeartbeatManager, type HeartbeatHandlerDeps } from "./heartbeat";
-import { sessionFilePath as sessionFilePathFn, persistSessionTurn as persistSessionTurnFn, persistEarlyReturn as persistEarlyReturnFn, loadSessionHistory as loadSessionHistoryFn, needsCompaction as needsCompactionFn, compactConversationHistory as compactConversationHistoryFn, type SessionPersistenceDeps } from "./session-persistence";
+import { sessionFilePath as sessionFilePathFn, persistSessionTurn as persistSessionTurnFn, persistEarlyReturn as persistEarlyReturnFn, loadSessionHistory as loadSessionHistoryFn, needsCompaction as needsCompactionFn, compactConversationHistory as compactConversationHistoryFn, clearSessionContext as clearSessionContextFn, type SessionPersistenceDeps } from "./session-persistence";
 import { detectAndConfigureEmailAccount as detectAndConfigureEmailAccountFn, handleEmailOperation as handleEmailOperationFn, type EmailHandlerDeps } from "./email-handler";
 import { onPermissionApproved as onPermissionApprovedFn, approveAndExecute as approveAndExecuteFn, rejectPermission as rejectPermissionFn, type PermissionHandlerDeps, type PendingOperation } from "./permission-handler";
 import { handleSystemConfigQuery as handleSystemConfigQueryFn, type ConfigQueryDeps } from "./config-query";
@@ -4167,6 +4167,8 @@ export class AgentModelExecutor {
       memoryHub: this.memoryHub,
       compactionManager: this.compactionManager,
       compactHistory: async (sid) => compactConversationHistoryFn(this.getSessionPersistenceDeps(), sid),
+      // ★ Q1：/reset、/new 清当前会话持久层（transcript + JSONL），否则下一轮重载复活旧上下文
+      clearSessionContext: (sid) => clearSessionContextFn(this.getSessionPersistenceDeps(), sid),
       sessionManager: this.sessionManager,
       executionCheckpointStore: this.executionCheckpointStore,
       humanApprovalManager: this.humanApprovalManager ?? undefined,
@@ -5156,8 +5158,16 @@ export class AgentModelExecutor {
   // 后台续跑复用 chatInner（基于已落盘的对话历史重新加载），无需用户重新组织请求。
 
   /** 注入可持久化任务引擎（server wiring 时设置，便于共享单例与测试替换）。 */
+  /**
+   * 注入 durable runner，并把它自己的续跑循环接到本 executor 上。
+   *
+   * ★ 审计 Q4：续跑驱动必须指向 runner.resume（单飞 + resumeCount + 完成判定 +
+   * 自述未完成时的有界续跑），而不是直接 chat()——否则 executor 侧的 /resume、
+   * 前台超时转后台、启动 resumeAll 三条入口互相并发，状态机无人仲裁。
+   */
   setDurableTaskRunner(runner: DurableTaskRunner): void {
     this.durableRunner = runner;
+    runner.setResumeDriver(this.createDurableResumeDriver());
   }
 
   /**
@@ -5276,17 +5286,34 @@ export class AgentModelExecutor {
     };
   }
 
-  /** 续跑一个 durable task（fire-and-forget）。 */
+  /**
+   * 续跑一个 durable task（fire-and-forget）。
+   *
+   * ★ 审计 Q4（2026-12-24）：状态机与单飞去重统一收敛到 DurableTaskRunner.resume。
+   * 此前这里自带一套 markRunning/complete/pause 推进，与 runner.resume 的续跑循环
+   * 互不知情：/resume 与 startup resumeAll 可对同一任务并发续跑、已完成任务也被
+   * 再次拉起来。现在 executor 只负责把「续跑驱动」注入 runner（见 setDurableTaskRunner
+   * 接线处），这里仅做会话侧簿记后委托。
+   */
   private async resumeDurableTask(taskId: string): Promise<void> {
     const task = this.durableRunner.get(taskId);
     if (!task) return;
     this.activeTaskBySession.set(task.sessionId, task.id);
-    // ★ 2026-10-30 修复：create() 把 status 设为 "paused"，resumeDurableTask
-    //   此前从未调用 markRunning()——导致下方完成检查 current.status === "running"
-    //   永远为 false，任务永远停在 "paused" 态、complete() 永不触发。
-    //   必须在此标记 running，让状态机正确推进到 completed/failed。
-    this.durableRunner.markRunning(task.id);
     try {
+      await this.durableRunner.resume(task.id);
+    } finally {
+      if (this.activeTaskBySession.get(task.sessionId) === task.id) {
+        this.activeTaskBySession.delete(task.sessionId);
+      }
+    }
+  }
+
+  /**
+   * 将 durable 续跑驱动注入 runner：单飞、resumeCount、完成判定全由 runner 维护，
+   * executor 只提供「跑一轮续跑对话」。app/server 的启动驱动复用同一实现。
+   */
+  createDurableResumeDriver(): (task: DurableTask) => Promise<string> {
+    return async (task: DurableTask): Promise<string> => {
       const continuePrompt = this.buildContinuePrompt(task);
       const result = await this.chat(
         continuePrompt,
@@ -5302,37 +5329,8 @@ export class AgentModelExecutor {
           if (detail) this.durableRunner.appendProgress(task.id, String(detail));
         },
       );
-      // 续跑正常结束：仅当任务仍处 running（未被新消息 parked / 取消）时才推进状态；
-      // 若已被接管，则保持 parked 态交由用户 /resume。
-      const current = this.durableRunner.get(task.id);
-      if (current && current.status === "running" && !this.durablePauseRequested.get(task.sessionId)) {
-        // 完成判定 fail-closed（v40 T2）：末轮回复若带「任务验收未全部满足」footer 或
-        // 自述未完成（hasUnfinishedOutcome），不能标 completed——那是假完成态。保持可
-        // 恢复（parked）而非硬失败：任务仍可 /resume、或下次启动 resumeAll → runner.resume
-        // 的有界续跑循环去补齐，与「超时不再是失败」的 durable 设计一致；宁可如实 parked，
-        // 也不交付假完成。hasUnfinishedOutcome 单一判据已同时覆盖「模型自述未完成」
-        // 与「末轮验收 footer 列出未达标硬指标」（ACCEPTANCE_FOOTER_MARKER），与
-        // runner.resume 复用同一函数避免分叉。
-        if (hasUnfinishedOutcome(result.reply)) {
-          this.durableRunner.appendProgress(
-            task.id,
-            "末轮回复自述仍有剩余工作或验收未达标，任务保持可恢复态（可 /resume 继续补齐）",
-          );
-          this.durableRunner.pause(task.id);
-        } else {
-          this.durableRunner.complete(task.id, result.reply);
-        }
-      }
-    } catch (err) {
-      this.durableRunner.fail(
-        task.id,
-        err instanceof Error ? err.message : String(err),
-      );
-    } finally {
-      if (this.activeTaskBySession.get(task.sessionId) === task.id) {
-        this.activeTaskBySession.delete(task.sessionId);
-      }
-    }
+      return result.reply;
+    };
   }
 
   /** 续跑时注入给 LLM 的指令：基于已有进度继续，不要重复已完成的工作。 */
@@ -5377,11 +5375,19 @@ export class AgentModelExecutor {
       let task: DurableTask | undefined;
       if (idArg) {
         task = this.durableRunner.get(idArg);
+        // ★ 审计 Q4：指定 ID 时必须属于当前会话——此前可跨会话拉起别人的任务，
+        //   回复却投递到对方会话。与 /cancel-task 同样加归属校验。
+        if (task && task.sessionId !== sessionId) {
+          return this.buildEarlyResult(sessionId, `⚠️ 任务 \`${idArg}\` 不属于当前会话，无法续跑。`, channel);
+        }
       } else {
         task = this.durableRunner.list(sessionId).find((t) => t.status === "paused" || t.status === "running");
       }
       if (!task) {
         return this.buildEarlyResult(sessionId, "⚠️ 没有可续跑的任务。", channel);
+      }
+      if (task.status === "completed" || task.status === "cancelled") {
+        return this.buildEarlyResult(sessionId, `⚠️ 任务 \`${task.id}\` 已${task.status === "completed" ? "完成" : "取消"}，无法续跑。`, channel);
       }
       this.activeTaskBySession.set(sessionId, task.id);
       void this.resumeDurableTask(task.id);
@@ -5396,6 +5402,13 @@ export class AgentModelExecutor {
       if (!idArg) {
         return this.buildEarlyResult(sessionId, "⚠️ 请提供任务 ID：\n`/cancel-task <任务ID>`", channel);
       }
+      const target = this.durableRunner.get(idArg);
+      if (target && target.sessionId !== sessionId) {
+        return this.buildEarlyResult(sessionId, `⚠️ 任务 \`${idArg}\` 不属于当前会话，无法取消。`, channel);
+      }
+      // ★ 审计 Q4：取消必须同时中止在飞续跑会话，否则 runner.cancel 只改状态、
+      //   后台 chat 继续跑到 complete()/pause() 再把它改回 running/paused。
+      if (target) this.abortSession(target.sessionId);
       const ok = this.durableRunner.cancel(idArg);
       return this.buildEarlyResult(
         sessionId,

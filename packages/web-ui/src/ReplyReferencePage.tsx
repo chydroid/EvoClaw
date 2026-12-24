@@ -10,7 +10,7 @@ import {
   Card, Badge, PageHeader, Loading, ErrorBanner, EmptyState, Section,
   DataTable, TextInput, PrimaryButton, SecondaryButton, GhostButton, Modal, showToast,
 } from "./shared";
-import { replyRefApi } from "./api-client";
+import { replyRefApi, normalizeReplyChain } from "./api-client";
 import type { ReplyRef } from "./api-client";
 import { useTranslation } from "./i18n";
 
@@ -140,7 +140,7 @@ export default function ReplyReferencePage() {
     setChainData([]);
     try {
       const data = await replyRefApi.getChain(rootId);
-      setChainData(data.chain || []);
+      setChainData(normalizeReplyChain(data.chain));
     } catch {
       showToast(t("reply_refs.load_chain_fail"), "error");
     } finally {
@@ -318,7 +318,7 @@ export default function ReplyReferencePage() {
                     <div style={s.timelineAuthor}>{ref.author || t("reply_refs.unknown")}</div>
                     <div style={s.timelineText}>{ref.content}</div>
                     <div style={s.timelineMeta}>
-                      <span>ID: {ref.id.slice(0, 12)}...</span>
+                      <span>ID: {(ref.id || "").slice(0, 12) || "—"}...</span>
                       <span>{formatTs(ref.timestamp, locale)}</span>
                       {ref.channelId && <span>{t("reply_refs.channel_label")} {ref.channelId}</span>}
                     </div>

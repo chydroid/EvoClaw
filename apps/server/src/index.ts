@@ -5,6 +5,7 @@ import * as dns from "dns";
 import { randomBytes } from "node:crypto";
 import { initTracing, shutdownTracing, spanCollector } from "./tracing";
 import { WorkspaceManager } from "./workspace-manager";
+import { resolveToolSessionId } from "./tool-session";
 
 // IPv4 优先：避免 IPv6 DNS 解析延迟（借鉴 hermes-agent apply_ipv4_preference）
 dns.setDefaultResultOrder("ipv4first");
@@ -49,7 +50,7 @@ import { MemoryHub, SemanticMemoryStore, MemoryHost } from "@evoclaw/memory";
 import { SecurityGovernor, AuditCenter, TenantManager, SelfHealingManager, PermissionManager, ErrorRecoveryManager, ToolPolicyManager, DMPairingManager, PermissionRelay, TranscriptRedactor, MCPToolPoisoningScanner, ApprovalTimeoutManager, DevicePairingManager, setActiveSecurityLevel } from "@evoclaw/security";
 import { MessageQueue, ProcessManager, FileSystemManager, BrowserController, PlaywrightBrowser, Logger, Crestodian, Observability, SandboxManager, CodeKernelRegistry, ShutdownForensics, createDefaultTTSProvider, TTSPlaybackRegistry, createTTSRegistry, createSttRegistry, processRegistry, ProcessCheckpointStore, SourceUpdater } from "@evoclaw/infrastructure";
 import { EmailClient } from "@evoclaw/email";
-import { ScheduleManager, CronSuggestionManager, CronScheduler, RunLogStore, SchedulerExecutionStore, listBlueprints, getBlueprint, fillBlueprint, type SqliteDatabaseLike } from "@evoclaw/scheduler";
+import { ScheduleManager, CronSuggestionManager, CronScheduler, RunLogStore, SchedulerExecutionStore, listBlueprints, getBlueprint, fillBlueprint, type ScheduledTask, type SqliteDatabaseLike } from "@evoclaw/scheduler";
 import { ReportGenerator } from "@evoclaw/reporting";
 import type { ReportData, ReportSection } from "@evoclaw/reporting";
 import { TaskClassifier, SkillOrchestrator } from "@evoclaw/intelligence";
@@ -670,26 +671,8 @@ export class EvoClawServer {
     // 进程重启后 runner.resumeAll() 会重新把未完成任务转入后台续跑。
     resetDurableTaskRunner();
     this.durableRunner = getDurableTaskRunner(dataDir);
-    this.durableRunner.setResumeDriver((task: DurableTask) =>
-      this.agentModelExecutor
-        .chat(
-          this.agentModelExecutor.buildContinuePrompt(task),
-          {
-            sessionId: task.sessionId,
-            channel: task.channel,
-            resume: true,
-            durableTaskId: task.id,
-            originalMessage: task.userRequest,
-          },
-          (ev: unknown) => {
-            const detail = (ev as { detail?: unknown })?.detail;
-            if (detail !== undefined && detail !== null) {
-              this.durableRunner.appendProgress(task.id, String(detail));
-            }
-          },
-        )
-        .then((r) => r.reply),
-    );
+    // ★ 审计 Q4：续跑驱动由 executor 统一提供（runner.resume 单飞），这里不再
+    // 直接 chat——直接 chat 会绕过 activeResume 去重与有界续跑循环。
     this.agentModelExecutor.setDurableTaskRunner(this.durableRunner);
     // 注册为服务：网关 durable-tasks REST 端点通过 registry 解析，
     // 前端（web-ui 无 WebSocket 连接）才能轮询后台续跑任务直至拿到 finalReply。
@@ -1116,6 +1099,17 @@ export class EvoClawServer {
         const b = getBlueprint(key);
         if (!b) throw new Error("未找到蓝图: " + key);
         return fillBlueprint(b, values);
+      },
+      // ★ 审计 Q10：/blueprint 必须真正落一个定时任务（此前只生成配置就回复「已创建」）
+      createTask: (filled: { name: string; cronExpression: string; description: string; handlerType: string; handlerConfig: Record<string, unknown> }) => {
+        const task = this.scheduleManager.createTask({
+          name: filled.name,
+          cronExpression: filled.cronExpression,
+          description: filled.description,
+          handlerType: filled.handlerType as ScheduledTask["handlerType"],
+          handlerConfig: filled.handlerConfig,
+        });
+        return { id: task.id };
       },
     };
     this.registry.registerService("blueprintCatalog", blueprintCatalog);
@@ -2637,7 +2631,8 @@ export class EvoClawServer {
   private registerTodoTools(): void {
     registerTodoTools({
       executor: this.agentModelExecutor,
-      getSessionId: () => this.agentModelExecutor.currentSessionId || "web-ui",
+      // ★ P1-3：优先 ALS 上下文 sessionId（详见 resolveToolSessionId）
+      getSessionId: () => resolveToolSessionId(this.agentModelExecutor),
     });
     // R11 GAP-23：todo 压缩后重注入——formatForInjection 此前是死码
     // （getTodoStore 导出零消费，头注释声称已实现）。压缩边界把活跃
@@ -2674,7 +2669,7 @@ export class EvoClawServer {
       executor: this.agentModelExecutor,
       delegateEngine: this.delegateEngine,
       // ALS 会话上下文未接线时的回退（channel/web/room/a2a 入口已用 withSession 包裹）
-      getSessionId: () => this.agentModelExecutor.currentSessionId || "web-ui",
+      getSessionId: () => resolveToolSessionId(this.agentModelExecutor),
     });
   }
 
@@ -3010,7 +3005,7 @@ export class EvoClawServer {
     registerProcessTools({
       executor: this.agentModelExecutor,
       registry: processRegistry,
-      getSessionId: () => this.agentModelExecutor.currentSessionId || "web-ui",
+      getSessionId: () => resolveToolSessionId(this.agentModelExecutor),
     });
     registerVideoTools(
       this.agentModelExecutor

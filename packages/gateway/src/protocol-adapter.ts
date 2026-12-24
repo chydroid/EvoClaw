@@ -1106,7 +1106,9 @@ export class ProtocolAdapter {
           this.savedChannels = data.channels;
           // Resolve references before applying
           const resolved = this.resolveChannelConfigs(data.channels);
-          this.applyChannels(resolved);
+          void this.applyChannels(resolved).catch((err: unknown) => {
+            process.stderr.write(`[ProtocolAdapter] applyChannels (load) failed: ${String(err)}\n`);
+          });
           process.stdout.write(`[ProtocolAdapter] Loaded ${data.channels.length} channels from disk\n`);
         }
       }
@@ -1509,7 +1511,7 @@ export class ProtocolAdapter {
     }
   }
 
-  private applyChannels(channels: Record<string, unknown>[]): void {
+  private async applyChannels(channels: Record<string, unknown>[]): Promise<void> {
     const channelManager = this.registry.resolveService<{
       registerChannel(config: ChannelConfig): void;
       attachAdapter(adapter: ChannelAdapter): Promise<void>;
@@ -1545,8 +1547,23 @@ export class ProtocolAdapter {
       };
       channelManager.registerChannel(config);
 
-      // Create and attach adapter for enabled channels
+      if (!enabled) {
+        // 禁用通道：停掉可能仍在运行的旧实例
+        await channelManager.detachAdapter(type).catch((err: unknown) => {
+          process.stderr.write(`[ProtocolAdapter] detach disabled ${type} failed: ${String(err)}\n`);
+        });
+        continue;
+      }
+
+      // ★ 审计 2026-12-24（P1）：applyChannels 此前每 enable 都 new 一个适配器
+      //   直接 attach（覆盖 Map 引用、旧实例不 stop），改 enabled:false 也不停旧
+      //   bot → 旧适配器持续轮询/收发（Telegram 双 getUpdates 冲突、消息重复投递）。
+      //   先 detach（内部 stop + delete，无实例时为空操作）再挂新实例。
       if (enabled) {
+        // 先停掉同类型旧实例（WebUI 保存配置会整批重放 applyChannels）
+        await channelManager.detachAdapter(type).catch((err: unknown) => {
+          process.stderr.write(`[ProtocolAdapter] detach ${type} before reattach failed: ${String(err)}\n`);
+        });
         let adapter: ChannelAdapter | undefined;
 
         switch (type) {
@@ -4852,7 +4869,9 @@ export class ProtocolAdapter {
 
         // Resolve references before applying
         const resolved = this.resolveChannelConfigs(processedChannels);
-        this.applyChannels(resolved);
+        void this.applyChannels(resolved).catch((err: unknown) => {
+          process.stderr.write(`[ProtocolAdapter] applyChannels (save) failed: ${String(err)}\n`);
+        });
       }
       res.json({ success: true });
     });
@@ -8365,7 +8384,20 @@ export class ProtocolAdapter {
       try {
         const rm = this.getReplyReferenceManager();
         const rootId = String(req.params.rootId);
-        const chain = rm.getChainContext(rootId);
+        const ctx = rm.getChainContext(rootId);
+        // ★ 审计 2026-12-24：WebUI 契约是扁平 ReplyRef 列表（id/author/content/
+        // timestamp/channelId）。旧实现原样回传 ReplyChainContext{rootId,chain,
+        // maxDepth,...}（chain 是对象）→ 前端 `chainData.map` 抛 not a function。
+        // 这里按列表投影映射（reply-ref 记录无作者/正文，按协议层定义留空）。
+        const chain = ctx.chain.map((ref) => ({
+          id: ref.childId,
+          parentId: ref.parentId,
+          rootId: ctx.rootId,
+          author: "",
+          content: "",
+          timestamp: new Date(ref.timestamp).toISOString(),
+          channelId: ref.channel,
+        }));
         res.json({ success: true, chain });
       } catch (err) {
         this.handleError(err, res, "Failed to get reply chain");

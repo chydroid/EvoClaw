@@ -556,8 +556,23 @@ export class HumanApprovalManager {
     return this.pendingApprovals.get(approvalId);
   }
 
+  /**
+   * 丢弃已过期的信任规则。
+   *
+   * ★ 审计 Q9（2026-12-24）：trustRules 此前只增不减——isTrusted 只是「忽略」过期
+   * 规则，从不删除；HITL 每次超时放行/一次性批准都会 addTrustRule 一条（argsHash
+   * 各不相同），长跑服务器上数组无限增长，并且每次 flush 都把它们原样写盘、
+   * 重启再全量载入。过期即无意义，直接剪掉。
+   */
+  private pruneExpiredTrustRules(now: number = Date.now()): void {
+    const before = this.trustRules.length;
+    this.trustRules = this.trustRules.filter(r => r.expiresAt <= 0 || now <= r.expiresAt);
+    if (this.trustRules.length !== before) this.markDirty();
+  }
+
   /** Add a trust rule */
   addTrustRule(rule: TrustRule): void {
+    this.pruneExpiredTrustRules();
     this.trustRules.push(rule);
     this.markDirty();
   }
@@ -725,6 +740,8 @@ export class HumanApprovalManager {
     }
     if (!this.dirty || !this.config.storePath) return;
     try {
+      // ★ 审计 Q9：过期规则不落盘（载入端同样过滤，此处保证磁盘也不膨胀）
+      this.trustRules = this.trustRules.filter(r => r.expiresAt <= 0 || Date.now() <= r.expiresAt);
       const state = {
         trustRules: this.trustRules,
         pendingApprovals: Array.from(this.pendingApprovals.values()).filter(p => p.status === "pending"),
@@ -752,7 +769,10 @@ export class HumanApprovalManager {
       const raw = fs.readFileSync(this.config.storePath, "utf-8");
       const state = JSON.parse(raw);
       if (Array.isArray(state.trustRules)) {
-        this.trustRules = state.trustRules;
+        const now = Date.now();
+        this.trustRules = state.trustRules.filter(
+          (r: TrustRule) => typeof r?.expiresAt !== "number" || r.expiresAt <= 0 || now <= r.expiresAt,
+        );
       }
       if (Array.isArray(state.pendingApprovals)) {
         // Promise resolvers 无法恢复，将 pending 标记为 expired

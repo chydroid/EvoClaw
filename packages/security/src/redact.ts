@@ -45,6 +45,12 @@ interface PrefixPattern {
   pattern: RegExp;
   /** 最小密钥长度（含前缀） */
   minLength: number;
+  /**
+   * 显式优先级（越大越先处理）。缺省按 pattern.source 长度排序。
+   * 用于「专用模式必须早于通用模式」的场景：否则通用模式先吃掉片段，
+   * 专用模式永远匹配不到完整密钥。
+   */
+  priority?: number;
 }
 
 /**
@@ -86,17 +92,25 @@ const PREFIX_PATTERNS: PrefixPattern[] = [
   { kind: "stripe_key", pattern: /rk_live_[A-Za-z0-9]+/, minLength: 32 },
   { kind: "stripe_key", pattern: /rk_test_[A-Za-z0-9]+/, minLength: 32 },
   // JWT（三个 base64 段，以 eyJ 开头）
-  { kind: "jwt", pattern: /eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/, minLength: 30 },
+  { kind: "jwt", pattern: /eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/, minLength: 30, priority: 900 },
   // Bearer token（Authorization header）
-  { kind: "bearer", pattern: /[Bb]earer\s+[A-Za-z0-9_-]+/, minLength: 15 },
+  { kind: "bearer", pattern: /[Bb]earer\s+[A-Za-z0-9_.-]+/, minLength: 15, priority: 500 },
   // Basic auth
-  { kind: "basic_auth", pattern: /[Bb]asic\s+[A-Za-z0-9+/=]+/, minLength: 15 },
+  { kind: "basic_auth", pattern: /[Bb]asic\s+[A-Za-z0-9+/=]+/, minLength: 15, priority: 500 },
   // Private key
-  { kind: "private_key", pattern: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----/, minLength: 30 },
+  // 私钥：匹配「BEGIN 头 → END 尾」整块（跨行，`[\s\S]` 覆盖换行）。
+  // 旧实现只匹配 BEGIN 行，私钥正文原样泄漏。priority 高于通用模式。
+  {
+    kind: "private_key",
+    pattern: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----|$)/,
+    minLength: 27,
+    priority: 1000,
+  },
   // Connection string — 允许 mongodb+srv:// / postgres+replica:// 等 RFC 3986 scheme suffix
-  { kind: "connection_string", pattern: /(?:postgres(?:ql)?|mysql|mongodb(?:\+\w+)?|redis|amqp):\/\/[^\s:]+:[^\s@]+@/, minLength: 20 },
+  { kind: "connection_string", pattern: /(?:postgres(?:ql)?|mysql|mongodb(?:\+\w+)?|redis|amqp):\/\/[^\s:]+:[^\s@]+@/, minLength: 20, priority: 500 },
   // 通用 API key（key=XXX 或 api_key=XXX）
-  { kind: "generic_api_key", pattern: /(?:api[_-]?key|secret|password|passwd|token)\s*[=:]\s*['"]?[A-Za-z0-9_-]{16,}/i, minLength: 25 },
+  // priority 低于 jwt/bearer/connection_string：通用模式只在专用模式处理后再兜底
+  { kind: "generic_api_key", pattern: /(?:api[_-]?key|secret|password|passwd|token)\s*[=:]\s*['"]?[A-Za-z0-9_-]{16,}/i, minLength: 25, priority: -100 },
   // ── 凭据语境下的裸值（无 key= 前缀，散文中直接写出）──
   // 场景：模型复述用户提供的邮箱授权码，如「密码填授权码 DCq4QHXN46bMPCc9」。
   // 确定性：正则包含引导词（授权码/密码…），因此 preservePrefix 取到的前 4 字符
@@ -144,12 +158,15 @@ export function redactSensitiveText(
   let count = 0;
   const kinds = new Set<SecretKind>();
 
-  // 按模式 source 长度降序处理（避免短前缀覆盖长前缀，如 sk-ant- 应优先于 sk-）
-  // 用 pattern.source 排除定界符噪声，使长度比较反映真实特异性
+  // 排序：显式 priority 降序优先；同优先级按 pattern.source 长度降序
+  // （避免短前缀覆盖长前缀，如 sk-ant- 应优先于 sk-）。
+  // 显式 priority 解决「通用模式先吃掉专用密钥片段」：如 `token: eyJ...` 先被
+  // generic_api_key 截断，JWT 只剩中段；私钥整块被截成 BEGIN 行。
   const sortedPatterns = [...PREFIX_PATTERNS].sort((a, b) => {
-    const aLen = a.pattern.source.length;
-    const bLen = b.pattern.source.length;
-    return bLen - aLen;
+    const pa = a.priority ?? 0;
+    const pb = b.priority ?? 0;
+    if (pa !== pb) return pb - pa;
+    return b.pattern.source.length - a.pattern.source.length;
   });
 
   for (const { kind, pattern, minLength } of sortedPatterns) {

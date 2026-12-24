@@ -17,6 +17,7 @@ import {
   type SessionHistoryEntry,
 } from "../src/session-persistence";
 import { CompactionManager } from "../src/compaction-manager";
+import * as fs from "fs";
 
 /** 构造会在 salvage 后仍膨胀的 fixture（F1/F2 回归用）：
  *  被压区含 30000 chars 的末条 assistant（守卫激活 + 锚定拉回），
@@ -84,7 +85,7 @@ describe("R15: 摘要 finish_reason=length 截断守卫", () => {
     // 截断 → 规则摘要（CompactionManager.buildSummary 产出），非 LLM 文本
     expect(String(sys.content)).not.toContain("A very long summary that got cut");
     // 冷却 arm（transient）→ 跳过门生效
-    expect(deps.compactionManager!.shouldSkipCompaction()).toBe(true);
+    expect(deps.compactionManager!.shouldSkipCompaction("s")).toBe(true);
   });
 
   it("正常摘要入库（无截断）", async () => {
@@ -106,7 +107,7 @@ describe("R15: 摘要失败记账接活（自动路径）", () => {
     });
     await compactConversationHistory(deps, "s");
     // 自动路径的失败现在记账（此前只有 idle 路径调 recordSummaryFailure）
-    expect(deps.compactionManager!.shouldSkipCompaction()).toBe(true);
+    expect(deps.compactionManager!.shouldSkipCompaction("s")).toBe(true);
   });
 });
 
@@ -117,7 +118,7 @@ describe("R15: 跳过门（冷却/反抖 + 去重警告）", () => {
   it("冷却期内不重烧 LLM 摘要，且按会话去重阻塞警告（仅一次）", async () => {
     const cm = new CompactionManager({ dataDir: "/tmp/evoclaw-r15-compactions-test" });
     // 制造一个已 arm 的冷却（模拟上一次摘要失败）
-    cm.recordSummaryFailure("transient");
+    cm.recordSummaryFailure("transient", "s");
     const deps = makeDeps(makeHistory(6), {
       compactionManager: cm,
       llmSummarizer: vi.fn(async () => "should not be called"),
@@ -298,5 +299,44 @@ describe("F1/F2（2026-12-23 审计）：反膨胀拒绝时不产生副作用且
     expect(hookRun).toHaveBeenCalledTimes(1);
     expect(compacted).toHaveBeenCalledTimes(1);
     expect(store).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("审计 Q3: 反抖/失败冷却不跨会话传染", () => {
+  it("A 会话两次无效压缩熔断后，B 会话仍可压缩", () => {
+    const cm = new CompactionManager({ dataDir: "/tmp/evoclaw-q3-compactions-test" });
+    cm.recordCompressionEffect(1000, 1000, "sessA");
+    cm.recordCompressionEffect(1000, 1000, "sessA");
+    expect(cm.shouldSkipCompaction("sessA")).toBe(true);
+    expect(cm.shouldSkipCompaction("sessB")).toBe(false);
+  });
+  it("A 会话摘要失败冷却不影响 B 会话", () => {
+    const cm = new CompactionManager({ dataDir: "/tmp/evoclaw-q3-compactions-test" });
+    cm.recordSummaryFailure("no_provider", "sessA");
+    expect(cm.shouldSkipCompaction("sessA")).toBe(true);
+    expect(cm.shouldSkipCompaction("sessB")).toBe(false);
+  });
+});
+
+describe("审计 Q7: 守卫拒绝提交时不留摘要链/落盘记录", () => {
+  it("压缩被防膨胀守卫拒绝 → getCompactionChain 为空且 dataDir 无该会话文件", () => {
+    const dataDir = `/tmp/evoclaw-q7-compactions-${Date.now()}`;
+    const cm = new CompactionManager({ dataDir });
+    const deps = makeGrowingDeps({ compactionManager: cm });
+    return compactConversationHistory(deps, "s").then((committed) => {
+      expect(committed).toBe(false);
+      expect(cm.getCompactionChain("s")).toEqual([]);
+      expect(fs.existsSync(`${dataDir}/s.json`)).toBe(false);
+    });
+  });
+  it("压缩提交成功 → 摘要链恰好一条", async () => {
+    const dataDir = `/tmp/evoclaw-q7-compactions-${Date.now()}`;
+    const cm = new CompactionManager({ dataDir });
+    const deps = makeDeps(makeHistory(6), {
+      compactionManager: cm,
+      llmSummarizerOutcome: async () => ({ text: "GOOD SUMMARY", truncated: false }),
+    });
+    expect(await compactConversationHistory(deps, "s")).toBe(true);
+    expect(cm.getCompactionChain("s")).toHaveLength(1);
   });
 });

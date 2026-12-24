@@ -44,10 +44,18 @@ interface Waiter {
 
 export class Semaphore {
   private config: SemaphoreConfig;
-  private available: number;
+  /**
+   * 当前活跃持有者数（已 acquire 尚未 release 的 permit 数）。
+   *
+   * ★ P2-1（2026-12-24 审计）：此前用「available + excessPermits」两套计数描述
+   * 容量，缩容/扩容组合时账本会漂移——典型超发：max=2 有 2 个活跃 + 1 个等待者，
+   * 先缩容到 1 再扩容回 2，扩容分支把 excessPermits 清零、并按旧 available 推算
+   * 出 1 个空位唤醒等待者，此时活跃仍是 2（=新上限），第 3 个请求被放行 → 超发。
+   * 改为只跟踪活跃数 active，空位 = max(0, maxConcurrency - active) 现算，
+   * 缩容后 active 超过上限时自然不会再放行，账本无法漂移。
+   */
+  private active = 0;
   private waiters: Waiter[] = [];
-  /** ★ F22：缩容时超发 permit 数。release() 先抵扣此计数，保证活跃持有者收敛到新上限。 */
-  private excessPermits = 0;
 
   constructor(maxConcurrency: number);
   constructor(config: Partial<SemaphoreConfig>);
@@ -57,7 +65,11 @@ export class Semaphore {
     } else {
       this.config = { ...DEFAULT_CONFIG, ...arg };
     }
-    this.available = this.config.maxConcurrency;
+  }
+
+  /** 当前可用空位（缩容后 active 超过上限时收敛为 0，绝不出现负值/超发）。 */
+  private get available(): number {
+    return Math.max(0, this.config.maxConcurrency - this.active);
   }
 
   /**
@@ -65,20 +77,16 @@ export class Semaphore {
    * Use with try/finally or withPermit() to ensure release.
    */
   async acquire(): Promise<() => void> {
-    if (this.available > 0) {
-      this.available--;
+    if (this.active < this.config.maxConcurrency) {
+      this.active++;
       return () => this.release();
     }
 
     // Queue for a permit
     return new Promise<() => void>((resolve, reject) => {
       const waiter: Waiter = {
-        // When resolve is called (by release passing a permit to us),
-        // the permit has already been handed off — available was 0 and the
-        // next release() call will give it to the next waiter. Do not
-        // decrement available here; doing so would drive the counter negative
-        // because the slow-path acquire does not pre-decrement like the fast
-        // path does.
+        // 唤醒即完成交接：调用方（release / setMaxConcurrency）已把 active 计到
+        // 本等待者名下，这里不再改动计数，直接交出 release 函数。
         resolve: () => {
           resolve(() => this.release());
         },
@@ -97,8 +105,8 @@ export class Semaphore {
    * Non-blocking attempt to acquire. Returns release function or null.
    */
   tryAcquire(): (() => void) | null {
-    if (this.available > 0) {
-      this.available--;
+    if (this.active < this.config.maxConcurrency) {
+      this.active++;
       return () => this.release();
     }
     return null;
@@ -108,17 +116,13 @@ export class Semaphore {
    * Release a permit back to the pool.
    */
   release(): void {
-    if (this.excessPermits > 0) {
-      // 缩容后的超发 permit 回收：不唤醒等待者，也不增加 available，
-      // 待活跃数降到新上限以下后恢复正常放行。
-      this.excessPermits--;
-      return;
-    }
-    if (this.waiters.length > 0) {
+    this.active = Math.max(0, this.active - 1);
+    // 仅当降到新上限以下、且确有等待者时才把腾出的空位交接给等待者；
+    // 缩容导致 active 仍 >= max 时，空位不发放，等待者继续排队。
+    if (this.waiters.length > 0 && this.active < this.config.maxConcurrency) {
       const waiter = this.waiters.shift()!;
+      this.active++;
       waiter.resolve();
-    } else {
-      this.available = Math.min(this.available + 1, this.config.maxConcurrency);
     }
   }
 
@@ -139,24 +143,12 @@ export class Semaphore {
    * Adjust max concurrency dynamically.
    */
   setMaxConcurrency(max: number): void {
-    const oldMax = this.config.maxConcurrency;
-    const oldAvailable = this.available;
-    const diff = max - oldMax;
     this.config.maxConcurrency = max;
-    this.available = Math.max(0, oldAvailable + diff);
-    if (diff < 0) {
-      // 活跃持有者数 = oldMax - oldAvailable；缩容后最多允许 max 个，
-      // 超出的部分记入 excessPermits，在后续 release 中逐次抵扣。
-      const activeBefore = Math.max(0, oldMax - oldAvailable);
-      this.excessPermits = Math.max(this.excessPermits, activeBefore - max);
-    } else {
-      this.excessPermits = 0;
-    }
-
-    // Wake up waiters if we increased capacity
-    while (this.available > 0 && this.waiters.length > 0) {
-      this.available--;
+    // 空位由 active 现算：扩容后把新增空位交接给等待者；缩容后空位自然消失，
+    // 现有活跃持有者在 release 时收敛回新上限（不再需要单独的超发抵扣计数）。
+    while (this.active < this.config.maxConcurrency && this.waiters.length > 0) {
       const waiter = this.waiters.shift()!;
+      this.active++;
       waiter.resolve();
     }
   }

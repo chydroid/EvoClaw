@@ -68,6 +68,8 @@ export interface SlashCommandDeps {
   compactionManager: CompactionManager | null;
   /** ★ F7：/compact 走真实压缩替换 conversationHistory，需要会话持久化依赖 */
   compactHistory?: (sessionId: string) => Promise<boolean>;
+  /** ★ Q1：/reset 清空当前会话的持久层（transcript + 旧 JSONL + 内存历史） */
+  clearSessionContext?: (sessionId: string) => void;
   sessionManager: SessionManager | null;
   executionCheckpointStore?: ExecutionCheckpointStore;
   humanApprovalManager?: HumanApprovalManager;
@@ -129,6 +131,18 @@ export interface BlueprintCatalogLike {
     handlerType: string;
     handlerConfig: Record<string, unknown>;
   };
+  /**
+   * ★ 审计 Q10：真正创建定时任务并返回任务 ID。此前 /blueprint 只调用
+   * fillBlueprint 生成配置就回复「已创建」，ScheduleManager 从未被调用——用户
+   * 以为建好了提醒，实际什么都不存在。可选：未接线时回复如实说明未创建。
+   */
+  createTask?(filled: {
+    name: string;
+    cronExpression: string;
+    description: string;
+    handlerType: string;
+    handlerConfig: Record<string, unknown>;
+  }): { id: string };
 }
 
 /** CronSuggestionManager 最小接口（避免 agent 包依赖 scheduler 包） */
@@ -486,8 +500,6 @@ export async function handleSlashCommand(
     }
 
     case "reset": {
-      deps.conversationHistory.delete(sessionId);
-      deps.sequentialThinkingHistory.delete(sessionId);
       reply = "✅ 会话已完全重置。所有上下文已清除。";
       action = "reset_session";
       break;
@@ -509,11 +521,14 @@ export async function handleSlashCommand(
       } else if (deps.compactionManager) {
         const history = deps.conversationHistory.get(sessionId) || [];
         if (history.length > 4) {
-          deps.compactionManager.buildSummary(sessionId, history.filter(t => t.role === "user" || t.role === "assistant").map(t => ({
+          // ★ Q7：buildSummary 不再隐式提交，需显式 commitSummary；且此路径并不改写
+          // history（上面分支才是真实压缩）——如实说明摘要已归档、历史未替换。
+          const fallbackSummary = deps.compactionManager.buildSummary(sessionId, history.filter(t => t.role === "user" || t.role === "assistant").map(t => ({
             role: t.role,
             content: t.content || "",
           })));
-          reply = "✅ 对话历史已压缩。旧消息已摘要，最近轮次已保留。";
+          deps.compactionManager.commitSummary(fallbackSummary);
+          reply = "✅ 旧消息已归档为摘要（当前会话历史保持不变，完整压缩将在达到阈值时自动执行）。";
         } else {
           reply = "ℹ 对话历史较短，无需压缩。";
         }
@@ -527,6 +542,8 @@ export async function handleSlashCommand(
     case "clear": {
       deps.conversationHistory.delete(sessionId);
       deps.sequentialThinkingHistory.delete(sessionId);
+      // ★ Q1：显示层清空不碰持久层，但本进程内存已被删 → 后续轮次会从磁盘重载；
+      //   这里只清内存（下一轮从 transcript 恢复属既有语义），由 /reset 承担持久清除。
       reply = "✅ 对话显示已清空。";
       break;
     }
@@ -1429,20 +1446,35 @@ export async function handleSlashCommand(
         values[slotName] = val;
       }
 
+      /** ★ Q10：填充 → 真正创建 → 只在创建成功时回复「已创建」。 */
+      const createFromBlueprint = (slotValues: Record<string, string>): string => {
+        const filled = bp.fillBlueprint(key, slotValues);
+        if (!bp.createTask) {
+          return (
+            "⚠️ 定时任务未创建：调度器未接线（blueprintCatalog.createTask 缺失）。\n" +
+            "  已生成配置 — cron: " + filled.cronExpression
+          );
+        }
+        const task = bp.createTask(filled);
+        let text = "✅ 已创建定时任务: " + filled.name + "\n  ID: " + task.id + "\n  cron: " + filled.cronExpression;
+        if (filled.description) text += "\n  " + filled.description;
+        return text;
+      };
+
       // 如果蓝图没有 slots，直接创建
       if (blueprint.slots.length === 0) {
         try {
-          const result = bp.fillBlueprint(key, {});
-          reply = "✅ 已创建定时任务: " + result.name + "\n  cron: " + result.cronExpression;
+          reply = createFromBlueprint({});
         } catch (err) {
           reply = "❌ " + (err instanceof Error ? err.message : String(err));
         }
         break;
       }
 
-      // 有 slots 的蓝图：检查是否所有必填 slot 都有值
+      // 有 slots 的蓝图：检查是否所有必填 slot 都有值（optional 槽位不参与）
       const missing: string[] = [];
       for (const slot of blueprint.slots) {
+        if (slot.optional) continue;
         if (!slot.default && !values[slot.name]) {
           missing.push(slot.label + "(" + slot.name + ")");
         }
@@ -1466,9 +1498,7 @@ export async function handleSlashCommand(
 
       // 所有必填 slot 都有值，填充并创建
       try {
-        const result = bp.fillBlueprint(key, values);
-        reply = "✅ 已创建定时任务: " + result.name + "\n  cron: " + result.cronExpression;
-        if (result.description) reply += "\n  " + result.description;
+        reply = createFromBlueprint(values);
       } catch (err) {
         reply = "❌ " + (err instanceof Error ? err.message : String(err));
       }
@@ -1759,18 +1789,20 @@ export async function handleSlashCommand(
   }
 
   // Apply side-effect actions
-  if (action === "new_session" && deps.sessionManager) {
-    const newId = `sess_${Date.now()}`;
-    deps.sessionManager.createSession("default", { sessionId: newId });
-    deps.conversationHistory.delete(sessionId);
+  // ★ Q1（2026-12-24 审计）：旧实现 createSession("default", sess_<ts>) 只是凭空造
+  //   一个孤儿会话，当前 sessionId 的持久层从未清空 → 下一轮 reloadSessionHistory
+  //   把旧上下文原样复活。/reset 与 /new（同 sessionId 继续对话）都必须清当前
+  //   会话的持久层，否则下一轮 reloadSessionHistory 会把旧上下文读回。
+  if (action === "new_session") {
     deps.sequentialThinkingHistory.delete(sessionId);
+    if (deps.clearSessionContext) deps.clearSessionContext(sessionId);
+    else deps.conversationHistory.delete(sessionId);
   }
 
-  if (action === "reset_session" && deps.sessionManager) {
-    const resetId = `sess_${Date.now()}`;
-    deps.sessionManager.createSession("default", { sessionId: resetId });
-    deps.conversationHistory.delete(sessionId);
+  if (action === "reset_session") {
     deps.sequentialThinkingHistory.delete(sessionId);
+    if (deps.clearSessionContext) deps.clearSessionContext(sessionId);
+    else deps.conversationHistory.delete(sessionId);
   }
 
   taskStatusTracker.set(sessionId, "done", "命令已执行", 100);

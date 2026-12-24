@@ -141,3 +141,35 @@ describe("R24I FileSystemManager 符号链接/穿越判据", () => {
     await expect(mgr2.readFile("a/../../escape.txt")).rejects.toThrow(/traversal/);
   });
 });
+
+// ── 审计 2026-12-24（P0-3）────────────────────────────────────────────────
+describe("审计 2026-12-24 P0-3：validatePath 沿符号链接父目录 + 多级新目录逃逸", () => {
+  let base: string;
+  let outside: string;
+  let m: FileSystemManager;
+
+  beforeAll(() => {
+    base = fs.mkdtempSync(path.join(os.tmpdir(), "evoclaw-fsm-p03-"));
+    outside = fs.mkdtempSync(path.join(os.tmpdir(), "evoclaw-fsm-p03-out-"));
+    // workspace 内 evil → 外部目录的符号链接
+    fs.symlinkSync(outside, path.join(base, "evil"), "dir");
+    m = new FileSystemManager(new ServiceRegistry(), new EventBus());
+    m.setBasePath(base);
+  });
+
+  afterAll(() => {
+    try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* ignore */ }
+    try { fs.rmSync(outside, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
+
+  it("经 symlink 父目录创建多级新目录下的文件被拒绝（旧实现父目录 ENOENT 直接放行）", async () => {
+    await expect(m.createFile("evil/sub/new.txt", "x")).rejects.toThrow(/symlink|outside/);
+    expect(fs.existsSync(path.join(outside, "sub", "new.txt"))).toBe(false);
+  });
+
+  it("workspace 内的多级新目录仍可正常创建（不误伤合法路径）", async () => {
+    const res = await m.createFile("ok/deeper/file.txt", "hello");
+    expect(res.created).toBe(true);
+    expect(fs.readFileSync(path.join(base, "ok", "deeper", "file.txt"), "utf-8")).toBe("hello");
+  });
+});

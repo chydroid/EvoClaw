@@ -87,6 +87,18 @@ describe("AuthProvider", () => {
     }
   });
 
+  it("★ 审计 P1：/api/bootstrap 与 /api/status 需认证（此前免鉴权泄露人设文件与会话状态）", async () => {
+    const auth = new AuthProvider(jwtSecret, registry);
+    for (const path of ["/api/bootstrap", "/api/status"]) {
+      const req = mockRequest({ path });
+      const res = mockResponse();
+      await auth.authenticate(req, res, mockNext);
+      expect(res.status).toHaveBeenCalledWith(401);
+      expect(mockNext).not.toHaveBeenCalled();
+      mockNext.mockClear();
+    }
+  });
+
   it("should allow public API paths without auth", async () => {
     const auth = new AuthProvider(jwtSecret, registry);
     // 安全修复：/api/chat 不再公开，需要认证才能调用以防止
@@ -95,7 +107,6 @@ describe("AuthProvider", () => {
       "/api/health",
       "/api/auth/login",
       "/api/auth/register",
-      "/api/status",
       "/api/skills",
     ];
     for (const path of publicPaths) {

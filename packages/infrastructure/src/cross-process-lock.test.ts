@@ -7,7 +7,22 @@ import { describe, it, expect } from "vitest";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { spawn } from "child_process";
+import { pathToFileURL } from "url";
 import { CrossProcessLock } from "./filesystem-manager";
+
+/**
+ * 子进程以 Node 类型转换模式直接加载**源码**（dist 是修复前产物，不能用于验证修复）。
+ * 复现 P0-2：轮询定时器 unref 后，仅有等待锁的进程被 Node 判定无事可做，
+ * 以退出码 0 静默退出。
+ */
+const ISOLATED_RUNNER = `
+import(process.argv[1]).then(({ CrossProcessLock }) => {
+  const lock = new CrossProcessLock(process.argv[2], "p02");
+  return lock.acquire(30000);
+}).then(() => { process.stdout.write("ACQUIRED\\n"); });
+`.trim();
+const LOCK_SOURCE = path.resolve(__dirname, "filesystem-manager.ts");
 
 describe("CrossProcessLock", () => {
   it("stale release 不删除其他实例持有的锁", async () => {
@@ -69,4 +84,28 @@ describe("CrossProcessLock", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("P0-2：仅有等待锁的异步操作时进程不得静默退出（旧实现轮询定时器 unref → exit 0）", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cpl-exit-"));
+    const lockPath = path.join(dir, "p02.lock");
+    try {
+      fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: "held", acquiredAt: Date.now() }));
+      const child = spawn(
+        process.execPath,
+        ["--experimental-transform-types", "--no-warnings", "-e", ISOLATED_RUNNER, pathToFileURL(LOCK_SOURCE).href, dir],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let out = "";
+      child.stdout.on("data", (d: Buffer) => { out += d.toString(); });
+      const exitCode = await new Promise<number>((resolve) => {
+        const t = setTimeout(() => { child.kill("SIGKILL"); resolve(-999); }, 6000);
+        child.on("close", (code) => { clearTimeout(t); resolve(code ?? -1); });
+      });
+      // 持锁者不死也不超龄 → 子进程必须仍阻塞等待，而不是静默退出
+      expect(exitCode, `child exited early with ${exitCode}; stdout=${out}`).toBe(-999);
+      expect(out).not.toContain("ACQUIRED");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });

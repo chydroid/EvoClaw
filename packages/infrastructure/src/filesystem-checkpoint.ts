@@ -155,7 +155,7 @@ async function runGit(
   workTree: string,
   indexFile: string,
   args: string[],
-  options: { input?: string; timeoutMs?: number } = {},
+  options: { input?: string; timeoutMs?: number; binary?: boolean } = {},
 ): Promise<{ stdout: string; stderr: string; code: number }> {
   return new Promise((resolve) => {
     const env: NodeJS.ProcessEnv = {
@@ -179,6 +179,11 @@ async function runGit(
       windowsHide: true,
     });
 
+    // binary 模式：逐块 toString("utf-8") 会把跨块边界的多字节字符解成 U+FFFD，
+    // 而 UTF-8 解码不可逆——回滚二进制文件时这些字节被永久腐蚀。故按 Buffer 累积，
+    // 仅在 exit 时一次性按编码解码。
+    const binary = options.binary === true;
+    const chunks: Buffer[] = [];
     let stdout = "";
     let stderr = "";
     const timeoutMs = options.timeoutMs ?? 30_000;
@@ -188,7 +193,10 @@ async function runGit(
     }, timeoutMs);
     timer.unref?.();
 
-    proc.stdout.on("data", (d: Buffer) => { stdout += d.toString(); });
+    proc.stdout.on("data", (d: Buffer) => {
+      if (binary) chunks.push(d);
+      else stdout += d.toString();
+    });
     proc.stderr.on("data", (d: Buffer) => { stderr += d.toString(); });
 
     proc.on("error", (err) => {
@@ -198,6 +206,7 @@ async function runGit(
 
     proc.on("close", (code) => {
       clearTimeout(timer);
+      if (binary) stdout = Buffer.concat(chunks).toString("binary");
       resolve({ stdout, stderr, code: code ?? -1 });
     });
 
@@ -522,14 +531,17 @@ export class FileSystemCheckpointManager {
         if (!blobHash || !validateCommitHash(blobHash)) continue;
 
         // 读取 blob 内容并写入文件
-        const catResult = await runGit(gitDir, workTree, indexFile, ["cat-file", "blob", blobHash]);
+        // ★ 审计 2026-12-24（P2-6）：按 binary 模式取 blob，再以 "binary" 编码写回，
+        //   逐字节还原。旧实现 utf-8 解码 blob 后按 utf-8 写回：跨块边界的多字节
+        //   序列、以及任意非 UTF-8 二进制内容都会被 U+FFFD 替换，回滚后文件损坏。
+        const catResult = await runGit(gitDir, workTree, indexFile, ["cat-file", "blob", blobHash], { binary: true });
         if (catResult.code !== 0) continue;
 
         const absPath = join(workTree, filePath);
         const { writeFileSync, mkdirSync: mkdir } = require("fs") as typeof import("fs");
         try {
           mkdir(dirname(absPath), { recursive: true });
-          writeFileSync(absPath, catResult.stdout);
+          writeFileSync(absPath, catResult.stdout, "binary");
           restoredFiles.push(filePath);
         } catch (err) {
           logger.debug("restore file failed", { file: filePath, error: (err as Error).message });
