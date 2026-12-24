@@ -2,6 +2,32 @@
 
 本文件是 EvoClaw **唯一**的版本变更记录。
 
+## [0.93.6] - 2026-12-24
+
+**全面审计修复：流式超时与取消失活 / webhook 原始字节验签 / 输出 PII 明文 / 未分类工具策略绕过 / HITL 超时审批循环 / 技能安装审批短路**
+
+### 根因
+
+本轮 8 路并行分域审计逐条读全调用链取证，仅修已确认真 bug（P0 6 项、P1 23 项、P2 7 项），疑似与设计取舍不擅改。核心根因分族：
+
+- **流式请求超时/取消失活**：`nativeFetch(streamBody:true)` 在响应头到达即 resolve，`callLLMOnce` 随即清理 timeout 与外部 abort 监听；`parseStreamingResponse` 消费 body 时已无任何中断机制，provider 200 后挂起或用户 abortSession 会让 `reader.read()` 永久 pending、`isSessionBusy` 永久 true。
+- **webhook 原始字节缺失**：`express.json()` 未设 `verify`，全仓无人写入 `req.rawBody`；Feishu/Slack/WhatsApp 退回 `JSON.stringify(req.body)` 验签，合法签名因空白/键序/转义差异被静默丢弃，WeChat XML 退回 `"[object Object]"` 全丢。
+- **安全护栏单侧漏接**：输出层只调 `sanitizeOutputLeaks` 未调 `sanitizePII`，命中 `output-pii-*` 却把明文返回用户；`ToolPolicyManager` allowlist 分支缺 denylist 已有的未分类工具 `category===null` fail-closed 守卫；`timeoutAction:"allow"` 对非阻塞 HITL 只改状态不补发一次性信任规则，模型重试形成无限审批循环；技能安装 4a/4b 产生 pending 后不短路，未经批准继续执行 4c build 脚本。
+- **压缩与状态回报失真**：反膨胀守卫拒绝提交前已发 `before_compaction` hook / 长期记忆 / COMPACTED 事件；`compactConversationHistory` 返回 void 使 `maybeIdleCompact` 无条件记 compaction 并虚报完成；`/compact` 仅写内存摘要链不替换历史；队列 `markFailed` 漏持久化、copilot-router 四个 mutator 漏失效缓存、ActorSystem 停止集合不放行 respawn。
+- **基础设施与界面可靠性**：Singularity available 恒真、Playwright login SSRF 校验晚于建标签页、code-kernel 显式 reset 跳过 teardown、logger 不脱敏 message、NSSM 安装丢弃退出码、Python 异步流无 StringDecoder、CLI restart 忽略自定义端口/update `--json` 输出污染、`ApprovalCenterPage` 不检查 `res.ok`、i18n 缺 6 个无 fallback key。
+
+### 改动
+
+- **P0**：`llm-caller.ts` 超时与外部 abort 监听延至 `doCall` 结束统一清理；`gateway-server.ts` 挂 `express.json({verify})` + `express.text` 捕获原始字节，`protocol-adapter.ts` 与 Slack/WhatsApp 验签改为 rawBody fail-closed；`guardrails.ts` 输出层串联 `sanitizePII`；`tool-policy-manager.ts` allowlist 补未分类工具 fail-closed；`human-approval.ts` 超时自动放行补发 5 分钟一次性信任规则；`skill-manager.ts` 四个 pending 节点短路 + 全量 pending 传播 + 共用 `writeSkillOrigin`。
+- **P1**：压缩副作用后置到 commit 成功之后且返回布尔提交结果；`copilot-router` 四个 mutator 失效缓存；`actor-system.spawn` 清理停止集合；`agent-model-executor.clearChatHistory` 不动在途 controller 并接线 `/compact` 真实压缩；`queue-manager.markFailed` 持久化；`/learn 最近` 用真实 sessionId；`error-classifier` 移除裸 401/403 模式；infrastructure 6 项与 server tools/CLI 3 项、`ApprovalCenterPage` 全量 `res.ok` + `Array.isArray` + `apiErrorFromResponse`；`Semaphore` 缩容超发 permit 回收。
+- **P2**：补 6 个无 fallback 双语词条，`App.tsx` 登录错误提示，`WebChatPage` 定时器追踪与 StrictMode 副作用外移，`bookMissed` 按 `capped` 标注，recall-budget 补 `truncatedCount`。
+
+### 验证
+
+- `pnpm build → pnpm typecheck → pnpm test` 全绿；改动文件 `npx eslint` 0 errors（余下 warnings 均为既有）。
+- 新增回归测试：`audit-20261223-regressions.test.ts`（S1 流式 body 挂起超时/外部 abort 2 例、S3 PII 脱敏、S4 fail-closed 2 例、S5 超时信任规则）、`session-persistence-r15.test.ts` F1/F2 反膨胀拒绝与正常提交 2 例；更新 `session-persistence-r11.test.ts` 提交返回值断言。
+- 探针实测：i18n zh/en 2708/2708 key 奇偶一致、0 无 fallback 缺失；`Semaphore` 3→1 缩容超发 permit 回收；S1 挂起 server 200ms 超时归 `timeout`（retryable）而非 `abort`。完整取证台账见 `scratch-audit-20261223-round2.md`。
+
 ## [0.93.5] - 2026-12-22
 
 **全面审计修复：沙箱跨 realm 逃逸 / 未授权配置篡改与 webhook 阻断 / 审批信任升级 / 异步日志滚动 / DST 时区口径**
