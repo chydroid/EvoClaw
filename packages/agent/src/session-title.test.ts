@@ -108,3 +108,17 @@ describe("TitleSource 类型完整性", () => {
     expect(srcs.length).toBe(3);
   });
 });
+
+describe("路径前缀剥离后的悬空方位词清理（v45 侧边栏实证）", () => {
+  it("「在 <绝对路径> 下创建…」不留「在 下…」", () => {
+    const t = deriveTitle("在 /home/chy/EvoClaw/data/workspace/v45-s2/ 下创建 counter.py，实现 Counter 类");
+    expect(t).toBeTruthy();
+    expect(t).not.toContain("在 下");
+    expect(t).toContain("创建");
+  });
+  it("「目录 <path>/ 下已有…」剥路径后不留「目录 下」", () => {
+    const t = deriveTitle("目录 /home/chy/EvoClaw/data/workspace/v45-s1/ 下已有 data.json，请统计");
+    expect(t).toBeTruthy();
+    expect(t).not.toMatch(/^(?:目录|在|从)\s+(?:下|里|中)/);
+  });
+});

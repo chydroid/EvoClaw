@@ -93,14 +93,20 @@ export function isTitleableUserMessage(message: string): boolean {
   return stripControlWrappers(trimmed).trim().length > 0;
 }
 
-/** 剥掉背景从句（「在…里有一个…文件」）与路径/URL 噪声；行为前缀保留。 */
+/** 剥掉背景从句（「在…里有一个…文件」「在 <路径> 下」）与路径/URL 噪声；行为前缀保留。 */
 function cleanTitleLine(line: string): string {
   return line
     .replace(
       /^(?:在|从).{0,80}?(?:里|中|下)(?:有一个|有份|有|的)[^，。；：,;:]{0,60}?(?:文件|目录|文件夹)/u,
       "",
     )
+    // ★ 2026-12-24 压测实证：「在 /abs/dir/ 下创建 X」先剥路径会留下「在 下创建 X」，
+    //   会话列表显示成「在 下创建…」的残句。路径连同紧邻方位词一起作为背景状语去掉。
+    .replace(/^(?:在|从|于)\s*(?:\/|[A-Za-z]:[\\/])[^\s"'，。；！？、]*\s*(?:下|里|中|内)\s*/u, "")
     .replace(PATH_NOISE_RE, " ")
+    // 路径被剥后残留的「在 下 / 目录 下」悬空方位结构：仅去掉 1~4 字内的空壳前缀，
+    // 不误伤其它正文（如「请在 下」不会出现；「在下工程师」因紧邻非方位词也不会命中）。
+    .replace(/^(?:在|从|于|目录|文件夹)\s+(?:下|里|中)\s*/u, "")
     .replace(/^(?:因为|由于|刚才|现在|目前|最近|之前)[，,]?/u, "")
     .replace(/\s+/g, " ")
     .trim();

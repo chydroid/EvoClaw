@@ -878,6 +878,10 @@ export async function retryAllDeadLetters(
 
 export class ProtocolAdapter {
   private savedLLMProviders: Record<string, unknown>[] | null = null;
+  // 会话级 HTTP 请求代次：每发起一次 /api/chat 自增，旧连接的 res.close 事件（浏览器
+  // 关页、Stop 按钮先 abort SSE 再发 cancel）只作用于「发起该请求的代次」。若会话已有更新
+  // 的代次，旧 close 不再把新 turn 误转后台 durable 续跑。
+  private chatRequestEpoch = new Map<string, number>();
   private savedImageGenProviders: Record<string, unknown>[] | null = null;
   private savedVideoGenProviders: Record<string, unknown>[] | null = null;
   private savedChannels: Record<string, unknown>[] | null = null;
@@ -3537,6 +3541,8 @@ export class ProtocolAdapter {
         }
 
         const resolvedSessionId = sessionId;
+        const myChatEpoch = (this.chatRequestEpoch.get(resolvedSessionId) ?? 0) + 1;
+        this.chatRequestEpoch.set(resolvedSessionId, myChatEpoch);
         // ★ R27（D1 治本）：消息边界回投后台结果 + ALS 会话包裹。
         // 取走/格式收口到 drainChatInput（→ @evoclaw/agent drainPendingResults，
         // server 侧同实现，F1 反双份表）；withSession 使 delegate spawn 的
@@ -3613,6 +3619,8 @@ export class ProtocolAdapter {
             // Node.js 16+: req.on("close") 在请求体消费完即触发，会误判客户端断开。
             // 改用 res.on("close") + writableEnded 判断：仅当响应未写完时才算断开。
             if (res.writableEnded) return;
+            // 只影响本请求所属代次：新消息已接管会话时，旧连接的 close 不再取消新 turn。
+            if ((this.chatRequestEpoch.get(resolvedSessionId) ?? myChatEpoch) !== myChatEpoch) return;
             clientDisconnected = true;
             // 浏览器关闭：把在飞任务存检查点并转入后台续跑，而不是丢弃
             if (agentExecutor?.requestDurablePause) {
@@ -3737,6 +3745,7 @@ export class ProtocolAdapter {
           // Node.js 16+: req.on("close") 在请求体消费完即触发，会误判客户端断开。
           // 改用 res.on("close") + writableEnded 判断：仅当响应未写完时才算断开。
           if (res.writableEnded) return;
+          if ((this.chatRequestEpoch.get(resolvedSessionId) ?? myChatEpoch) !== myChatEpoch) return;
           clientDisconnected = true;
           if (agentExecutor?.requestDurablePause) {
             try { agentExecutor.requestDurablePause(resolvedSessionId); } catch { /* best-effort */ }
@@ -3868,12 +3877,21 @@ export class ProtocolAdapter {
         res.status(400).json({ error: "sessionId is required" });
         return;
       }
-      const agentExecutor = this.registry.resolveService<{ abortSession?(sessionId: string): boolean }>("agentModelExecutor");
+      const agentExecutor = this.registry.resolveService<{
+        abortSession?(sessionId: string): boolean;
+        cancelSessionByUser?(sessionId: string): boolean;
+      }>("agentModelExecutor");
       if (!agentExecutor?.abortSession) {
         res.status(501).json({ error: "Cancellation not supported by this agent executor" });
         return;
       }
-      const aborted = agentExecutor.abortSession(sessionId);
+      // 显式取消：作废会话当前 HTTP 代次，确保旧连接的 close 事件不再触发 durable 暂停。
+      this.chatRequestEpoch.set(sessionId, (this.chatRequestEpoch.get(sessionId) ?? 0) + 1);
+      // 显式取消走 cancelSessionByUser（清除暂停标志、阻止后台 durable 续跑）；
+      // 旧实现回退 abortSession。用户点 Stop 与浏览器关闭（断连 durable 续跑）语义必须区分。
+      const aborted = agentExecutor.cancelSessionByUser
+        ? agentExecutor.cancelSessionByUser(sessionId)
+        : agentExecutor.abortSession(sessionId);
       res.json({ aborted, sessionId });
     });
 

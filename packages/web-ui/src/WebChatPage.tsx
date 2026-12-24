@@ -977,20 +977,24 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
 
   const handleStop = useCallback(() => {
     userAbortedRef.current = true;
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-      abortControllerRef.current = null;
-    }
-    // 通知后端取消正在执行的任务，避免服务端继续跑完
+    // 通知后端取消正在执行的任务，避免服务端继续跑完。
+    // ★ 2026-12-24 压测实证：原先先 abort SSE 再发 cancel，服务端 res.close 处理器
+    //   会先把断连解释成「浏览器关闭→后台 durable 续跑」，导致任务点停止后仍在后台跑完。
+    //   先发出显式取消请求（keepalive 确保页面卸载/流关闭时也送达），再断开本地流。
     const sid = effectiveSessionIdRef.current;
     if (sid) {
       fetch("/api/chat/cancel", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sessionId: sid }),
+        keepalive: true,
       }).catch(() => {
         // 后端取消失败不阻断前端中断流程
       });
+    }
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
     }
     setIsStreaming(false);
     isStreamingRef.current = false;

@@ -48,6 +48,59 @@ const FILE_TOKEN_RE = new RegExp(
 const DELIVERY_SIGNAL_RE =
   /交付|产出|交付物|必交|生成|创建|写入|导出|输出文件|落盘|deliverables?|artifacts?|create|generate|write|produce|export/i;
 
+/**
+ * 写类动词**紧邻一个路径 token**（`写 /dir/result.json`、`输出 report.md`、`保存到 out.json`）。
+ *
+ * ★ 2026-12-24（v44 T6 实证，假完成态根因）：任务书最常见的交付句式是
+ *   「写 <路径>：{…}」——裸 `写` 不在 DELIVERY_SIGNAL_RE / DELIVERY_TOKEN_RE 的
+ *   词表里（那里只有 `写入`），于是整条契约检查被**信号门短路跳过**：模型把
+ *   查询结果打印到聊天里、result.json 从未落盘，回合收尾照样盖「✅ 已完成」，
+ *   存在性核验根本没跑（2/2 确定性复现）。
+ *
+ * 为什么裸 `写` 不能直接进词表：「参考 x.js 的写法」「写作风格」里的 `写法`/`写作`
+ * 也含 `写`，会把输入文件误当交付物（v29 T3 同族的假「未完成」续跑）。
+ * 治本：只认「写类动词 + 紧邻路径 token」这一**结构**——`写法` 后面跟的是
+ * 汉字不是路径，天然不命中；`写 result.json` 才命中。动词后允许 入/到/至/进/
+ * 为/成 等补语与空白/引号/反引号。
+ */
+const WRITE_ADJACENT_PATH_RE = new RegExp(
+  `(?:写|输出|保存|存盘|导出|生成|创建|构建|deliver|create|generate|write|save|output|produce|export)` +
+    `(?:入|到|至|进|为|成)?[\\s\`"']*[/\\\\]?(?:[\\w.\\-]+[\\\\/])*[\\w.\\-]+\\.(?:${EXT_ALT})` +
+    // 尾边界：与 FILE_TOKEN_RE 同口径，防止 `json` 被 `js` 前缀截断成 `result.js`。
+    `(?=$|[\\s\`"'(（()）、,，:：；;。.!?|】])`,
+  "gi",
+);
+
+/** 交付意图判据（信号门）：词表命中 **或** 写类动词紧邻路径。
+ *  注：WRITE_ADJACENT_PATH_RE 带 `g` 标志（供 extractWriteAdjacentPaths 循环），
+ *  直接 .test() 会推进 lastIndex 致二次调用假阴性——这里每次重置。 */
+function hasDeliveryIntent(text: string): boolean {
+  if (DELIVERY_SIGNAL_RE.test(text)) return true;
+  WRITE_ADJACENT_PATH_RE.lastIndex = 0;
+  return WRITE_ADJACENT_PATH_RE.test(text);
+}
+
+/**
+ * 抽出「写类动词紧邻」的**具体路径**（basename + 相对尾段），用于在信号门
+ * **仅由写邻接开启**时，把交付物收窄到这些路径——否则绝对路径输入
+ * （`data.json`/`queries.json` 以绝对路径出现）会被既有的「绝对 token 即交付物」
+ * 规则误登记为必交产物，语义错误且可能污染完成 footer。
+ */
+function extractWriteAdjacentPaths(text: string): string[] {
+  const out: string[] = [];
+  WRITE_ADJACENT_PATH_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = WRITE_ADJACENT_PATH_RE.exec(text)) !== null) {
+    // m[0] 形如「写 /dir/a/b.json」——取末段路径（去掉动词前缀与空白/引号）
+    const tail = m[0].replace(
+      /^(?:写|输出|保存|存盘|导出|生成|创建|构建|deliver|create|generate|write|save|output|produce|export)(?:入|到|至|进|为|成)?[\s`"']*/i,
+      "",
+    );
+    if (tail) out.push(tail);
+  }
+  return out;
+}
+
 /** 第一个绝对目录（POSIX 或 Windows 盘符） */
 const ABS_DIR_RE = /(?:^|[\s`"'（(])((?:\/|[A-Za-z]:[\\/])[\w.\\/-]*[\\/])/g;
 
@@ -144,6 +197,31 @@ const NON_DELIVERABLE_BARE = new Set([
 const CLAUSE_BOUNDARY_RE = /[。；;，,\n]/;
 
 /**
+ * 读入类动词（直接管辖 token 的形态）。
+ *
+ * ★ 2026-12-24（v45 P3 实证）：任务原文「请读取 `<路径>/missing_data.csv` 并统计
+ *   行数写入 `<路径>/count.json`」——`missing_data.csv` 是**用户指定的输入**，
+ *   且用户明说「源文件不存在就不要编造」。旧逻辑只要信号门（`写入`）开启，就把
+ *   全部绝对路径 token 登记为必交产物 → 输入文件被当成「必须创建」的交付物 →
+ *   收尾续跑指令要求模型「立即用 file_write 真正创建」它 → 模型凭空造出一份
+ *   假 CSV 再统计 → 用户看到的「缺失就停」被彻底违反（3 次续跑，2.4 万 token）。
+ *
+ *   判据只认「读入动词**紧贴** token」这一结构（`读取 X`/`载入 X`/`打开 X`）：
+ *   前面还隔着别的词（`实现 INI 子集解析器 parser.py`）就不算——`解析` 后跟
+ *   `器` 天然不命中，避免把交付物误判为输入。词表只收**纯读入**动词；`统计`/
+ *   `校验`/`解析` 这类可能是「对产物做验收」的动词一律不收（宁可多核验）。
+ */
+const READ_GOVERNOR_RE =
+  /(?:读取该|读取源|读取|读入|载入|加载|打开|导入)\s*[:：]?\s*[`"'（(]?$/;
+
+/** token 是否被读入类动词直接管辖（= 用户给的输入，不是必交产物） */
+function isReadGovernedToken(text: string, index: number): boolean {
+  let start = index;
+  while (start > 0 && !CLAUSE_BOUNDARY_RE.test(text[start - 1])) start--;
+  return READ_GOVERNOR_RE.test(text.slice(start, index));
+}
+
+/**
  * 逐字符判定句子边界（`。`/`；`/`;`/换行/`!`/英文句点+空白）。
  * 不能用正则 `test(单字符)`——英文句点规则带 `(?=\s)` 前瞻，只测一个字符
  * 时永远不成立。这里显式看后一个字符。
@@ -168,7 +246,10 @@ function clauseHasDeliveryIntent(text: string, index: number): boolean {
   while (start > 0 && !CLAUSE_BOUNDARY_RE.test(text[start - 1])) start--;
   let end = index;
   while (end < text.length && !CLAUSE_BOUNDARY_RE.test(text[end])) end++;
-  return DELIVERY_TOKEN_RE.test(text.slice(start, end));
+  const clause = text.slice(start, end);
+  // 词表命中，或「写类动词紧邻路径」结构命中（裸名 `result.json` 在
+  // 「写 result.json」子句里应计入，见 WRITE_ADJACENT_PATH_RE 注释）。
+  return DELIVERY_TOKEN_RE.test(clause) || hasDeliveryIntent(clause);
 }
 
 /**
@@ -388,7 +469,15 @@ export function extractRequiredDeliverables(
   workspacePath: string,
 ): DeliverableSpec[] {
   const text = userMessage || "";
-  if (!text || !DELIVERY_SIGNAL_RE.test(text)) return [];
+  if (!text || !hasDeliveryIntent(text)) return [];
+
+  // 信号门是否**仅由写邻接**开启（词表未命中）。若是，交付物收窄到写邻接路径，
+  // 避免把以绝对路径出现的输入文件（data.json/queries.json）误登记为必交产物。
+  const wordListSignal = DELIVERY_SIGNAL_RE.test(text);
+  const writeAdjacentPaths = wordListSignal ? [] : extractWriteAdjacentPaths(text);
+  const writeAdjacentBasenames = new Set(
+    writeAdjacentPaths.map((p) => p.split(/[\\/]/).pop()!.toLowerCase()),
+  );
 
   // 目标目录（唯一实现见 resolveTaskDirFromText）。
   // ★ 2026-11-23 v29 实证（T3）：任务写「在 data/workspace/v29-t3/ 实现…」——
@@ -462,9 +551,17 @@ export function extractRequiredDeliverables(
       key: abs.toLowerCase(),
     };
     allOccurrences.push(occurrence);
+    // ★ 2026-12-24（v45 P3 实证）：读入类动词直接管辖的 token 是**用户给的输入**
+    //   （「请读取 <csv> 并统计…写入 <json>」）——不得登记为必交产物，否则收尾
+    //   续跑指令会要求模型「真正创建」一个用户明说不存在的输入文件。
+    if (isReadGovernedToken(text, tokenIndex)) continue;
     if (isBare) {
       if (NON_DELIVERABLE_BARE.has(raw.toLowerCase())) continue;
       if (!clauseHasDeliveryIntent(text, tokenIndex)) continue;
+    } else if (!wordListSignal && !writeAdjacentBasenames.has(path.basename(raw).toLowerCase())) {
+      // 信号门仅由写邻接开启时，绝对/带路径的**非写邻接** token（典型：以绝对
+      // 路径出现的输入文件）不是交付物，跳过——否则会把输入误登记为必交产物。
+      continue;
     }
     occurrences.push(occurrence);
     if (FIXTURE_PATH_RE.test(raw)) fixtureBasenames.add(path.basename(raw).toLowerCase());

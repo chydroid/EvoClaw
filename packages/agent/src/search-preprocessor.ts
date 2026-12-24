@@ -152,8 +152,25 @@ export async function preprocessSearch(
   //   的错误指令；T2 还因此把 4000 字符消息额度耗在网页预热上。
   //   显式的联网请求词优先——只有「搜索/最新/调研/推荐/评测」等真实
   //   检索意图才放行；「对比/比较/分析」属于工程/算法常用词，不算。
-  const explicitWebIntent = /(?:搜索|搜一下|查一下|最新|调研|推荐|评测|选型|哪家|哪个好|给我找)/i.test(userMessage);
-  const isLocalEngineeringTask = /(?:零依赖|仅(?:使用)?标准库|冻结夹具|禁止修改夹具|CommonJS 导出|导出\s*\{)/.test(userMessage);
+  // ★ 2026-12-24（v45 压测实证）：否定语境不算检索意图——用户写
+  //   「不需要反复全盘搜索 / 不要搜索 / 别联网」时，旧正则仍命中「搜索」，
+  //   把本地文件任务误判成资讯检索，向 user 消息注入「请基于以下搜索结果中的
+  //   真实数据来整理并分析后回复用户」+ 3.5KB 无关网页（本地任务的用户消息
+  //   被撑到 4040 字符触发截断，模型随后去「找数据」而编造了输入文件）。
+  //   先把「不/别/勿/无需/禁止…搜索」一类否定片段剥掉再判意图。
+  const intentText = userMessage.replace(
+    /(?:不需要|无需|不用|不要|不必|请勿|禁止|切勿|避免|别)\s*(?:再|去|进行|做)?\s*[^。；;，,\n]{0,12}?搜索/g,
+    "",
+  );
+  const explicitWebIntent = /(?:搜索|搜一下|查一下|最新|调研|推荐|评测|选型|哪家|哪个好|给我找)/i.test(intentText);
+  // ★ 2026-12-24（v45 P3 实证）：本地文件/工程交付任务不需要联网。旧判据只认
+  //   「零依赖/冻结夹具」等少数措辞，「读取 <绝对路径> 统计行数写入 <json>」
+  //   一类本地 IO 任务漏网 → 联网预热 + 搜索结果指令。扩为「含绝对路径 +
+  //   本地处理动词（读取/统计/写入/解析/合并…）」或「本地工程关键词」。
+  const isLocalEngineeringTask =
+    /(?:零依赖|仅(?:使用)?标准库|冻结夹具|禁止修改夹具|CommonJS 导出|导出\s*\{)/.test(userMessage) ||
+    (/(?:^|\s)\/[^\s，。；]{2,}|[A-Za-z]:\\/.test(userMessage) &&
+      /(?:读取|读取该|统计|写入|写到|生成|解析|合并|排序|去重|校验|计算|遍历|清洗|转换)/.test(userMessage));
   if (isLocalEngineeringTask && !explicitWebIntent) {
     process.stdout.write(`[SearchPreprocessor] Local engineering task detected — skipping search pre-processing\n`);
     return { newsContext, searchReason, shouldSearch };
@@ -195,6 +212,8 @@ export async function preprocessSearch(
     const isEntityInfoQuery = /(?:情况|信息|动态|新闻|进展|发布|新品|产品|公告|财报|动向|近况|现状|趋势|发展)/i.test(userMessage);
     const isModelOrProductQuery = /(?:模型|大模型|LLM|GPT|Claude|Gemini|Qwen|DeepSeek|Llama|Mistral|MiMo|GLM|文心|通义|千问|豆包|Kimi|MiniMax|百川|Yi|零一|商汤|讯飞|智谱|小米|华为|百度|阿里|腾讯|字节|OpenAI|Anthropic|Google|Meta|Microsoft|NVIDIA|苹果|三星|比亚迪|蔚来|理想|小鹏|大疆|OPPO|vivo|荣耀|中兴)/i.test(userMessage);
     shouldSearch = isNewsQuery || isSearchIntent || (isEvaluationQuery && isModelOrProductQuery) || (isEntityInfoQuery && isModelOrProductQuery);
+    // 本地任务即使命中关键词也不注入联网结果（最终守门：只认显式联网意图）
+    if (shouldSearch && isLocalEngineeringTask && !explicitWebIntent) shouldSearch = false;
     searchReason = shouldSearch
       ? (isSearchIntent
             ? "搜索意图检测触发"

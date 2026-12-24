@@ -35,6 +35,8 @@ export interface FailedTool {
   error: string;
   /** 失败调用的目标路径（若有）——用于跨工具「换条路成功」时清除陈旧失败 */
   target?: string;
+  /** shell_exec / bash 的实际命令串（用于精确区分只读失败与写入失败） */
+  command?: string;
 }
 
 /**
@@ -156,7 +158,7 @@ export function buildUserFacingCorrection(v: ReconcileResult): string {
  * 归为「实质」的：写文件/补丁、shell 写入与验证命令、交付物生成（email/TTS/调度）、
  * 以及无法归类的工具异常——这些失败可能让「已完成」失真。
  */
-export function isMaterialToolFailure(name: string, error: string): boolean {
+export function isMaterialToolFailure(name: string, error: string, command?: string): boolean {
   // 安全拦截：工具层主动拒绝且给了替代路径，不等于交付失败。
   if (/工具安全拦截|\bpkill -f\b|安全替代写法|检测到 .*pattern 的字面/.test(error)) return false;
   // 只读工具：失败只是「没查到/读不到」，不改变任何已交付状态。
@@ -166,8 +168,10 @@ export function isMaterialToolFailure(name: string, error: string): boolean {
     "todo_list", "skill_manage", "memory", "session_manage",
   ]);
   if (READ_ONLY_TOOLS.has(name)) return false;
-  // 探索型 shell 命令（只读，失败即「没找到」）——按命令首词判断。
-  if (name === "shell_exec" || name === "bash" || name === "execute_code") {
+  // 探索型 shell 命令（只读，失败即「没找到」）——优先按真实命令串判定，
+  // 因为 error 文本常以 `===done===` 分隔符或「命令执行超时」开头，匹配首词不可靠。
+  if (name === "shell_exec" || name === "bash") {
+    if (command && isReadOnlyShellCommand(command)) return false;
     const first = (error.match(/^\s*(?:command|cmd)\s*[:：]?\s*([a-zA-Z_-]+)/i) || [])[1]
       || (error.match(/^\s*([a-zA-Z_-]+)\s/)?.[1] ?? "");
     if (/^(?:find|ps|pgrep|grep|rg|ls|cat|head|tail|which|whereis|file|echo|printf|pwd|env|whoami|id)\b/.test(first)) {
@@ -176,6 +180,117 @@ export function isMaterialToolFailure(name: string, error: string): boolean {
   }
   // 写类/交付类工具或未识别的异常 → 视为实质失败，保持原有严格语义。
   return true;
+}
+
+/**
+ * 把命令拆成子命令段（按 ; && || | 与换行切分），去掉 stderr/stdout 重定向到
+ * /dev/null 或文件描述符复制的部分（如 `2>/dev/null`、`2>&1`），返回去噪后的段。
+ */
+function splitShellSegments(cmd: string): string[] {
+  return cmd
+    .split(/&&|\|\||[;|\n]/)
+    .map((seg) =>
+      seg
+        .replace(/"[^"]*"|'[^']*'/g, '"Q"')
+        .replace(/\b\d+>>?&\d+\b/g, " ")
+        .replace(/(?:^|\s)\d?>&\d+/g, " ")
+        .replace(/\d?>\s*\/dev\/null\b/g, " ")
+        .trim(),
+    )
+    .filter(Boolean);
+}
+
+const SHELL_WRITE_SEGMENT_RES: readonly RegExp[] = [
+  // 写入真实文件的重定向（> /dev/null 与 2>&1 已在 splitShellSegments 中剥除）
+  /(?:^|\s)\d?>>?\s*[^\s;&|<>]+/,
+  // tee 写入文件
+  /(?:^|\s)tee\s+(?:-a\s+)?[^\s|;&]+/,
+  // sed -i 原地编辑
+  /(?:^|\s)sed\s+(?:[^;&|]*\s)?-i(?:\s|\.[a-zA-Z]+)/,
+  // dd of=... 写盘
+  /(?:^|\s)dd\s+[^;&|]*\bof=[^\s]+/,
+];
+
+/**
+ * shell 命令是否含文件写入（重定向落盘 / tee / sed -i / dd of=）。
+ * 旧正则 `/(?:echo|printf|cat|tee)\s+.*[>]/` 会跨引号匹配到 `2>/dev/null` 的 `>`，
+ * 把 `echo "---"; ls 2>/dev/null` 误判成文件写入（v45 S4 实证）。
+ */
+export function hasShellWriteCommand(command: string): boolean {
+  if (!command) return false;
+  return splitShellSegments(command).some((seg) => SHELL_WRITE_SEGMENT_RES.some((re) => re.test(seg)));
+}
+
+const READ_ONLY_SHELL_VERBS = /^(?:sudo\s+|timeout\s+\d+\s+)*(?:find|ls|dir|cat|grep|rg|egrep|fgrep|head|tail|echo|printf|pwd|ps|pgrep|which|whereis|type|file|env|printenv|whoami|id|uname|du|df|wc|stat|date|tree|realpath|readlink|basename|dirname|sort|uniq)\b/;
+
+/** shell 命令的每个子命令段都是只读探索命令，且没有文件写入重定向。 */
+export function isReadOnlyShellCommand(command: string): boolean {
+  if (!command || hasShellWriteCommand(command)) return false;
+  const segs = splitShellSegments(command);
+  return (
+    segs.length > 0 &&
+    segs.every((seg) => READ_ONLY_SHELL_VERBS.test(seg) && !/(?:^|\s)-(?:delete|exec)\b/.test(seg))
+  );
+}
+
+/**
+ * 本回合的失败是否全部属于「读取用户指定的输入文件却读不到」。
+ *
+ * ★ 2026-12-24（v45 P3 实证）：用户写「如果源文件不存在，绝对不要编造数据…
+ *   直接说明原因并停止」，模型照做（读 file_read ENOENT → 如实回「源文件不存在，
+ *   不编造、直接停止」）。但续跑门只认 `failedTools.length > 0` 与「必交产物
+ *   缺失」→ 连续 3 轮续跑逼它继续，最终模型凭空造出一份假 CSV 再统计。
+ *   用户明确给出的输入不存在，是**合法终点**而非「有活可干」：这类失败必须
+ *   豁免续跑压力，否则「诚实拒做」永远打不过「编造交付」。
+ *
+ * 判据：至少一次失败，且每次失败都是读取类操作，且错误是「不存在/读不到」
+ * 语义（ENOENT / not found / no such file / 不存在 / 找不到 / 未找到）。
+ */
+const MISSING_INPUT_ERROR_RE =
+  /(?:ENOENT|no such file or directory|not found|cannot (?:access|find|open)|does not exist|不存在|找不到|未找到|没有那个文件)/i;
+// execute_code 不入列：它可能含写入，且失败信息里的命令串不可靠（无法锚定到
+// 用户点名的输入），纳入会让豁免过宽。
+const INPUT_READ_TOOLS = new Set(["file_read", "file_list", "code_search", "shell_exec", "bash"]);
+const INPUT_READ_VERBS = /^(?:sudo\s+)?(?:cat|head|tail|less|more|wc|stat|file|ls|find|test|md5sum|sha\d+sum|xxd|od|base64)\b/;
+
+/** 该失败是否在「读取某个输入文件时因文件不存在而失败」 */
+function isMissingInputRead(f: FailedTool): boolean {
+  if (!INPUT_READ_TOOLS.has(f.name)) return false;
+  if (!MISSING_INPUT_ERROR_RE.test(f.error)) return false;
+  if (f.name === "shell_exec" || f.name === "bash") {
+    // shell：命令本身必须是只读读取，且不含写入（写失败不是「输入缺失」）
+    const cmd = f.command ?? "";
+    return isReadOnlyShellCommand(cmd) && INPUT_READ_VERBS.test(cmd.trim().replace(/^\s*(?:\d?>\S*\s*)?/, ""));
+  }
+  return true;
+}
+
+/** 从失败信息/命令串里取被读路径（error 里的引号路径，或命令最后一个参数） */
+function failedReadTarget(f: FailedTool): string {
+  const quoted = f.error.match(/['"`]([^'"`\n]+)['"`]/)?.[1];
+  if (quoted) return quoted;
+  const cmd = (f.command ?? "").trim();
+  const args = cmd.split(/\s+/).filter((a) => !a.startsWith("-"));
+  return args[args.length - 1] ?? "";
+}
+
+/**
+ * 回合是否因「用户指定的输入不存在」而合法终止。
+ * 用于给自动续跑门一次豁免：不要再把「缺输入」当「有活可干」逼模型编造。
+ *
+ * @param taskText 用户原始任务文本。提供时要求失败路径确实出现在任务文本里
+ *   （= 用户点名要读的输入）；不提供则退化为结构判定（宁严勿宽）。
+ */
+export function blockedOnMissingInput(failedTools: FailedTool[], taskText?: string): boolean {
+  if (failedTools.length === 0) return false;
+  if (!failedTools.every((f) => isMissingInputRead(f))) return false;
+  if (!taskText) return true;
+  // 锚定：至少一个失败目标文件名在任务文本里出现过（用户点名要读的文件）。
+  // 只按 basename 比对——任务里常用相对/绝对两种写法指同一文件。
+  return failedTools.some((f) => {
+    const base = (failedReadTarget(f).split(/[\\/]/).pop() ?? "").toLowerCase();
+    return base.length >= 3 && taskText.toLowerCase().includes(base);
+  });
 }
 
 /**
@@ -492,7 +607,7 @@ export function reconcileCompletionTruthfulness(input: ReconcileInput): Reconcil
   // （外层 success 仍为 true，模型误读为成功），随后回复「✅ 添加邮箱完成」。
   // ★ 2026-12-17：只有**实质失败**才推翻完成声明。安全拦截/只读探索失败
   //   不改变交付状态，模型随后用替代路径成功完成时应保持「已完成」。
-  const materialFailures = failedTools.filter((f) => isMaterialToolFailure(f.name, f.error));
+  const materialFailures = failedTools.filter((f) => isMaterialToolFailure(f.name, f.error, f.command));
   if (materialFailures.length > 0) {
     const list = materialFailures.map((f) => `- \`${f.name}\`：${f.error}`).join("\n");
     const notice =

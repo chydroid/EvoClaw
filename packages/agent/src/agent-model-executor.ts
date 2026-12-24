@@ -445,7 +445,17 @@ export class AgentModelExecutor {
    * 看门狗（或浏览器关闭）设置它，主循环在下一轮边界停下后，chat() 据此转入后台续跑，
    * 而不是以失败告终。
    */
-  private durablePauseRequested = new Map<string, boolean>();
+  // 值记录「暂停意图归属的 turn 令牌」（每个 chat() 调用一个唯一 token）。
+  // ★ 2026-12-24 压测实证（Stop 按钮/断连竞态）：原先只存 boolean，会话键位不带
+  // turn 归属——旧 turn 未收尾时用户发了新消息，新 turn 会把旧 turn 的暂停标志
+  // 误读为自己的，导致刚发的消息立刻「⏳ 转入后台续跑」而前台空转。
+  private durablePauseRequested = new Map<string, object>();
+  // 当前在飞 turn 的令牌 + 已被用户显式取消的 turn 令牌集合。
+  private currentTurnToken = new Map<string, object>();
+  private userCancelledTurns = new Set<object>();
+  // 每会话「用户显式取消」单调计数：turn 开始时采样，turn 结束时若发生变化，
+  // 说明本轮期间收到过显式取消——绝不能再把该轮转入 durable 后台续跑。
+  private userCancelEpoch = new Map<string, number>();
 
   /**
    * 会话 → 当前在飞续跑任务 id 的映射。
@@ -2375,6 +2385,12 @@ export class AgentModelExecutor {
     // 竞速用：软超时触发时 resolve，让 chat() 立即返回 ⏳ checkpoint
     let resolveTimeout: (() => void) | undefined;
     const timeoutPromise = new Promise<void>((resolve) => { resolveTimeout = resolve; });
+    // 本轮 chat 的 turn 令牌：暂停意图只归属发起请求时的在飞 turn（显式取消后不再误伤新 turn）。
+    const turnHandle = {};
+    this.currentTurnToken.set(sessionId, turnHandle);
+    const cancelEpochAtStart = this.userCancelEpoch.get(sessionId) ?? 0;
+    const cancelledByUser = () =>
+      this.userCancelledTurns.has(turnHandle) || (this.userCancelEpoch.get(sessionId) ?? 0) !== cancelEpochAtStart;
 
     const runChat = async () => {
       if (tracing?.isEnabled()) {
@@ -2393,9 +2409,10 @@ export class AgentModelExecutor {
     // 主循环在下一轮边界干净停下，再由下方逻辑转入后台续跑。
     if (effectiveTimeoutMs > 0) {
       timeoutHandle = setTimeout(() => {
-        this.requestDurablePause(sessionId, message, context);
+        this.requestDurablePause(sessionId, message, context, turnHandle);
         resolveTimeout?.();
       }, effectiveTimeoutMs);
+      // turnHandle 在 runChat 开始前已创建；闭包在计时器触发时才执行，时序安全。
       timeoutHandle?.unref?.();
     }
 
@@ -2436,14 +2453,19 @@ export class AgentModelExecutor {
 
       if (raceResult.type === 'timeout') {
         this.durablePauseRequested.delete(sessionId);
+        if (cancelledByUser()) {
+          return this.buildEarlyResult(sessionId, "⏹ 已取消当前任务。", channel);
+        }
         return this.enterDurablePause(sessionId, message, context, null, wrappedOnProgress, startTime, channel, peerId);
       }
 
       const result = raceResult.value;
       if (timeoutHandle) clearTimeout(timeoutHandle);
-      // 若本次运行期间被请求暂停（软超时 / 浏览器关闭），转入后台续跑而不是失败
-      if (this.durablePauseRequested.get(sessionId) && !isResumeCall) {
+      // 若本次运行期间被请求暂停（软超时 / 浏览器关闭），转入后台续跑而不是失败。
+      // 仅当暂停标志属于本 turn 的 turnHandle 且期间未发生用户显式取消时才消费。
+      if (this.durablePauseRequested.get(sessionId) === turnHandle && !isResumeCall) {
         this.durablePauseRequested.delete(sessionId);
+        if (cancelledByUser()) return result;
         const pauseResult = this.enterDurablePause(sessionId, message, context, result, wrappedOnProgress, startTime, channel, peerId);
         return pauseResult;
       }
@@ -2453,14 +2475,23 @@ export class AgentModelExecutor {
       //   memory/observability 失败），此前异常直接传播到 protocol adapter，
       //   durablePauseRequested 的 ⏳ checkpoint 回复被跳过。此处兜底：
       //   若暂停意图已标记，仍返回 ⏳ checkpoint 回复。
-      if (this.durablePauseRequested.get(sessionId) && !isResumeCall) {
+      if (this.durablePauseRequested.get(sessionId) === turnHandle && !isResumeCall) {
         this.durablePauseRequested.delete(sessionId);
+        if (cancelledByUser()) throw err;
         return this.enterDurablePause(sessionId, message, context, null, wrappedOnProgress, startTime, channel, peerId);
       }
       throw err;
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle);
       liveness.stop(sessionId);
+      if (this.currentTurnToken.get(sessionId) === turnHandle) {
+        this.currentTurnToken.delete(sessionId);
+      }
+      // 本 turn 结束时清理只属于它的暂停标志（若已消费则 delete 为无操作）
+      if (this.durablePauseRequested.get(sessionId) === turnHandle) {
+        this.durablePauseRequested.delete(sessionId);
+      }
+      this.userCancelledTurns.delete(turnHandle);
     }
   }
 
@@ -5115,9 +5146,21 @@ export class AgentModelExecutor {
    * Returns true if a controller was found and aborted.
    */
   abortSession(sessionId: string): boolean {
+    return this.abortSessionInternal(sessionId, false);
+  }
+
+  private abortSessionInternal(sessionId: string, byUser: boolean): boolean {
+    if (byUser) {
+      // 标记当前 turn 被用户显式取消，并清掉其残留暂停意图（晚到的断连 pause 也不再续跑）。
+      const tok = this.currentTurnToken.get(sessionId);
+      if (tok) {
+        this.userCancelledTurns.add(tok);
+        this.durablePauseRequested.delete(sessionId);
+      }
+    }
     const controller = this.sessionAbortControllers.get(sessionId);
     if (!controller) return false;
-    controller.abort(new Error(`Session ${sessionId} aborted by user`));
+    controller.abort(new Error(byUser ? `Session ${sessionId} cancelled by user` : `Session ${sessionId} aborted`));
     this.sessionAbortControllers.delete(sessionId);
     asyncLog(`[AgentModelExecutor] Abort signal fired for session "${sessionId}"\n`);
     return true;
@@ -5228,9 +5271,27 @@ export class AgentModelExecutor {
    * 主循环（llm-caller 的 round 边界）检测到 abort 后会干净停下，
    * chat() 随后据此转入后台续跑 —— 而不是以失败告终。
    */
-  requestDurablePause(sessionId: string, _message?: string, _context?: Record<string, unknown>): void {
-    this.durablePauseRequested.set(sessionId, true);
-    this.abortSession(sessionId);
+  requestDurablePause(sessionId: string, _message?: string, _context?: Record<string, unknown>, turnToken?: object): void {
+    // 归属到发起请求时指定的 turn（软超时传自身 token；断连/看门狗默认取当前在飞 turn）。
+    // 若该 turn 已被用户显式取消（abortSession / Stop 按钮），忽略后到的暂停请求，
+    // 防止「用户点了停止，任务却转后台续跑」。
+    const tok = turnToken ?? this.currentTurnToken.get(sessionId);
+    if (!tok || this.userCancelledTurns.has(tok)) return;
+    this.durablePauseRequested.set(sessionId, tok);
+    this.abortSessionInternal(sessionId, false);
+  }
+
+  /** 用户显式取消：中止在飞 LLM + 清除暂停标志 + 取消后台 durable 续跑，确保「停就是停」。 */
+  cancelSessionByUser(sessionId: string): boolean {
+    this.userCancelEpoch.set(sessionId, (this.userCancelEpoch.get(sessionId) ?? 0) + 1);
+    const aborted = this.abortSessionInternal(sessionId, true);
+    const prevId = this.activeTaskBySession.get(sessionId);
+    if (prevId) {
+      // 显式取消 = 用户不想再继续这条后台任务：置 cancelled（complete/pause 均无法把它改回）
+      this.durableRunner.cancel(prevId);
+      this.activeTaskBySession.delete(sessionId);
+    }
+    return aborted;
   }
 
   /**

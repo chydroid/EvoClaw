@@ -14,6 +14,7 @@
  */
 
 import { describe, it, expect } from "vitest";
+import { ACCEPTANCE_FOOTER_MARKER } from "../src/acceptance-notice";
 import {
   detectSilentStop,
   enforceCompletionStatus,
@@ -164,7 +165,7 @@ describe("enforceCompletionStatus", () => {
     const verdict = enforceCompletionStatus(reply, makeToolStats({ successful: 5 }));
     expect(verdict.appended).toBe(true);
     expect(verdict.statusBlock).toContain("任务状态");
-    expect(verdict.statusBlock).toContain("5 次成功调用");
+    expect(verdict.statusBlock).toContain("本轮成功工具调用共 5 次");
   });
 
   it("不追加：回复已包含完成状态标记", () => {
@@ -261,7 +262,7 @@ describe("enforceCompletionStatus", () => {
     const verdict = enforceCompletionStatus(reply, makeToolStats({ successful: 10 }));
     expect(verdict.appended).toBe(true);
     expect(verdict.statusBlock).toContain("✅ 已完成");
-    expect(verdict.statusBlock).toContain("10 次成功调用");
+    expect(verdict.statusBlock).toContain("本轮成功工具调用共 10 次");
   });
 });
 
@@ -852,5 +853,33 @@ describe("runTurnFinalizer — 集成：进度报告 + 完成状态块", () => {
     );
     expect(result.completionStatusAppended).toBe(true);
     expect(result.finalReply).toContain("🔄 进行中");
+  });
+});
+
+describe("enforced status block must not contradict honesty or acceptance footer (v45 S4)", () => {
+  it("模型如实说明无法完成且零文件变更时不宣称已完成", () => {
+    const v = enforceCompletionStatus(
+      "仍然无法完成：目标文件 does_not_exist.log 不存在，因此未写入 hash.txt。",
+      makeToolStats({ successful: 3, failed: 2, materialFailed: 0, createdFiles: [], modifiedFiles: [], failedFileMutations: undefined, shellWriteOpCount: 0 }),
+    );
+    if (v.appended) expect(v.statusBlock).not.toContain("状态：✅ 已完成");
+  });
+  it("含验收未满足 footer 时状态行标为未全部完成", () => {
+    const v = enforceCompletionStatus(
+      `已完成部分内容。\n\n---\n\n**⚠️ ${ACCEPTANCE_FOOTER_MARKER}**：hash.txt 不存在`,
+      makeToolStats({ successful: 6, createdFiles: [], modifiedFiles: [] }),
+    );
+    expect(v.statusBlock).toContain("❌ 未全部完成");
+    expect(v.statusBlock).not.toContain("状态：✅ 已完成");
+  });
+  // ★ 2026-12-24（v45 P3 实证）：模型按用户「不存在就说明并停止」如实回复，
+  //   措辞是「不存在…直接停止」而非「无法完成」——旧判据漏掉 → 块盖 ✅ 已完成。
+  it("如实说明输入不存在并停止（未用「无法完成」措辞）也不宣称已完成", () => {
+    const v = enforceCompletionStatus(
+      "主人，源文件 `/x/input/missing_data.csv` 不存在（ENOENT）。按照您的指示，我不编造数据、不创建 `count.json`，直接停止。",
+      makeToolStats({ successful: 5, failed: 1, materialFailed: 0, createdFiles: [], modifiedFiles: [] }),
+    );
+    expect(v.statusBlock).toContain("❌ 未完成（已说明原因）");
+    expect(v.statusBlock).not.toContain("状态：✅ 已完成");
   });
 });

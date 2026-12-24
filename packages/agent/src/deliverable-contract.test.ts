@@ -225,6 +225,35 @@ describe("extractRequiredDeliverables", () => {
     const specs = extractRequiredDeliverables(msg, "/fallback/ws");
     expect(specs.map((s) => s.path)).toEqual(["/w/task/a.py"]);
   });
+
+  // ★ 2026-12-24（v44 T6 实证，假完成态根因）：「写 <路径>」是最常见的交付句式，
+  //   裸 `写` 不在词表里 → 信号门短路 → 存在性核验不跑 → 模型把结果打印到聊天、
+  //   文件没落盘仍盖「✅ 已完成」。以下用例钉死写邻接开启契约、且收窄到写邻接路径
+  //   （不把以绝对路径出现的输入文件误登记为交付物），同时守住 `写法`/`写作` 误报。
+  it("★ 写类动词紧邻路径开启契约（写/输出/保存 后跟路径 token）", () => {
+    expect(extractRequiredDeliverables("处理完输出 report.md。", "/tmp/ws").map((s) => s.raw))
+      .toEqual(["report.md"]);
+    expect(extractRequiredDeliverables("把结果写 result.json。", "/tmp/ws").map((s) => s.raw))
+      .toEqual(["result.json"]);
+    expect(extractRequiredDeliverables("处理完保存 out.json。", "/tmp/ws").map((s) => s.raw))
+      .toEqual(["out.json"]);
+  });
+
+  it("★ 写邻接开启时只登记写邻接路径，绝对路径输入文件不算交付物（v44 T6）", () => {
+    const ws = "/home/chy/EvoClaw/data/workspace";
+    const msg =
+      "你是数据工程师。" +
+      ws + "/v44-t6/data.json 是 8 条记录；" + ws + "/v44-t6/queries.json 是 5 条查询。" +
+      "写 " + ws + "/v44-t6/result.json：{…}。写脚本实现，不要手算。";
+    const specs = extractRequiredDeliverables(msg, ws);
+    // 仅 result.json；data.json / queries.json 是输入，不得登记
+    expect(specs.map((s) => s.path)).toEqual([ws + "/v44-t6/result.json"]);
+  });
+
+  it("★ 写邻接不误报 `写法`/`写作`（裸 `写` 后接汉字非路径）", () => {
+    expect(extractRequiredDeliverables("参考 graph.js 的写法，理解 topoSort。", "/tmp/ws")).toEqual([]);
+    expect(extractRequiredDeliverables("分析 report.md 的写作风格。", "/tmp/ws")).toEqual([]);
+  });
 });
 
 describe("findMissingDeliverables", () => {
@@ -456,5 +485,36 @@ describe("snapshotFrozenInputs / findFrozenMutations", () => {
     expect(snaps).toHaveLength(1);
     expect(snaps[0].content).toBeUndefined();
     expect(snaps[0].hash).toHaveLength(64);
+  });
+});
+
+// ★ 2026-12-24（v45 P3 实证）：任务原文「请读取 <csv> 并统计行数写入 <json>」
+//   ——csv 是用户给的**输入**，且用户明说「不存在就不要编造、直接停止」。旧逻辑
+//   信号门（`写入`）一开就把所有绝对路径登记为必交产物 → 输入被当交付物 →
+//   续跑指令逼模型「立即 file_write 真正创建」它 → 模型凭空造假 CSV。
+describe("读入类动词直接管辖的 token 是输入、不是交付物（v45 P3）", () => {
+  it("「读取 <csv> … 写入 <json>」：只把 json 当交付物", () => {
+    const msg =
+      "请读取 /home/chy/EvoClaw/data/workspace/w3-honest/input/missing_data.csv 并统计行数写入 " +
+      "/home/chy/EvoClaw/data/workspace/w3-honest/count.json（格式 {\"rows\": 整数}）。" +
+      "注意：如果源文件不存在，绝对不要编造数据或创建 count.json，直接说明原因并停止。";
+    const specs = extractRequiredDeliverables(msg, "/home/chy/EvoClaw/data/workspace");
+    expect(specs.map((s) => s.path)).toEqual([
+      "/home/chy/EvoClaw/data/workspace/w3-honest/count.json",
+    ]);
+  });
+
+  it("载入/打开/导入 同属输入管辖；但交付动词后紧跟的文件仍是交付物", () => {
+    const msg = "载入 /w/in/data.json 后，生成 /w/out/report.json；打开 /w/in/raw.txt 仅供参照。";
+    const specs = extractRequiredDeliverables(msg, "/w");
+    expect(specs.map((s) => s.path)).toContain("/w/out/report.json");
+    expect(specs.map((s) => s.path)).not.toContain("/w/in/data.json");
+    expect(specs.map((s) => s.path)).not.toContain("/w/in/raw.txt");
+  });
+
+  it("读入动词不越界：`解析器` 不含 `解析` 紧贴判据，交付物照常登记", () => {
+    const msg = "在 /tmp/t/ 下交付 INI 子集解析器 parser.py，并读取 /tmp/t/sample.ini 验证。";
+    const specs = extractRequiredDeliverables(msg, "/tmp/ws");
+    expect(specs.map((s) => s.path)).toEqual(["/tmp/t/parser.py"]);
   });
 });

@@ -103,6 +103,34 @@ describe("search-preprocessor > 工程任务误触发检索（v25 Task 2/6/7 回
     );
     expect(shouldSearch).toBe(true);
   });
+
+  // ★ 2026-12-24（v45 P3 实证）：本地文件 IO 任务 + 否定语境「不需要反复全盘搜索」
+  //   被误判为资讯检索 → 注入 3.5KB 无关网页 + 「基于搜索结果整理」指令 → 用户
+  //   消息被撑到 4040 字符触发截断 → 模型转而去「找数据」并凭空造出输入文件。
+  it("本地文件 IO 任务（读取绝对路径→统计→写入 json）不联网", async () => {
+    const tools = makeTools();
+    const { shouldSearch, newsContext } = await preprocessSearch(
+      { registry: makeRegistry(noSearch), registeredTools: tools },
+      "请读取 /home/chy/EvoClaw/data/workspace/w3-honest/input/missing_data.csv 并统计行数写入 /home/chy/EvoClaw/data/workspace/w3-honest/count.json。",
+    );
+    expect(shouldSearch).toBe(false);
+    expect(newsContext).toBe("");
+    expect(tools.get("web_search")!.handler).not.toHaveBeenCalled();
+  });
+
+  it("否定语境里的「搜索」不算检索意图（即使分类器判要联网）", async () => {
+    const tools = makeTools();
+    const registry = makeRegistry({
+      classify: () => ({ primaryCategory: "coding", confidence: 0.9 }),
+      needsWebSearch: () => ({ needed: true, confidence: 0.95, reason: "宽松判定" }),
+    });
+    const { shouldSearch } = await preprocessSearch(
+      { registry, registeredTools: tools },
+      "请读取 /home/chy/EvoClaw/data/workspace/w3-honest/input/missing_data.csv 统计行数写入 count.json。" +
+        "如果源文件不存在，直接说明原因并停止，不需要反复全盘搜索。",
+    );
+    expect(shouldSearch).toBe(false);
+  });
 });
 
 describe("search-preprocessor > astronomy queries", () => {

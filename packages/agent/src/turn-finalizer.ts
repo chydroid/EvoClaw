@@ -41,6 +41,7 @@
  */
 
 import { hasUnfinishedWorkMarker } from "./unfinished-work";
+import { ACCEPTANCE_FOOTER_MARKER } from "./acceptance-notice";
 
 // ── 类型定义 ──────────────────────────────────────────────────────────────────
 
@@ -466,6 +467,8 @@ function buildCompletionStatusBlock(toolStats: ToolExecutionStats, replyText: st
 
   // 对标 hermes SOUL.md：what changed / what's verified / what's left。
   // 用工具事实填满三段，模型自述再空洞也不会让交付信息归零。
+  // 注意 successful 包含 file_read/ls 等只读调用，「已变更」段只统计真实文件变更，
+  // 只读调用次数放在底部状态行的工具计数里，避免把「查了 3 次」读成「改了 3 次」。
   const changes: string[] = [];
   if (toolStats.createdFiles.length > 0) {
     changes.push(`创建 ${toolStats.createdFiles.slice(0, 5).map((p) => `\`${p}\``).join("、")}${toolStats.createdFiles.length > 5 ? ` 等 ${toolStats.createdFiles.length} 个` : ""}`);
@@ -473,7 +476,7 @@ function buildCompletionStatusBlock(toolStats: ToolExecutionStats, replyText: st
   if (toolStats.modifiedFiles.length > 0) {
     changes.push(`修改 ${toolStats.modifiedFiles.slice(0, 5).map((p) => `\`${p}\``).join("、")}${toolStats.modifiedFiles.length > 5 ? ` 等 ${toolStats.modifiedFiles.length} 个` : ""}`);
   }
-  parts.push(`- **已变更**（${toolStats.successful} 次成功调用）：${changes.length > 0 ? changes.join("；") : "未记录文件写入"}`);
+  parts.push(`- **已变更**：${changes.length > 0 ? changes.join("；") : "未记录文件写入"}（本轮成功工具调用共 ${toolStats.successful} 次）`);
 
   // 验证段：只报真实执行过的命令与失败项，不替模型宣称「测试全绿」。
   if (toolStats.executedCommands.length > 0) {
@@ -489,9 +492,29 @@ function buildCompletionStatusBlock(toolStats: ToolExecutionStats, replyText: st
     parts.push(`- **需留意**：${materialFailed} 次工具调用失败，相关变更可能未生效`);
   }
 
-  if (replyEndsInPendingIntent(replyText)) {
+  // 模型如实说明无法完成，或上方已拼接未达标验收 footer 时，不能再宣称「✅ 已完成」
+  // （v45 S4：模型如实说明输入文件不存在未写 hash.txt，块却写「剩余工作未说明 + ✅ 已完成」）。
+  // ★ 2026-12-24（v45 P3 实证）：模型按用户显式指令「源文件不存在就直接说明并停止」
+  //   如实回「`…/missing_data.csv` 不存在…直接停止」时，措辞里没有「无法完成」——
+  //   旧判据漏掉这一形态，块照样盖「✅ 已完成」，与正文自相矛盾。
+  //   补「源文件/输入不存在 + 停止/不创建」的如实说明分支。
+  const hasAcceptanceFailure = replyText.includes(ACCEPTANCE_FOOTER_MARKER);
+  const noFileChanges = toolStats.createdFiles.length === 0 && toolStats.modifiedFiles.length === 0;
+  const declaresBlocked =
+    noFileChanges &&
+    (/无法完成|未能完成|不能完成|无法生成|未能生成|无法计算|无法执行|cannot complete|unable to complete/i.test(replyText) ||
+      (/(?:不存在|找不到|未找到|没有那个文件|no such file)/i.test(replyText) &&
+        /(?:停止|不(?:再)?继续|未创建|没有创建|不编造|拒绝编造|无法继续|blocked|stopped)/i.test(replyText)));
+
+  if (hasAcceptanceFailure) {
+    parts.push("- **剩余工作**：上述未达标项尚未满足，请先确认前置条件或补齐缺失交付物");
+    parts.push("- 状态：❌ 未全部完成");
+  } else if (replyEndsInPendingIntent(replyText)) {
     parts.push("- **剩余工作**：回复止于后续计划，最终交付尚未确认；发送「继续」让模型接着执行");
     parts.push("- 状态：🔄 进行中");
+  } else if (declaresBlocked) {
+    parts.push("- **剩余工作**：回复已说明受阻原因（详见上方正文），需先解决前置条件后继续");
+    parts.push("- 状态：❌ 未完成（已说明原因）");
   } else {
     parts.push("- **剩余工作**：未在回复中说明");
     parts.push(`- 状态：✅ 已完成（${toolStats.successful} 次成功工具调用）`);

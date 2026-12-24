@@ -18,6 +18,8 @@ import {
   extractEmptyResult,
   buildUserFacingCorrection,
   isMaterialToolFailure,
+  hasShellWriteCommand,
+  blockedOnMissingInput,
   extractToolTarget,
 } from "./completion-truthfulness";
 import { shouldTriggerVerificationGate, buildVerifyOnStopNudge, buildVerifyOnStopNudgeWithHooks, extractChangedPaths, filterVerifiablePaths } from "./verification-stop";
@@ -2311,7 +2313,7 @@ export function extractClaimedFilePaths(reply: string, baseDir?: string): string
       const before = reply.slice(Math.max(0, at - 30), at);
       if (runtimeWriteTargetRe.test(before)) continue;
       const after = reply.slice(at + m[0].length, at + m[0].length + 40);
-      if (/(?:不存在|已删除|已移除|已清理|未创建|未生成|未找到|没有创建|没有生成)/.test(before + after)) continue;
+      if (/(?:不存在|已删除|已移除|已清理|未创建|未生成|未找到|没有创建|没有生成|无法创建|无法写入|拒绝创建|拒绝编造|不要创建|切勿创建|不会创建|未写入|无法计算|不能计算)/.test(before + after)) continue;
       if (/(?:^|[\s`])(?:bash|sh|zsh|node|npx|python3?|npm|pnpm|yarn|git|cat|head|tail|wc|chmod|rm|mv|cp|ls|test|source)\s+$/.test(before)) continue;
       // 排除 URL/命令片段（含空格已由字符集排除）；解析到 workspace 绝对路径。
       // ★ v26 smoke 实证：与工具侧 stripWorkspacePrefix 同源——模型照抄任务原文的
@@ -5717,7 +5719,7 @@ export async function tryCallLLM(
     //   tool_calls，这里记录**已拒绝执行**的轮数，用于限制「拒绝后续跑」的
     //   次数（防个别网关每轮都调工具烧掉迭代预算）。
     let toolCallsNoneRefusals = 0;
-    const failedTools: Array<{ name: string; error: string; target?: string }> = [];
+    const failedTools: Array<{ name: string; error: string; target?: string; command?: string }> = [];
 
     // ── R20B（hermes turn_tool_tally / scheduler_turn_verdict 同判语义）：
     //   本 provider 的工具调用台账——「正向拒绝证据」绑定到尝试发生的这一轮：
@@ -6441,7 +6443,6 @@ if (deps.contextPruningManager && !prunerNoop) {
       //   无写入命令，文件不存在。将 shell_exec 写入纳入 writeOps 后，
       //   若 agent 声称已写入但 shell 命令不含写入模式，writeOps 为空，
       //   write_claimed_not_executed 检查可捕获虚假完成声明。
-      const SHELL_WRITE_PATTERN = /(?:echo|printf|cat|tee)\s+.*[>]|\btee\s|\bcat\s+[^|]*>|>>\s*\S/;
       const writeOps = (): Array<{ name: string; args: string }> =>
         executedToolCalls
           .filter((c) => {
@@ -6449,7 +6450,7 @@ if (deps.contextPruningManager && !prunerNoop) {
             // shell_exec：检查命令是否包含写入模式
             if (c.name === "shell_exec") {
               const cmd = String(c.arguments?.command ?? c.arguments?.cmd ?? "");
-              return SHELL_WRITE_PATTERN.test(cmd);
+              return hasShellWriteCommand(cmd);
             }
             return false;
           })
@@ -7946,9 +7947,24 @@ if (deps.contextPruningManager && !prunerNoop) {
             const isLooping = yieldSimilarity > 0.7 && autoContinueCount > 0;
             asyncLog(`[AgentModelExecutor] Auto-continue loop guard: similarity=${yieldSimilarity.toFixed(2)}, isLooping=${isLooping}, lastYieldLen=${lastYieldReply.length}\n`);
             const stalledAfterFailure = failedTools.length > 0;
+            // ★ 2026-12-24（v45 P3 实证）：用户点名要读的输入文件不存在 → 合法终点。
+            //   旧行为把它当「有活可干」连推 3 轮续跑（trigger=disk_files_missing /
+            //   tool_failed），模型被逼到凭空造出假 CSV 再统计，彻底违反用户
+            //   「不存在就不要编造」的显式指令。本回合没有任何成功写入、也没有
+            //   冻结改动/落点漂移/语法破损时，认可这次诚实停止。
+            const missingInputStop =
+              blockedOnMissingInput(failedTools, rawMessage) &&
+              createdFiles.length === 0 &&
+              frozenMutations.length === 0 &&
+              landingMismatch.length === 0 &&
+              syntaxBroken.length === 0;
+            if (missingInputStop) {
+              asyncLog(`[AgentModelExecutor] Auto-continue suppressed: agent stopped on a missing user-supplied input (${failedTools.length} failed read(s))\n`);
+            }
             const shouldContinue =
               !isCreativeSubstantive &&
               !isLooping &&
+              !missingInputStop &&
               hasWorkContext &&
               (premature !== null ||
                 stalledAfterFailure ||
@@ -9169,7 +9185,7 @@ if (deps.contextPruningManager && !prunerNoop) {
                 idempotencyCache.set(`${sessionId}::${deps.workspacePath ?? ""}::${argsKey}`, { result: toolResult, timestamp: Date.now() });
               }
               if (semanticallyFailed) {
-                failedTools.push({ name: toolName, error: failure, target: extractToolTarget(toolName, args) });
+                failedTools.push({ name: toolName, error: failure, target: extractToolTarget(toolName, args), command: toolName === "shell_exec" || toolName === "bash" ? String(args?.command ?? args?.cmd ?? "") : undefined });
                 asyncLog(
                   `[AgentModelExecutor] Tool "${toolName}" returned failure: ${failure}\n`,
                 );
@@ -9442,7 +9458,7 @@ if (deps.contextPruningManager && !prunerNoop) {
               // ★ 2026-10-11：硬失败（抛异常）此前**既不进 failedTools 也不进轨迹**，
               //   导致轨迹里只有「决定调用 X」却没有任何结果（断裂），
               //   完成声明对账也漏掉这类失败（"失败被当成成功"的另一道缝）。
-              failedTools.push({ name: toolName, error: errMsg, target: extractToolTarget(toolName, args) });
+              failedTools.push({ name: toolName, error: errMsg, target: extractToolTarget(toolName, args), command: toolName === "shell_exec" || toolName === "bash" ? String(args?.command ?? args?.cmd ?? "") : undefined });
               trace.addToolResult(toolName, toolResult, { round: round + 1, ok: false });
               // ★ 失败也是「执行过」：anyToolExecuted 用于兜底回复的静默停止
               // 显式说明——工具调用被真正发起过（即使失败），就不该用
@@ -10461,7 +10477,7 @@ if (deps.contextPruningManager && !prunerNoop) {
           const toolStats: ToolExecutionStats = {
             successful: successfulToolCalls,
             failed: failedTools.length,
-            materialFailed: failedTools.filter((f) => isMaterialToolFailure(f.name, f.error)).length,
+            materialFailed: failedTools.filter((f) => isMaterialToolFailure(f.name, f.error, f.command)).length,
             createdFiles: createdFiles.map((f) => f.path),
             modifiedFiles: writeOps()
               .filter((w) => w.name !== "shell_exec")
