@@ -69,7 +69,7 @@ describe("R11 GAP-23: todo 压缩后重注入（formatForInjection 死码接线�
         throw new Error("store gone");
       },
     });
-    await expect(compactConversationHistory(deps, "test-session")).resolves.toBeUndefined();
+    await expect(compactConversationHistory(deps, "test-session")).resolves.toBe(true);
     const after = deps.historyMap.get("test-session")!;
     // 压缩照常发生（older 段被替换为摘要）
     expect(after.length).toBeLessThan(history.length);

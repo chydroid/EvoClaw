@@ -11,8 +11,17 @@ import {
 } from "./shared";
 import type { BadgeVariant } from "./shared";
 import { useTranslation } from "./i18n";
+import { apiErrorFromResponse, errorMessage } from "./api-error";
 
 const API = window.__EVOCLAW_API__ || "";
+
+// ★ F21：统一 JSON 读取——非 2xx 一律抛错，503 {error:...} 不得被当成数据数组进 setPending。
+const fetchJson = async (url: string, signal?: AbortSignal): Promise<any> => {
+  const res = await fetch(url, { signal });
+  const body = await res.text().catch(() => "");
+  if (!res.ok) throw apiErrorFromResponse(res.status, body, url);
+  try { return body ? JSON.parse(body) : null; } catch { return null; }
+};
 
 type TabId = "pending" | "history" | "settings" | "reactions";
 
@@ -113,14 +122,18 @@ export default function ApprovalCenterPage() {
     setLoading(true);
     try {
       const [pendingRes, configRes, reactionRes, historyRes, breakerRes] = await Promise.all([
-        fetch(`${API}/api/approvals/pending`, { signal }).then(r => r.json()).catch((err) => { console.error("[API] request failed:", err); return null; }),
-        fetch(`${API}/api/approval-timeout/config`, { signal }).then(r => r.json()).catch((err) => { console.error("[API] request failed:", err); return null; }),
-        fetch(`${API}/api/reaction-approvals`, { signal }).then(r => r.json()).catch((err) => { console.error("[API] request failed:", err); return null; }),
-        fetch(`${API}/api/approvals/history`, { signal }).then(r => r.json()).catch((err) => { console.error("[API] request failed:", err); return null; }),
-        fetch(`${API}/api/approvals/breaker`, { signal }).then(r => r.ok ? r.json() : null).catch((err) => { console.error("[API] request failed:", err); return null; }),
+        fetchJson(`${API}/api/approvals/pending`, signal),
+        fetchJson(`${API}/api/approval-timeout/config`, signal),
+        fetchJson(`${API}/api/reaction-approvals`, signal),
+        fetchJson(`${API}/api/approvals/history`, signal),
+        fetchJson(`${API}/api/approvals/breaker`, signal),
       ]);
 
-      const pendList: PendingRequest[] = (pendingRes?.pending || pendingRes?.requests || pendingRes || []) as any[];
+      const pendList: PendingRequest[] = Array.isArray(pendingRes?.pending)
+        ? pendingRes.pending
+        : Array.isArray(pendingRes?.requests)
+          ? pendingRes.requests
+          : Array.isArray(pendingRes) ? pendingRes : [];
       setPending(pendList);
       setBreaker(breakerRes?.config ? breakerRes as BreakerSnapshot : null);
 
@@ -133,11 +146,15 @@ export default function ApprovalCenterPage() {
       }
 
       // History from dedicated /api/approvals/history endpoint
-      const hist: HistoryEntry[] = (historyRes?.history || []) as any[];
+      const hist: HistoryEntry[] = Array.isArray(historyRes?.history) ? historyRes.history : [];
       setHistory(hist);
 
       // Reactions endpoint returns {history, pending, stats}
-      const reactList: ReactionEntry[] = (reactionRes?.history || reactionRes?.entries || reactionRes || []) as any[];
+      const reactList: ReactionEntry[] = Array.isArray(reactionRes?.history)
+        ? reactionRes.history
+        : Array.isArray(reactionRes?.entries)
+          ? reactionRes.entries
+          : Array.isArray(reactionRes) ? reactionRes : [];
       setReactions(reactList);
     } catch {
       // Keep empty state
@@ -169,11 +186,11 @@ export default function ApprovalCenterPage() {
   const handleApprove = async (req: PendingRequest) => {
     try {
       const res = await fetch(`${API}/api/approvals/${req.id}/approve`, { method: "POST" });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw apiErrorFromResponse(res.status, await res.text().catch(() => ""), `${API}/api/approvals/${req.id}/approve`);
       showToast(t("approval.approveSuccess"), "success");
       setPending(prev => prev.filter(p => p.id !== req.id));
-    } catch (e: any) {
-      showToast(e.message || t("approval.approve"), "error");
+    } catch (e: unknown) {
+      showToast(errorMessage(e) || t("approval.approve"), "error");
     }
     setConfirmAction(null);
   };
@@ -185,11 +202,11 @@ export default function ApprovalCenterPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reason: t("approval.deny") }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw apiErrorFromResponse(res.status, await res.text().catch(() => ""), `${API}/api/approvals/${req.id}/reject`);
       showToast(t("approval.denySuccess"), "success");
       setPending(prev => prev.filter(p => p.id !== req.id));
-    } catch (e: any) {
-      showToast(e.message || t("approval.deny"), "error");
+    } catch (e: unknown) {
+      showToast(errorMessage(e) || t("approval.deny"), "error");
     }
     setConfirmAction(null);
   };
@@ -201,11 +218,11 @@ export default function ApprovalCenterPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(sessionId ? { sessionId } : {}),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw apiErrorFromResponse(res.status, await res.text().catch(() => ""), `${API}/api/approvals/breaker/reset`);
       showToast(t("approval.breaker.resetSuccess"), "success");
       loadData();
-    } catch (e: any) {
-      showToast(e.message || t("approval.breaker.reset"), "error");
+    } catch (e: unknown) {
+      showToast(errorMessage(e) || t("approval.breaker.reset"), "error");
     }
   };
 
@@ -216,10 +233,19 @@ export default function ApprovalCenterPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(config),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw apiErrorFromResponse(res.status, await res.text().catch(() => ""), `${API}/api/approval-timeout/config`);
+      // ★ M2：回填服务端归一化后的 config，避免本地值与服务端实际生效值漂移
+      const saved = await res.json().catch(() => null);
+      if (saved?.config) {
+        setConfig({
+          timeoutSeconds: Number(saved.config.timeoutSeconds ?? config.timeoutSeconds),
+          defaultAction: saved.config.defaultAction === "allow" ? "allow" : "deny",
+          maxPendingPerSession: Number(saved.config.maxPendingPerSession ?? config.maxPendingPerSession),
+        });
+      }
       showToast(t("approval.settings.saved"), "success");
-    } catch (e: any) {
-      showToast(e.message || t("approval.settings.save"), "error");
+    } catch (e: unknown) {
+      showToast(errorMessage(e) || t("approval.settings.save"), "error");
     }
   };
 

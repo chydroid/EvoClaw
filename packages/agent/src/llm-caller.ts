@@ -4728,9 +4728,13 @@ export async function callLLMOnce(
   let callStart = startTime;
 
   try {
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-    };
+    // ★ 内层 try/finally：流式响应头到达即 resolve（P0-5 nativeFetch），
+    //   body 消费（parseStreamingResponse / response.json）可能耗时数分钟甚至永久挂起，
+    //   超时与外部 abort 监听必须保持到整个 doCall 结束，否则 reader.read() 无法中断。
+    try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
 
     if (provider.apiKey) {
       if (provider.provider === "anthropic") {
@@ -4925,10 +4929,7 @@ const response = await nativeFetch(apiURL, {
   streamBody: useStreaming,
 });
 
-    clearTimeout(timeoutId);
-    if (externalAbortListener && externalSignal) {
-      externalSignal.removeEventListener("abort", externalAbortListener);
-    }
+    // body 已完全消费（或抛错），此处统一清理超时与外部 abort 监听。
     const responseMs = Date.now() - callStart;
 
     if (!response.ok) {
@@ -5107,6 +5108,13 @@ const response = await nativeFetch(apiURL, {
       truncatedByLength: normalizeFinishReason(data.choices?.[0]?.finish_reason) === "length",
       runawayDetected: false,
     };
+    } finally {
+      // 无论流式还是非流式成功路径，都在 body 完全消费后统一清理超时与外部 abort 监听。
+      clearTimeout(timeoutId);
+      if (externalAbortListener && externalSignal) {
+        externalSignal.removeEventListener("abort", externalAbortListener);
+      }
+    }
   } catch (err: unknown) {
     clearTimeout(timeoutId);
     if (externalAbortListener && externalSignal) {

@@ -211,6 +211,21 @@ export class ToolPolicyManager {
       if (category === "browser" && policy.allowBrowser === false) {
         return { allowed: false, reason: "Browser access denied" };
       }
+      // 与 denylist 分支一致：受限策略下未分类工具（如 browser_exec / apply_patch /
+      // computer_use）不得被 "*" 或显式 include 放行，否则类别拒绝形同虚设。
+      if (category === null) {
+        const hasRestriction =
+          policy.allowShell === false ||
+          policy.allowFileOps === false ||
+          policy.allowWeb === false ||
+          policy.allowBrowser === false;
+        if (hasRestriction) {
+          return {
+            allowed: false,
+            reason: `Tool "${toolName}" is unclassified and policy has restrictions; deny by default`,
+          };
+        }
+      }
 
       if (policy.tools.includes("*")) return { allowed: true };
       if (policy.tools.includes(toolName)) return { allowed: true };

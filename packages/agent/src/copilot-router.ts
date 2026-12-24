@@ -249,6 +249,8 @@ export class CopilotRouter {
 
   addRule(rule: CopilotRouteRule): void {
     this.config.rules.push(rule);
+    // ★ F3：规则变更立即失效 60s 路由缓存，否则保存配置后最长 60s 仍按旧规则路由。
+    this.clearCache();
   }
 
   removeRule(pattern: string): boolean {
@@ -258,6 +260,7 @@ export class CopilotRouter {
     });
     if (index === -1) return false;
     this.config.rules.splice(index, 1);
+    this.clearCache();
     return true;
   }
 
@@ -267,6 +270,7 @@ export class CopilotRouter {
 
   updateUserProviders(providers: UserLLMProvider[]): void {
     this.config.userProviders = providers;
+    this.clearCache();
   }
 
   /** 更新模型成本映射，用于成本感知路由 */
@@ -281,6 +285,7 @@ export class CopilotRouter {
       }
       this.modelCosts.set(model, cost);
     }
+    this.clearCache();
   }
 
   // ── Private ──

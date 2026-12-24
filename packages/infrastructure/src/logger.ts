@@ -283,7 +283,8 @@ export class Logger {
       timestamp: new Date().toISOString(),
       level,
       subsystem,
-      message,
+      // ★ F14：message 同样可能含 Bearer/sk-*/JWT 等凭据，与 error/stack 同口径脱敏
+      message: this.config.enableRedaction ? this.redactValue(message) : message,
       data: data ? this.redactSensitive(data) : undefined,
       // 安全：error message 和 stack 可能含连接字符串（含密码）、
       // SQL 语句、文件路径等敏感信息，必须经过脱敏

@@ -491,38 +491,31 @@ ${envDict}
   }
 
   private installWindowsNSSM(): { success: boolean; message: string; platform: string } {
+    // ★ F15：spawnSync 返回非零 status 或 error 时绝不吞掉——原实现 8 次调用全丢弃
+    // status，nssm 缺失/权限不足时仍返回 success:true。
+    const runNssm = (args: string[], allowNonZero = false): string | undefined => {
+      const r = spawnSync("nssm", args, { encoding: "utf8", shell: false });
+      if (r.error) throw r.error;
+      if (r.status !== 0 && !allowNonZero) {
+        const detail = (r.stderr || r.stdout || "").trim();
+        throw new Error(`nssm ${args[0]} failed (exit ${r.status ?? "null"})${detail ? `: ${detail}` : ""}`);
+      }
+      return r.stdout?.trim() || undefined;
+    };
     try {
-      // Stop existing if running
-      spawnSync("nssm", ["stop", this.config.serviceName], { stdio: "ignore", shell: false });
-
-      spawnSync(
-        "nssm",
-        ["install", this.config.serviceName, this.config.executablePath, ...this.config.args],
-        { shell: false }
-      );
-
-      spawnSync(
-        "nssm",
-        ["set", this.config.serviceName, "AppDirectory", this.config.workingDirectory],
-        { shell: false }
-      );
-      spawnSync(
-        "nssm",
-        ["set", this.config.serviceName, "DisplayName", this.config.displayName],
-        { shell: false }
-      );
-      spawnSync(
-        "nssm",
-        ["set", this.config.serviceName, "Description", this.config.description],
-        { shell: false }
-      );
+      // Stop existing if running (服务未安装/未运行时非零属正常)
+      runNssm(["stop", this.config.serviceName], true);
+      runNssm(["install", this.config.serviceName, this.config.executablePath, ...this.config.args]);
+      runNssm(["set", this.config.serviceName, "AppDirectory", this.config.workingDirectory]);
+      runNssm(["set", this.config.serviceName, "DisplayName", this.config.displayName]);
+      runNssm(["set", this.config.serviceName, "Description", this.config.description]);
 
       if (this.config.autoStart) {
-        spawnSync("nssm", ["set", this.config.serviceName, "Start", "SERVICE_AUTO_START"], { shell: false });
+        runNssm(["set", this.config.serviceName, "Start", "SERVICE_AUTO_START"]);
       }
 
       for (const [k, v] of Object.entries({ NODE_ENV: "production", ...this.config.env })) {
-        spawnSync("nssm", ["set", this.config.serviceName, "AppEnvironmentExtra", `${k}=${v}`], { shell: false });
+        runNssm(["set", this.config.serviceName, "AppEnvironmentExtra", `${k}=${v}`]);
       }
 
       process.stdout.write(`[DaemonManager] Windows Service installed via nssm\n`);

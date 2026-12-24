@@ -177,7 +177,14 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
     .description("Restart the Gateway service")
     .option("-p, --port <number>", "Custom port", String(DEFAULT_PORT))
     .option("--no-color", "Disable colored output")
-    .action(async (opts: Record<string, unknown>) => {
+    .action(async function (this: Command, opts: Record<string, unknown>) {
+      const actionCmd = this as Command & { getOptionValueSource?: (key: string) => string };
+      const portExplicit = actionCmd.getOptionValueSource?.("port") === "cli";
+      const runningPort = readPid()?.port;
+      // ★ F18：旧实现给 -p 默认 DEFAULT_PORT 后 `opts.port ? ... : getPort()` 死分支
+      // 恒真，restart 会把自定义端口静默改回默认。未显式传 -p 时沿用原运行端口。
+      if (!portExplicit && runningPort) opts.port = String(runningPort);
+      else if (!portExplicit) delete opts.port;
       console.log(c("cyan", "Restarting Gateway..."));
       stopGateway(opts);
       // 等待旧进程释放端口（最多 10 秒），避免 startGateway 时端口仍被占用

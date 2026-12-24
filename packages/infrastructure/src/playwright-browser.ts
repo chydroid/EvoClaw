@@ -697,6 +697,9 @@ export class PlaywrightBrowser {
     successIndicator?: { selector?: string; urlContains?: string }
   ): Promise<LoginResult> {
     await this.ensureLaunched();
+    // ★ F12：SSRF 预检必须在 newPage / 登记 tabs / 劫持 activeTabId 之前完成，
+    // 否则被拦截的 loginUrl 仍留下僵尸标签页并把 activeTabId 指向恶意地址。
+    await this.assertSafeUrl(loginUrl);
 
     let page = this.activePage;
     if (!page) {
@@ -709,8 +712,6 @@ export class PlaywrightBrowser {
     }
 
     try {
-      // SSRF 检查：与 navigate() 一致，在 page.goto 前拦截内网/元数据端点。
-      await this.assertSafeUrl(loginUrl);
       await page.goto(loginUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
 
       await page.waitForSelector(usernameSelector, { timeout: 10000 });

@@ -18,6 +18,30 @@ import {
 } from "../src/session-persistence";
 import { CompactionManager } from "../src/compaction-manager";
 
+/** 构造会在 salvage 后仍膨胀的 fixture（F1/F2 回归用）：
+ *  被压区含 30000 chars 的末条 assistant（守卫激活 + 锚定拉回），
+ *  保留段 6 条各 5000 chars → salvage 摘要预算归零后仍净增 → 守卫拒绝提交。 */
+function makeGrowingDeps(extra?: Partial<SessionPersistenceDeps>) {
+  const history: SessionHistoryEntry[] = [
+    { role: "user", content: "o" },
+    { role: "assistant", content: "o" },
+    { role: "user", content: "o" },
+    { role: "assistant", content: "o" },
+    { role: "user", content: "o" },
+    { role: "assistant", content: "O".repeat(30000) },
+  ];
+  for (let i = 0; i < 3; i++) {
+    history.push({ role: "user", content: "R".repeat(5000) });
+    history.push({ role: "assistant", content: "R".repeat(5000) });
+  }
+  const deps = makeDeps(history, {
+    // 超长摘要触发 salvage；锚定回复 + 合成 user 行令压缩后仍净增 → 守卫拒绝提交。
+    llmSummarizerOutcome: async () => ({ text: "Z".repeat(60_000), truncated: false }),
+    ...extra,
+  });
+  return deps;
+}
+
 function makeHistory(n: number, padChars = 300): SessionHistoryEntry[] {
   const h: SessionHistoryEntry[] = [];
   for (let i = 0; i < n; i++) {
@@ -235,5 +259,44 @@ describe("R15: 内容无关遥测行", () => {
     expect(record.tokens_before).toBe(100);
     expect(record.tokens_after).toBe(40);
     spy.mockRestore();
+  });
+});
+
+describe("F1/F2（2026-12-23 审计）：反膨胀拒绝时不产生副作用且回报 false", () => {
+  it("守卫拒绝提交 → 返回 false，history 原样，before_compaction / compacted / 长期记忆均不触发", async () => {
+    const hookRun = vi.fn(async () => undefined);
+    const compacted = vi.fn();
+    const store = vi.fn(async () => undefined);
+    const deps = makeGrowingDeps({
+      pluginManager: { hasHooks: (t: string) => t === "before_compaction", runHooks: hookRun } as any,
+      lifecycleManager: { compacted } as any,
+      memoryHub: { getLongTerm: () => ({ store }) } as any,
+    });
+    const before = deps.historyMap.get("s")!;
+    const snapshot = before.map((m) => m.content);
+
+    const committed = await compactConversationHistory(deps, "s");
+    expect(committed).toBe(false);
+    expect(deps.historyMap.get("s")!.map((m) => m.content)).toEqual(snapshot);
+    expect(hookRun).not.toHaveBeenCalled();
+    expect(compacted).not.toHaveBeenCalled();
+    expect(store).not.toHaveBeenCalled();
+  });
+
+  it("正常提交 → 返回 true 且触发 before_compaction / compacted / 长期记忆", async () => {
+    const hookRun = vi.fn(async () => undefined);
+    const compacted = vi.fn();
+    const store = vi.fn(async () => undefined);
+    const deps = makeDeps(makeHistory(6), {
+      pluginManager: { hasHooks: (t: string) => t === "before_compaction", runHooks: hookRun } as any,
+      lifecycleManager: { compacted } as any,
+      memoryHub: { getLongTerm: () => ({ store }) } as any,
+    });
+
+    const committed = await compactConversationHistory(deps, "s");
+    expect(committed).toBe(true);
+    expect(hookRun).toHaveBeenCalledTimes(1);
+    expect(compacted).toHaveBeenCalledTimes(1);
+    expect(store).toHaveBeenCalledTimes(1);
   });
 });

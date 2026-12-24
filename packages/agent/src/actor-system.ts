@@ -41,6 +41,11 @@ export class ActorSystem {
 
     this.actors.set(id, actor);
     this.mailboxes.set(id, []);
+    // ★ F4：stop() 会把 id 永久留在 stopped 集合中；respawn 后必须清掉旧
+    // 停止/处理/在途标记，否则新 actor 的 processMessages 立即返回，ask() 永久挂起。
+    this.stopped.delete(id);
+    this.processing.delete(id);
+    this.inflightMessages.delete(id);
 
     return actor.ref;
   }

@@ -6879,7 +6879,7 @@ export class ProtocolAdapter {
           if (typeof value === "string") headers[key] = value;
         }
         // Pass raw body for signature verification
-        const rawBody = typeof (req as any).rawBody === "string" ? (req as any).rawBody : JSON.stringify(req.body);
+        const rawBody = typeof (req as any).rawBody === "string" ? (req as any).rawBody : undefined;
         const result = await adapter.handleWebhookEvent(body, headers, rawBody);
         res.json(result.challenge ? { challenge: result.challenge } : {});
       } catch (err) {
@@ -6959,7 +6959,7 @@ export class ProtocolAdapter {
         for (const [key, value] of Object.entries(req.headers)) {
           if (typeof value === "string") headers[key] = value;
         }
-        const rawBody = typeof (req as any).rawBody === "string" ? (req as any).rawBody : JSON.stringify(req.body);
+        const rawBody = typeof (req as any).rawBody === "string" ? (req as any).rawBody : undefined;
         await adapter.handleWebhook(req.body, headers, rawBody);
         res.json({});
       } catch (err) {
@@ -6987,7 +6987,7 @@ export class ProtocolAdapter {
         for (const [key, value] of Object.entries(req.headers)) {
           if (typeof value === "string") headers[key] = value;
         }
-        const rawBody = typeof (req as any).rawBody === "string" ? (req as any).rawBody : JSON.stringify(req.body);
+        const rawBody = typeof (req as any).rawBody === "string" ? (req as any).rawBody : undefined;
         const result = await adapter.handleEvent(req.body as Record<string, unknown>, headers, rawBody);
         res.json(result.challenge ? { challenge: result.challenge } : {});
       } catch (err) {
@@ -7076,7 +7076,7 @@ export class ProtocolAdapter {
           await adapter.handleWeComWebhook(req.body as Record<string, unknown>, signatureParams);
           res.json({});
         } else {
-          const rawBody = typeof (req as any).rawBody === "string" ? (req as any).rawBody : String(req.body ?? "");
+          const rawBody = typeof (req as any).rawBody === "string" ? (req as any).rawBody : "";
           const result = await adapter.handleOfficialMessage(rawBody, signatureParams);
           res.type("text/plain").send(result);
         }

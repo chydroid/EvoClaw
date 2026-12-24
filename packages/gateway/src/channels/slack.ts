@@ -233,8 +233,12 @@ export class SlackAdapter implements ChannelAdapter {
     headers?: Record<string, string>,
     rawBody?: string,
   ): Promise<{ challenge?: string }> {
-    // 签名验证
-    if (this.signingSecret && headers && rawBody !== undefined) {
+    // 签名验证（fail-closed：配置了 signingSecret 且缺少原始字节时拒绝）
+    if (this.signingSecret && rawBody === undefined) {
+      console.warn("[Slack] Webhook rejected: missing rawBody for signature verification");
+      return {};
+    }
+    if (this.signingSecret && headers) {
       const signature = headers["x-slack-signature"];
       const timestamp = headers["x-slack-request-timestamp"];
       if (!signature || !timestamp) {

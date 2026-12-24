@@ -340,6 +340,8 @@ export default function App() {
   const authenticated = state.authenticated;
   const setAuthenticated = (v: boolean) => dispatch({ type: "setAuthenticated", authenticated: v });
   const [tokenInput, setTokenInput] = useState("");
+  // ★ M3：错误令牌登录必须给出明确提示（此前只把 status 设回 online，页面毫无反馈）
+  const [authError, setAuthError] = useState(false);
 
   // Global 401 interceptor: redirect to login when any API call returns 401
   useEffect(() => {
@@ -582,12 +584,13 @@ export default function App() {
       document.cookie = `web_ui_token=${encodeURIComponent(tokenInput.trim())}; path=/; max-age=86400; SameSite=Lax${secureFlag}`;
       const res = await fetch("/api/auth/check");
       if (res.ok) {
-        setAuthenticated(true); setStatus("online"); setTokenInput("");
+        setAuthenticated(true); setStatus("online"); setTokenInput(""); setAuthError(false);
       } else {
         document.cookie = "web_ui_token=; path=/; max-age=0";
         setStatus("online");
+        setAuthError(true);
       }
-    } catch { setStatus("offline"); }
+    } catch { setStatus("offline"); setAuthError(false); }
   }
 
   async function loadAvatars() {
@@ -682,6 +685,11 @@ export default function App() {
             autoFocus
           />
           <button style={css.authBtn} onClick={submitToken}>{t("app.auth.btn")}</button>
+          {authError && (
+            <p role="alert" style={{ color: "var(--error)", fontSize: "12px", marginTop: "14px" }}>
+              {t("app.auth.error")}
+            </p>
+          )}
           {status === "offline" && (
             <p style={{ color: "var(--error)", fontSize: "12px", marginTop: "14px" }}>
               {t("app.auth.error")}

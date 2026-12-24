@@ -720,7 +720,9 @@ export class OutputGuardrail {
     }
 
     if (needsSanitization) {
-      sanitizedOutput = sanitizeOutputLeaks(output);
+      // 输出 PII 规则（output-pii-*）的 action 为 sanitize，必须在输出层真正应用
+      // sanitizePII；此前只调 sanitizeOutputLeaks 导致 PII 命中却原样泄漏给用户。
+      sanitizedOutput = sanitizePII(sanitizeOutputLeaks(output));
     }
 
     const severity = highestSeverity ?? this.defaultSeverity;

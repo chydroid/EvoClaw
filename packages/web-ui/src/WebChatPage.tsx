@@ -891,6 +891,8 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
   const [textAreaExpandLevel, setTextAreaExpandLevel] = useState(0); // 0=2行, 1=5行, 2=10行
   const [isTextareaHovered, setIsTextareaHovered] = useState(false);
   const [messageQueue, setMessageQueue] = useState<Array<{ id: string; message: string }>>([]);
+  const messageQueueRef = useRef<Array<{ id: string; message: string }>>([]);
+  messageQueueRef.current = messageQueue;
   const [showQueuePanel, setShowQueuePanel] = useState(false);
   const [showCommandPanel, setShowCommandPanel] = useState(false);
   const [commandFilter, setCommandFilter] = useState("");
@@ -2104,18 +2106,24 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
       userAbortedRef.current = false;
 
       // Auto-dequeue next message if queue has items
-      setMessageQueue(prev => {
+      // ★ M5：不在 setMessageQueue updater 内做 fetch/setTimeout 副作用
+      // （StrictMode 双调用会重复删后端队列项并派发两条消息）。
+      setMessageQueue((prev) => {
         if (aborted) return [];
         if (prev.length > 0 && sessionId) {
-          const nextMsg = prev[0];
-          const remaining = prev.slice(1);
-          // 从后端队列中删除已出队的项（按 item id，而非消息文本）
-          fetch(`/api/queue/${encodeURIComponent(nextMsg.id)}`, { method: "DELETE" }).catch(() => {});
-          dequeueTimerRef.current = setTimeout(() => handleSend(nextMsg.message), 300);
-          return remaining;
+          // ★ M5：副作用留在 updater 外（见下方）；此处仅返回剩余队列
+          return prev.slice(1);
         }
         return prev;
       });
+      if (!aborted) {
+        const nextMsg = messageQueueRef.current[0];
+        if (nextMsg && sessionId) {
+          // 从后端队列中删除已出队的项（按 item id，而非消息文本）
+          fetch(`/api/queue/${encodeURIComponent(nextMsg.id)}`, { method: "DELETE" }).catch(() => {});
+          dequeueTimerRef.current = setTimeout(() => handleSend(nextMsg.message), 300);
+        }
+      }
     }
 
   };
@@ -2559,7 +2567,8 @@ export function WebChatPage({ sessionId: initialSessionId, avatars, onSessionCre
     setAttachedFiles(prev =>
       prev.map(f => f.id === fileInfo.id ? { ...f, status: "uploading" as const, progress: 0 } : f)
     );
-    setTimeout(tick, 100);
+    // ★ M4：首次 tick 也必须纳入 timersRef，否则卸载后仍触发 setState
+    timersRef.current.push(setTimeout(tick, 100));
   };
 
   // Attach file — validates, generates preview, starts upload

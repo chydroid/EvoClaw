@@ -2264,9 +2264,9 @@ export class AgentModelExecutor {
       for (const [key, val] of this.pendingOperations) {
         if (val.sessionId === sessionId) this.pendingOperations.delete(key);
       }
-      // 清理会话级上下文引擎缓存与 abort 控制器，避免跨会话泄漏
+      // 清理会话级上下文引擎缓存；abort 控制器属于在途轮次生命周期（F5），
+      // 不可由 clearChatHistory 直接抹除——否则在途轮次无法 abort 且 isSessionBusy 假空闲。
       this._contextEngineResults.delete(sessionId);
-      this.sessionAbortControllers.delete(sessionId);
       this.sessionToolGroups.delete(sessionId);
       this._tailMemoryCache.delete(sessionId);
       this._bootstrapPrefixBySession.delete(sessionId);
@@ -2286,9 +2286,8 @@ export class AgentModelExecutor {
       this.pendingOperations.clear();
       this.reflectionHistory.clear();
       this.activityStreams.clear();
-      // 全局清理：上下文引擎缓存与 abort 控制器一并清空
+      // 全局清理：上下文引擎缓存一并清空；abort 控制器留给在途轮次自行清理（F5）
       this._contextEngineResults.clear();
-      this.sessionAbortControllers.clear();
       this.sessionToolGroups.clear();
       this._bootstrapPrefixBySession.clear();
       this._chainContextBySession.clear();
@@ -4167,6 +4166,7 @@ export class AgentModelExecutor {
       registry: this.registry,
       memoryHub: this.memoryHub,
       compactionManager: this.compactionManager,
+      compactHistory: async (sid) => compactConversationHistoryFn(this.getSessionPersistenceDeps(), sid),
       sessionManager: this.sessionManager,
       executionCheckpointStore: this.executionCheckpointStore,
       humanApprovalManager: this.humanApprovalManager ?? undefined,

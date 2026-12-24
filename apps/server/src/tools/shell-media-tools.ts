@@ -470,15 +470,20 @@ export function runPythonScriptAsync(
       }
     }, timeoutMs);
 
+    // ★ F17：与 execute_code / 主 shell 路径同口径，每流一个 StringDecoder，
+    // 避免 CJK/emoji 跨 chunk 截断被 data.toString() 替换成 U+FFFD。
+    const stdoutDecoder = new StringDecoder("utf-8");
+    const stderrDecoder = new StringDecoder("utf-8");
+
     child.stdout?.on("data", (data: Buffer) => {
-      stdout += data.toString();
+      stdout += stdoutDecoder.write(data);
       if (stdout.length > 20 * 1024 * 1024) {
         try { child.stdout?.destroy(); } catch { /* ignore */ }
       }
     });
 
     child.stderr?.on("data", (data: Buffer) => {
-      stderr += data.toString();
+      stderr += stderrDecoder.write(data);
       if (stderr.length > 20 * 1024 * 1024) {
         try { child.stderr?.destroy(); } catch { /* ignore */ }
       }
@@ -496,6 +501,8 @@ export function runPythonScriptAsync(
       if (!settled) {
         settled = true;
         clearTimeout(timer);
+        stdout += stdoutDecoder.end();
+        stderr += stderrDecoder.end();
         if (code === 0) {
           resolve(stdout);
         } else {

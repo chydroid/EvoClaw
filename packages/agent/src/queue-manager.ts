@@ -419,6 +419,7 @@ export class QueueManager {
       item.status = "failed";
       item.error = error;
       this.processing.delete(itemId);
+      this.persistQueue(item.sessionId);
 
       this.eventBus.publish(
         "queue.item_failed",
@@ -436,6 +437,7 @@ export class QueueManager {
     item.status = "pending";
     item.error = error;
     this.processing.delete(itemId);
+    this.persistQueue(item.sessionId);
 
     this.eventBus.publish(
       "queue.item_retry",

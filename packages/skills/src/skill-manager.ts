@@ -78,6 +78,8 @@ interface PendingInstallEntry {
   ocMeta: OpenClawSkillMeta | undefined;
   skillDir: string;
   requestId: string;
+  /** ★ S6：同一安装中可能并行产生多个审批请求，全部记录避免孤儿请求 */
+  requestIds?: string[];
   createdAt: number;
 }
 
@@ -720,14 +722,19 @@ export class SkillManager {
     // 不走 Phase 6 回滚（pending 非 critical 错误），保留注册以便续跑。
     const pendingStep = installReport.steps.find(s => s.pendingRequestId);
     if (pendingStep?.pendingRequestId) {
+      // ★ S6：把全部待审批步骤的 requestId 一并登记，避免只处理第一个造成孤儿权限请求。
+      const pendingRequests = installReport.steps
+        .map(s => s.pendingRequestId)
+        .filter((id): id is string => Boolean(id));
       this.pendingInstallScripts.set(skillPath, {
         skill, parsed, ocMeta, skillDir,
         requestId: pendingStep.pendingRequestId,
+        requestIds: pendingRequests,
         createdAt: Date.now(),
       });
-      this.lastPendingInstallRequestId = pendingStep.pendingRequestId;
+      this.lastPendingInstallRequestId = pendingRequests[pendingRequests.length - 1];
       process.stdout.write(
-        `[SkillManager] Skill "${skill.name}" registered; install scripts awaiting approval (request ${pendingStep.pendingRequestId})\n`
+        `[SkillManager] Skill "${skill.name}" registered; install scripts awaiting approval (request ${this.lastPendingInstallRequestId})\n`
       );
       return skill;
     }
@@ -769,24 +776,36 @@ export class SkillManager {
     await this.eventBus.publish(SystemEvents.SKILL_INSTALLED, skill, "skill-manager");
 
     // ── Round 7: 写入 origin.json 建立信任链 ──
-    // 自动推断来源：bundled 目录视为官方内置，其余视为本地安装
+    this.writeSkillOrigin(skill, skillDir);
+
+    return skill;
+  }
+
+  /**
+   * 写入 origin.json 建立完整性信任链（首次安装 / 审批续跑 / 来源覆盖共用）。
+   * 自动推断来源：bundled 目录视为官方内置，其余视为本地安装。
+   * 非致命错误：信任链缺失但技能仍可用。
+   */
+  private writeSkillOrigin(
+    skill: Skill,
+    skillDir: string,
+    sourceOverride?: SkillOrigin["source"],
+    sourceUrlOverride?: string,
+  ): void {
     try {
       const isBundled = skillDir.includes(path.sep + "bundled" + path.sep) || skillDir.includes("\\bundled\\");
       writeOriginJson(skillDir, {
         skillId: skill.id,
         name: skill.name,
         version: skill.version || "0.0.0",
-        source: isBundled ? "bundled" : "local",
-        sourceUrl: skill.installPath,
+        source: sourceOverride ?? (isBundled ? "bundled" : "local"),
+        sourceUrl: sourceUrlOverride ?? skill.installPath,
         installedAt: new Date().toISOString(),
         installedBy: "system",
       });
     } catch (e) {
       process.stderr.write(`[SkillManager] Failed to write origin.json for ${skill.name}: ${e}\n`);
-      // 非致命错误：信任链缺失但技能仍可用
     }
-
-    return skill;
   }
 
   /**
@@ -889,6 +908,8 @@ export class SkillManager {
       if (depStep.errors.length > 0) {
         installReport.errors.push(...depStep.errors);
       }
+      // ★ S6：任一环节产生待审批请求立即短路，绝不继续执行后续安装/构建脚本。
+      if (depStep.pendingRequestId) return installReport;
     }
 
     // 4b. Execute openclaw.install script
@@ -899,6 +920,7 @@ export class SkillManager {
         if (installStep.errors.length > 0) {
           installReport.errors.push(...installStep.errors);
         }
+        if (installStep.pendingRequestId) return installReport;
       } else if (Array.isArray(ocMeta.install)) {
         const currentOs = process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
         for (const spec of ocMeta.install) {
@@ -908,6 +930,7 @@ export class SkillManager {
             if (installStep.errors.length > 0) {
               installReport.errors.push(...installStep.errors);
             }
+            if (installStep.pendingRequestId) return installReport;
             if (installStep.status === "success") break; // First successful install is enough
           }
         }
@@ -921,6 +944,7 @@ export class SkillManager {
       if (buildStep.errors.length > 0) {
         installReport.errors.push(...buildStep.errors);
       }
+      if (buildStep.pendingRequestId) return installReport;
     }
 
     // ── Phase 5: Post-install verification ──
@@ -993,12 +1017,16 @@ export class SkillManager {
     const pendingStep = report.steps.find(s => s.pendingRequestId);
     if (pendingStep?.pendingRequestId) {
       // 仍在等待审批（窗口过期等）→ 刷新条目，再次上抛。
+      const pendingRequests = report.steps
+        .map(s => s.pendingRequestId)
+        .filter((id): id is string => Boolean(id));
       entry.requestId = pendingStep.pendingRequestId;
+      entry.requestIds = pendingRequests;
       entry.createdAt = Date.now();
-      this.lastPendingInstallRequestId = pendingStep.pendingRequestId;
+      this.lastPendingInstallRequestId = pendingRequests[pendingRequests.length - 1];
       return skill;
     }
-    // 审批通过、脚本执行完成 → 清表，补发安装事件。
+    // 审批通过、脚本执行完成 → 清表、补发安装事件、补齐完整性信任链（F10）。
     this.pendingInstallScripts.delete(skillPath);
     if (report.warnings.length > 0 || report.steps.some(s => s.warnings.length > 0)) {
       process.stderr.write(`[SkillManager] Install (resumed) completed with warnings for "${skill.name}": ${[
@@ -1007,6 +1035,7 @@ export class SkillManager {
       ].join("; ")}\n`);
     }
     await this.eventBus.publish(SystemEvents.SKILL_INSTALLED, skill, "skill-manager");
+    this.writeSkillOrigin(skill, skillDir);
     return skill;
   }
 
@@ -1061,15 +1090,7 @@ export class SkillManager {
     if (!skill || !skill.installPath) return false;
     const skillDir = path.dirname(skill.installPath);
     try {
-      writeOriginJson(skillDir, {
-        skillId: skill.id,
-        name: skill.name,
-        version: skill.version || "0.0.0",
-        source,
-        sourceUrl,
-        installedAt: new Date().toISOString(),
-        installedBy: "system",
-      });
+      this.writeSkillOrigin(skill, skillDir, source, sourceUrl);
       return true;
     } catch {
       return false;

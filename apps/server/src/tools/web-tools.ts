@@ -599,8 +599,9 @@ export function registerWebTools(
       const pageTitle = titleMatch ? titleMatch[1].trim() : redirectUrl;
       // 大页截断 + 全文落盘 + 回读指引（对标 hermes web_tools_truncate.py，默认预算 5000）
       const rendered = renderFetchedText(plainText, redirectUrl, maxLength);
-      // 抓取缓存（opt-in）：仅成功抓取后写入；命中路径在 SSRF 校验之后（见函数开头）
-      extractCache?.set(redirectUrl, { title: pageTitle, text: plainText });
+      // 抓取缓存（opt-in）：仅成功抓取后写入；★ F20：读写同用请求 url 作为键，
+      // 否则重定向后的 redirectUrl 永不命中缓存（get(url) 与 set(redirectUrl) 错位）。
+      extractCache?.set(url, { title: pageTitle, text: plainText });
       return {
         url: redirectUrl,
         title: pageTitle,

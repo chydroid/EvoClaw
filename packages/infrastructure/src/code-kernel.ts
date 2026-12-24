@@ -574,10 +574,13 @@ export class CodeKernelRegistry {
     let reused = false;
     let stateReset = false;
     if (kernel) {
-      if (options.reset || kernel.dead()) {
+      // ★ F13：显式 reset 必须一律 teardown（旧进程组/tmpDir 不能被并发 cell 拴住而泄漏）；
+      // 仅进程自然死亡时保留 attached===0 守卫避免并发 cell 竞态。
+      const explicitReset = Boolean(options.reset);
+      if (explicitReset || kernel.dead()) {
         stateReset = true;
         this.kernels.delete(key);
-        if (kernel.attached === 0) kernel.teardown();
+        if (explicitReset || kernel.attached === 0) kernel.teardown();
         kernel = undefined;
       } else {
         reused = true;

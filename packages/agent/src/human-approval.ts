@@ -659,8 +659,20 @@ export class HumanApprovalManager {
             this.clearPendingTimeout(id);
             resolver.resolve(autoAllow ? "approved" : "rejected");
             this.approvalResolvers.delete(id);
+          } else if (autoAllow) {
+            // 生产 HITL 走 registerPendingApproval（无 resolver，模型下一轮重试同一调用）。
+            // 与 approve() 一致补发一次性 5 分钟信任规则，否则「超时自动放行」只是
+            // 把记录标成 approved，重试仍会被 requiresApproval 拦下形成无限审批循环。
+            this.addTrustRule({
+              toolName: pending.toolName,
+              argsHash: stableHash(pending.toolArgs),
+              trustedBy: "timeout",
+              createdAt: now,
+              expiresAt: now + 5 * 60 * 1000,
+            });
           }
           this.recordDecision(pending, autoAllow ? "approved" : "expired", "timeout");
+          this.markDirty();
         }
       }
       // Clean up old non-pending approvals (keep for 1 hour)

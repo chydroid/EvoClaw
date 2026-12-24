@@ -278,17 +278,16 @@ export class SourceUpdater {
       receipt.finishedAt = new Date().toISOString();
       if (error) receipt.error = summarize(error);
       this.writeReceipt(receipt);
-      this.clearIntent();
+      this.clearIntent(receipt.attemptId);
       if (locked) lock.release();
       return receipt;
     };
 
-    // 意图记录：在第一次 worktree 写入（merge --ff-only）之前落盘，崩溃后仍可判定"更新进行到哪一步"。
-    this.writeIntent(receipt.attemptId, branch, "pending");
-
     try {
       await lock.acquire(this.timeoutMs); // apply 专属锁（与下方 rollback 各自的 finalize 独立）
       locked = true;
+      // ★ F16：意图标记移入锁内，避免并发 apply 串扰；clearIntent 按 attemptId 校验后清除。
+      this.writeIntent(receipt.attemptId, branch, "pending");
 
       // 阶段 1：preflight — clean worktree + 不领先远端 + 仓库存在
       const status = await this.getStatus(true);
@@ -465,9 +464,15 @@ export class SourceUpdater {
     }
   }
 
-  private clearIntent(): void {
+  private clearIntent(attemptId?: string): void {
     try {
-      fs.rmSync(path.join(this.stateDir, "intent.json"), { force: true });
+      const intentPath = path.join(this.stateDir, "intent.json");
+      if (attemptId) {
+        const current = JSON.parse(fs.readFileSync(intentPath, "utf-8")) as { attemptId?: string };
+        // 只清除本次 attempt 的意图标记，避免清掉后续并发 apply 的标记
+        if (current.attemptId !== attemptId) return;
+      }
+      fs.rmSync(intentPath, { force: true });
     } catch {
       // ignore
     }

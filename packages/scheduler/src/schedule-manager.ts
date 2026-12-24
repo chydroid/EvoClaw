@@ -909,7 +909,7 @@ export class ScheduleManager {
         // graceMinutes===0：显式永不补跑——槽位全部记账 missed（skipped, never catch-up）
         const missed = countMissedSlots(task.cronExpression, anchorMs, now, effectiveSchedulerTimezone(task.timezone));
         if (missed.count > 0) {
-          this.bookMissed(task, missed.count, "skipped, grace_minutes=0 (never catch up)", now);
+          this.bookMissed(task, missed.count, "skipped, grace_minutes=0 (never catch up)", now, missed.capped);
           task.nextRun = new Date(now);
           changed = true;
         }
@@ -923,7 +923,7 @@ export class ScheduleManager {
       if (catchUp) {
         // 折叠补跑：补跑最新一次，其余 (count-1) 槽位记账 missed ×N（collapsed）
         if (missed.count > 1) {
-          this.bookMissed(task, missed.count - 1, "collapsed into one catch-up run", now);
+          this.bookMissed(task, missed.count - 1, "collapsed into one catch-up run", now, missed.capped);
         }
         task.pendingSlot = {
           scheduledAt: new Date(missed.lastMissedAt ?? anchorMs).toISOString(),
@@ -941,7 +941,7 @@ export class ScheduleManager {
       } else {
         // catch_up 关：跳过全部过期槽位，记账 missed ×N（skipped, catch-up off）
         if (missed.count > 0) {
-          this.bookMissed(task, missed.count, "skipped, catch-up off", now);
+          this.bookMissed(task, missed.count, "skipped, catch-up off", now, missed.capped);
         }
         task.nextRun = new Date(now);
         changed = true;
@@ -960,6 +960,7 @@ export class ScheduleManager {
     count: number,
     detail: string,
     nowMs: number,
+    capped = false,
   ): void {
     if (this.executionStore) {
       this.executionStore.recordExecution({
@@ -967,7 +968,8 @@ export class ScheduleManager {
         runAt: new Date(nowMs),
         status: "missed",
         missedCount: count,
-        outputSummary: `missed ×${count} (capped): ${detail}`,
+        // ★ M6：只有真正被上限截断时才标 (capped)，误导性标记会污染 missed 审计。
+        outputSummary: `missed ×${count}${capped ? " (capped)" : ""}: ${detail}`,
       });
     } else {
       process.stderr.write(`[ScheduleManager] Task "${task.name}" (${task.id}) missed ×${count}: ${detail}\n`);

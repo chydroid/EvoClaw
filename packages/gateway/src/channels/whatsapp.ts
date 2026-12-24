@@ -258,8 +258,12 @@ export class WhatsAppAdapter implements ChannelAdapter {
       return;
     }
 
-    // 验证 Meta 签名（appSecret 已配置）
-    if (rawBody !== undefined) {
+    // 验证 Meta 签名（appSecret 已配置，fail-closed：无原始字节一律拒绝）
+    if (rawBody === undefined) {
+      console.warn("[WhatsApp] Webhook rejected: missing rawBody for signature verification");
+      return;
+    }
+    {
       const sigHeader = headers?.["x-hub-signature-256"];
       if (!sigHeader || !sigHeader.startsWith("sha256=")) {
         console.warn("[WhatsApp] Webhook rejected: missing or invalid X-Hub-Signature-256 header");

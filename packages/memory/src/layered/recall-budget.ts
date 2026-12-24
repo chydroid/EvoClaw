@@ -92,6 +92,9 @@ export function applyRecallBudget<T>(
           ? truncatedText.slice(0, remaining - 3) + "..."
           : truncatedText.slice(0, remaining);
         truncated = true;
+        // ★ M7：这一条虽被总预算截断，仍属 truncated 而非 dropped，补计 truncatedCount 后退出。
+        truncated = true;
+        result.truncatedCount++;
         result.items.push({
           ...item,
           _truncated: truncated,

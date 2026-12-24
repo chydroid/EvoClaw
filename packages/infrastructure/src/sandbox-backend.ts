@@ -127,7 +127,13 @@ export class LocalSandboxBackend implements ISandboxBackend {
     script: string,
     options?: SandboxScriptOptions,
   ): Promise<SandboxResult> {
+    // ★ F23：先校验策略再落盘临时脚本；否则限制性策略下既越界写盘又必然拒掉脚本自身路径。
+    const cwd = options?.workdir ?? process.cwd();
     const interpreter = this.resolveInterpreter(options?.interpreter ?? "node");
+    const probeCmd = [interpreter, "placeholder"];
+    const policyError = this.validatePolicy(probeCmd, options?.policy, options?.workdir);
+    if (policyError) return this.errorResult(policyError);
+
     // node 解释器下按脚本模块形态选扩展名：
     // 出现 `require(`（CommonJS 用法）→ .cjs（ESM 作用域里 require 不存在，
     // 评测事故 2026-10-15：模型写 require('fs') 被当 ESM 跑 → ReferenceError 死循环）。
@@ -135,10 +141,7 @@ export class LocalSandboxBackend implements ISandboxBackend {
     const cjsStyle = /\brequire\s*\(/.test(script);
     const ext = interpreter === "node" ? (cjsStyle ? "cjs" : "mjs") : "py";
     // 将脚本写入临时文件，通过解释器执行
-    const tmpFile = path.join(
-      options?.workdir ?? process.cwd(),
-      `.sandbox-script-${randomUUID()}.${ext}`,
-    );
+    const tmpFile = path.join(cwd, `.sandbox-script-${randomUUID()}.${ext}`);
     try {
       fs.writeFileSync(tmpFile, script, { encoding: "utf-8" });
       const cmd = interpreter === "node" ? ["node", tmpFile] : [interpreter, tmpFile];

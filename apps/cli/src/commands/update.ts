@@ -124,13 +124,26 @@ export function register(program: Command, _shared: (c: Command) => Command, _ap
         return;
       }
 
-      console.log(section("EvoClaw Update"));
+      // ★ F19：--json 模式禁止打印人类可读横幅/状态，否则脚本 JSON.parse 失败
+      if (!opts.json) {
+        console.log(section("EvoClaw Update"));
+      }
       const status = await updater.check();
-      for (const line of statusLine(status)) console.log(line);
+      if (opts.json) {
+        // 前置门不满足时也输出结构化 JSON，保证 --json 契约始终可解析
+        if (status.error || status.dirty || status.ahead > 0) {
+          console.log(JSON.stringify({ status: "blocked", reason: status.error ?? (status.dirty ? "dirty" : "ahead"), ...status }, null, 2));
+          return;
+        }
+      } else {
+        for (const line of statusLine(status)) console.log(line);
+      }
       if (status.error || status.dirty || status.ahead > 0) return;
 
-      if (!opts.yes && !opts.force) {
-        console.log(c("yellow", "  --check 仅预览；应用更新请加 --yes（不静默安装）"));
+      // ★ F19：--force 只透传给 updater.apply（跳过"已是最新"），不绕过 --yes 确认门
+      if (!opts.yes) {
+        if (opts.json) console.log(JSON.stringify({ status: "needs_confirmation", message: "应用更新请加 --yes（不静默安装）" }, null, 2));
+        else console.log(c("yellow", "  --check 仅预览；应用更新请加 --yes（不静默安装）"));
         return;
       }
 

@@ -390,7 +390,16 @@ export class GatewayServer {
 
   private setupMiddleware(): void {
     this.app.use(cors({ origin: this.config.corsOrigins, credentials: true }));
-    this.app.use(express.json({ limit: "10mb" }));
+    // ★ 2026-12-23 审计：webhook 签名（Feishu/Slack/WhatsApp）校验的是原始 HTTP 字节，
+    //   必须在 body-parser 的 verify 回调里捕获 rawBody；否则退回 JSON.stringify(req.body)
+    //   会因空白/键序/转义差异导致合法签名被误判为伪造。
+    this.app.use(express.text({ type: ["text/xml", "application/xml"], limit: "10mb" }));
+    this.app.use(express.json({
+      limit: "10mb",
+      verify: (req, _res, buf) => {
+        (req as Request & { rawBody?: string }).rawBody = buf.toString("utf8");
+      },
+    }));
     this.app.use(express.urlencoded({ extended: true }));
 
     // Handle JSON parse errors gracefully

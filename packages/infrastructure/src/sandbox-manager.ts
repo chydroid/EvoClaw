@@ -306,14 +306,16 @@ export class SandboxManager {
   }
 
   async listBackends(): Promise<Array<{ type: SandboxBackendType; available: boolean }>> {
-    const [dockerAvailable, processAvailable] = await Promise.all([
+    const [dockerAvailable, processAvailable, singularityAvailable] = await Promise.all([
       this.dockerSandbox.isAvailable(),
       this.localBackend.isAvailable(),
+      // ★ F11：原 `!!(process.env.SANDBOX_SINGULARITY_IMAGE || true)` 恒 true
+      // （同类 ssh bug 已修），无 apptainer/singularity 的机器仍上报 available:true。
+      new SingularitySandbox(process.env.SANDBOX_SINGULARITY_IMAGE
+        ? { image: process.env.SANDBOX_SINGULARITY_IMAGE } : undefined).isAvailable(),
     ]);
     // 2026-10-15 P3-5：ssh 需配置才可用——原恒 true 会让调用方误判后端存在
     const sshAvailable = process.env.SANDBOX_SSH_HOST ? true : false;
-    // 云端后端可用性检查
-    const singularityAvailable = !!(process.env.SANDBOX_SINGULARITY_IMAGE || true); // CLI 驱动，运行时检查
     const modalAvailable = !!process.env.MODAL_API_KEY;
     const daytonaAvailable = !!process.env.DAYTONA_API_KEY;
     const vercelAvailable = !!process.env.VERCEL_API_KEY;

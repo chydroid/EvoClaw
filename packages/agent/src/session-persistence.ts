@@ -6,7 +6,7 @@ import * as path from "path";
 import type { MemoryEntry, MemorySearchQuery, MemorySearchResult, PluginManager } from "@evoclaw/core";
 import { estimateMessagesTokens } from "./error-classifier";
 import { redactContent, redactMetadata } from "./transcript-redactor";
-import type { CompactionManager } from "./compaction-manager";
+import type { CompactionManager, CompactionSummary } from "./compaction-manager";
 import type { AgentLifecycleManager } from "./agent-lifecycle";
 import type { SessionManager } from "./session-manager";
 import { shouldIdleCompact, idleFloorTokens, type IdleCompactionTracker } from "./idle-compaction";
@@ -45,7 +45,7 @@ const persistFailureCounts = new Map<string, number>();
  * 在飞 promise 登记于此，后到者等待同一次结果，绝不双跑摘要。
  * 进程级 Map，重启自然清空（与 usage anchor 同生命周期）。
  */
-const compactionInflight = new Map<string, Promise<void>>();
+const compactionInflight = new Map<string, Promise<boolean>>();
 
 /** R15：超阈值但被跳过门（冷却/反抖）挡住时，按 (会话, 原因) 去重的阻塞警告。 */
 const blockedWarnKeys = new Set<string>();
@@ -516,14 +516,17 @@ export function needsCompactionProbe(
   }
 }
 
-/** Compact conversation history by summarizing older turns and keeping recent ones */
+/**
+ * Compact conversation history by summarizing older turns and keeping recent ones.
+ * ★ F2：返回是否真的提交压缩，供 idle 路径记账与回报（拒绝/跳过时不得虚报「已压缩」）。
+ */
 export async function compactConversationHistory(
   deps: SessionPersistenceDeps,
   sessionId: string,
   keepRecentTurns: number = 3,
-): Promise<void> {
+): Promise<boolean> {
   const history = deps.conversationHistory.get(sessionId);
-  if (!history || history.length <= keepRecentTurns * 2) return;
+  if (!history || history.length <= keepRecentTurns * 2) return false;
 
   // ★ R15（hermes _acquire_compression_lease 最小对位）：per-session 单飞。
   // idle 压缩（maybeIdleCompact）与 overflow 压缩（fix-1 恢复路径）可交叠
@@ -533,7 +536,7 @@ export async function compactConversationHistory(
     const inflight = compactionInflight.get(sessionId);
     if (inflight) {
       await inflight.catch(() => { /* 前次结果已定（成/败都不影响本次判定依据：history） */ });
-      return; // 前次刚压缩完或仍在跑 → 本轮不重复；下轮再判
+      return false; // 前次刚压缩完或仍在跑 → 本轮不重复；下轮再判
     }
   }
 
@@ -543,16 +546,14 @@ export async function compactConversationHistory(
   // 此前自动路径零记账零跳过门——坏摘要 provider/坏 transcript 时逐轮重烧 LLM 摘要。
   if (deps.compactionManager?.shouldSkipCompaction()) {
     warnBlockedOverThreshold(sessionId);
-    return;
+    return false;
   }
 
   // 单飞登记：本次压缩的 promise 挂到会话上（等待方共享同一次结果）。
-  const compactionPromise = (async () => {
-    await runCompactionBody(deps, sessionId, keepRecentTurns);
-  })();
+  const compactionPromise = runCompactionBody(deps, sessionId, keepRecentTurns);
   compactionInflight.set(sessionId, compactionPromise);
   try {
-    await compactionPromise;
+    return await compactionPromise;
   } finally {
     compactionInflight.delete(sessionId);
   }
@@ -595,9 +596,9 @@ async function runCompactionBody(
   deps: SessionPersistenceDeps,
   sessionId: string,
   keepRecentTurns: number,
-): Promise<void> {
+): Promise<boolean> {
   const history = deps.conversationHistory.get(sessionId) || [];
-  if (history.length <= keepRecentTurns * 2) return;
+  if (history.length <= keepRecentTurns * 2) return false;
 
   // ── R11 GAP-4：压缩前 fail-closed 门（对标 hermes conversation_compression_checkpoint）──
   // 持久层静默失败未恢复（会话有落盘失败记录且此后无一次成功落盘）→ 拒绝压缩：
@@ -609,7 +610,7 @@ async function runCompactionBody(
       `[SessionPersistence] Compaction BLOCKED for session "${sessionId}": ${persistFailures} persist failure(s) since last successful write. ` +
       `Fix the persistence path (disk full / permissions / path), then the gate clears on the next successful append.\n`,
     );
-    return;
+    return false;
   }
 
   // ── R11 GAP-2：取用预压缩摘要（若窗口仍一致）。命中 → 跳过同步 LLM 摘要
@@ -623,24 +624,14 @@ async function runCompactionBody(
   const recentEntries = history.slice(tailStart);
   const olderEntries = history.slice(0, tailStart);
 
-  // ★ 2026-11-23 P2 接线：before_compaction（Memory Enhancer 借此在压缩前
-  //   落盘会话洞察；instructions 返回目前无消费方，仅透传结果不阻断压缩）。
-  if (deps.pluginManager?.hasHooks("before_compaction")) {
-    try {
-      await deps.pluginManager.runHooks({
-        type: "before_compaction",
-        context: { sessionId },
-        turnCount: olderEntries.length,
-        reason: deps.compactionReason ?? "auto",
-      });
-    } catch (err) {
-      process.stderr.write(`[SessionPersistence] before_compaction hook failed: ${err instanceof Error ? err.message : String(err)}\n`);
-    }
-  }
+  // ★ F1（2026-12-23 审计）：before_compaction / 长期记忆落盘 / compacted 生命周期
+  //   事件统一推迟到防膨胀提交门之后（见本函数末尾）——此前守卫拒绝提交
+  //   （history 原样保留）时这些副作用已经发生，对外谎报「已压缩」。
 
   // Use CompactionManager if available for richer summary with successor transcripts
   let summary = "";
   let successorId = sessionId;
+  let memoryCompaction: CompactionSummary | undefined;
   /** R15 遥测：本次摘要方法（prepared 命中 / llm 成功 / rule 回退）。 */
   let summaryMethod: "prepared" | "llm" | "rule" = "rule";
   // ── R11 GAP-2：预压缩摘要已在切分前取用（见上方 prepared）；命中则跳过同步 LLM 摘要。
@@ -693,35 +684,9 @@ async function runCompactionBody(
 
     summary = deps.compactionManager.buildSuccessorPrompt(compaction);
     successorId = compaction.successorSessionId;
-
-    // Flush to long-term memory
-    if (deps.memoryHub) {
-      const memEntry = deps.compactionManager.buildMemoryEntry(compaction);
-      const longTerm = deps.memoryHub.getLongTerm();
-      longTerm.store({
-        content: memEntry.content,
-        type: memEntry.type,
-        metadata: {
-          source: memEntry.metadata.source,
-          sessionId,
-          userId: "default",
-          tags: memEntry.metadata.tags,
-          importance: memEntry.metadata.importance,
-          associations: [],
-          entities: [],
-        },
-        ttl: 30 * 24 * 3600 * 1000,
-        embedding: null,
-        id: "",
-        createdAt: new Date(),
-        accessedAt: new Date(),
-      }).catch((err: unknown) => process.stderr.write(`[SessionPersistence] Memory flush failed: ${err}\n`));
-    }
-
-    // Emit lifecycle event
-    if (deps.lifecycleManager) {
-      deps.lifecycleManager.compacted(sessionId, olderEntries.length, successorId);
-    }
+    // ★ F1：内存条目留到提交后才落盘；此处只暂存（buildSummary 的副作用是链记录，
+    //   守卫拒绝时不会有记忆/生命周期副作用）。
+    memoryCompaction = compaction;
   } else {
     // Fallback to simple compaction
     if (prepared) {
@@ -870,7 +835,7 @@ async function runCompactionBody(
       );
       deps.compactionManager?.recordSummaryFailure("transient");
       emitCompactionAttemptRecord({ sessionId, trigger: deps.compactionReason ?? "auto", outcome: "refused_would_grow", method: summaryMethod, tokensBefore, tokensAfter });
-      return;
+      return false;
     }
     // 提交成功 → 记录压缩效果（有效压缩重置反抖计数；<10% 节省计 strike）+ 清阻塞警告去重。
     deps.compactionManager?.recordCompressionEffect(tokensBefore, tokensAfter);
@@ -886,6 +851,45 @@ async function runCompactionBody(
   // R11 GAP-2：压缩成功 = 会话边界 → 丢弃预压缩候选（若有残余/在飞 pass）。
   discardPreparedCompaction(sessionId);
   process.stdout.write(`[SessionPersistence] Compacted session "${sessionId}" -> "${successorId}": ${olderEntries.length} older turns summarized, ${recentEntries.length} recent turns kept.\n`);
+
+  // ★ F1：仅在提交成功后触发 before_compaction / 长期记忆落盘 / 生命周期事件
+  if (deps.pluginManager?.hasHooks("before_compaction")) {
+    try {
+      await deps.pluginManager.runHooks({
+        type: "before_compaction",
+        context: { sessionId },
+        turnCount: olderEntries.length,
+        reason: deps.compactionReason ?? "auto",
+      });
+    } catch (err) {
+      process.stderr.write(`[SessionPersistence] before_compaction hook failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    }
+  }
+  if (deps.compactionManager && memoryCompaction && deps.memoryHub) {
+    const memEntry = deps.compactionManager.buildMemoryEntry(memoryCompaction);
+    const longTerm = deps.memoryHub.getLongTerm();
+    longTerm.store({
+      content: memEntry.content,
+      type: memEntry.type,
+      metadata: {
+        source: memEntry.metadata.source,
+        sessionId,
+        userId: "default",
+        tags: memEntry.metadata.tags,
+        importance: memEntry.metadata.importance,
+        associations: [],
+        entities: [],
+      },
+      ttl: 30 * 24 * 3600 * 1000,
+      embedding: null,
+      id: "",
+      createdAt: new Date(),
+      accessedAt: new Date(),
+    }).catch((err: unknown) => process.stderr.write(`[SessionPersistence] Memory flush failed: ${err}\n`));
+  }
+  if (deps.compactionManager && deps.lifecycleManager) {
+    deps.lifecycleManager.compacted(sessionId, olderEntries.length, successorId);
+  }
 
   // ★ 2026-11-23 P2 接线：after_compaction（Memory Enhancer 记录压缩完成日志）。
   if (deps.pluginManager?.hasHooks("after_compaction")) {
@@ -924,6 +928,7 @@ async function runCompactionBody(
       accessedAt: new Date(),
     }).catch((err: unknown) => process.stderr.write(`[SessionPersistence] Failed to store compaction summary: ${err}\n`));
   }
+  return true;
 }
 
 // ── 空闲触发压缩（对标 hermes `_idle_compaction` + `_should_idle_compact`）──
@@ -1018,7 +1023,9 @@ export async function maybeIdleCompact(
     `for session "${sessionId}"\n`,
   );
 
-  await compactConversationHistory(deps, sessionId);
+  // ★ F2：仅当真提交压缩时才记账并回报 triggered，避免拒绝/写盘失败时虚报成功、抬高 floor。
+  const committed = await compactConversationHistory(deps, sessionId);
+  if (!committed) return { triggered: false, skipReason: "cooldown", idleGapSeconds, tokensBefore };
 
   const tokensAfter = estimateRequestTokens(deps, sessionId, systemPrompt);
   // 抬高下次 idle floor（#97239 不变量）。

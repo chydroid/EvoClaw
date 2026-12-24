@@ -155,8 +155,9 @@ const RATE_LIMIT_PATTERNS = [
 const AUTH_PATTERNS = [
   /invalid.api.key/i,
   /unauthorized/i,
-  /401/i,
-  /403/i,
+  // ★ F9：移除裸 /401/、/403/——5xx 响应体/无状态码文本中出现的数字（时间戳、
+  // request id、token 计数）会把健康 provider 误判 AUTH 拉黑 5 分钟；
+  // HTTP 状态码语义已由 resolveFailoverReason 按 statusCode 专门处理。
   /authentication/i,
   /auth.failed/i,
   /incorrect.api.key/i,

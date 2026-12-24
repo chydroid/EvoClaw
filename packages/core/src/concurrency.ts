@@ -46,6 +46,8 @@ export class Semaphore {
   private config: SemaphoreConfig;
   private available: number;
   private waiters: Waiter[] = [];
+  /** ★ F22：缩容时超发 permit 数。release() 先抵扣此计数，保证活跃持有者收敛到新上限。 */
+  private excessPermits = 0;
 
   constructor(maxConcurrency: number);
   constructor(config: Partial<SemaphoreConfig>);
@@ -106,6 +108,12 @@ export class Semaphore {
    * Release a permit back to the pool.
    */
   release(): void {
+    if (this.excessPermits > 0) {
+      // 缩容后的超发 permit 回收：不唤醒等待者，也不增加 available，
+      // 待活跃数降到新上限以下后恢复正常放行。
+      this.excessPermits--;
+      return;
+    }
     if (this.waiters.length > 0) {
       const waiter = this.waiters.shift()!;
       waiter.resolve();
@@ -131,9 +139,19 @@ export class Semaphore {
    * Adjust max concurrency dynamically.
    */
   setMaxConcurrency(max: number): void {
-    const diff = max - this.config.maxConcurrency;
+    const oldMax = this.config.maxConcurrency;
+    const oldAvailable = this.available;
+    const diff = max - oldMax;
     this.config.maxConcurrency = max;
-    this.available = Math.max(0, this.available + diff);
+    this.available = Math.max(0, oldAvailable + diff);
+    if (diff < 0) {
+      // 活跃持有者数 = oldMax - oldAvailable；缩容后最多允许 max 个，
+      // 超出的部分记入 excessPermits，在后续 release 中逐次抵扣。
+      const activeBefore = Math.max(0, oldMax - oldAvailable);
+      this.excessPermits = Math.max(this.excessPermits, activeBefore - max);
+    } else {
+      this.excessPermits = 0;
+    }
 
     // Wake up waiters if we increased capacity
     while (this.available > 0 && this.waiters.length > 0) {

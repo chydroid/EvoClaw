@@ -66,6 +66,8 @@ export interface SlashCommandDeps {
   registry: ServiceRegistry;
   memoryHub: MemoryHubLike | null;
   compactionManager: CompactionManager | null;
+  /** ★ F7：/compact 走真实压缩替换 conversationHistory，需要会话持久化依赖 */
+  compactHistory?: (sessionId: string) => Promise<boolean>;
   sessionManager: SessionManager | null;
   executionCheckpointStore?: ExecutionCheckpointStore;
   humanApprovalManager?: HumanApprovalManager;
@@ -492,7 +494,19 @@ export async function handleSlashCommand(
     }
 
     case "compact": {
-      if (deps.compactionManager) {
+      if (deps.compactHistory) {
+        const history = deps.conversationHistory.get(sessionId) || [];
+        if (history.length > 4) {
+          // ★ F7：此前只调 buildSummary() 写内存摘要链，从不替换 conversationHistory，
+          // 谎报「已压缩」而上下文与 token 分毫未减。改走真实压缩提交。
+          const committed = await deps.compactHistory(sessionId);
+          reply = committed
+            ? "✅ 对话历史已压缩。旧消息已摘要，最近轮次已保留。"
+            : "⚠ 压缩未执行（被持久层失败/反膨胀守卫/冷却挡住），历史保持不变。";
+        } else {
+          reply = "ℹ 对话历史较短，无需压缩。";
+        }
+      } else if (deps.compactionManager) {
         const history = deps.conversationHistory.get(sessionId) || [];
         if (history.length > 4) {
           deps.compactionManager.buildSummary(sessionId, history.filter(t => t.role === "user" || t.role === "assistant").map(t => ({
@@ -1268,8 +1282,8 @@ export async function handleSlashCommand(
           result = await deps.skillLearner.learnFromUrl(arg);
         } else if (isRecent) {
           const skillName = arg.split(/\s+/).slice(1).join(" ").trim() || "recent-workflow";
-          // 从对话历史提取
-          const history = deps.conversationHistory.get("default") ?? [];
+          // ★ F8：按真实 sessionId 取历史，非 default 会话此前永远空历史
+          const history = deps.conversationHistory.get(sessionId) ?? [];
           const convEntries = history.map((h: ConversationHistoryEntry) => ({
             role: (h.role === "assistant" ? "assistant" : h.role === "tool" ? "tool" : "user") as "user" | "assistant" | "tool",
             content: typeof h.content === "string" ? h.content : JSON.stringify(h.content ?? ""),
