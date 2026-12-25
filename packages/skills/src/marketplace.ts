@@ -619,10 +619,13 @@ export class SkillMarketplace {
         };
       }
 
-      // 准备安装目录
+      // 准备安装目录。旧版本目录不删除，改归档（AGENTS.md「Never delete; archive」），
+      // 且必须在扫描放行后再挪走——旧实现先 rmSync 再下载扫描，扫描拒绝时连可用版本也没了。
       const installDir = pathMod.join(this.config.cacheDir, "installed", name);
+      const archiveRoot = pathMod.join(this.config.cacheDir, "archive");
       if (fs.existsSync(installDir)) {
-        fs.rmSync(installDir, { recursive: true, force: true });
+        fs.mkdirSync(archiveRoot, { recursive: true });
+        fs.renameSync(installDir, pathMod.join(archiveRoot, `${name}-${Date.now()}`));
       }
       fs.mkdirSync(installDir, { recursive: true });
 
@@ -706,14 +709,30 @@ export class SkillMarketplace {
         };
       }
 
-      // Register with SkillManager if available
+      // Register with SkillManager if available.
+      // 注册失败不再吞掉：文件已落盘但未进索引 → 调用方（skill_install 工具/聊天链路）
+      // 会收到 success=false，而不是「安装成功」却 skill_list 里找不到。
       if (this.skillManager) {
+        const register = (this.skillManager as {
+          registerInstalledFromMarketplace?: (skillMdPath: string, slug?: string) => Promise<unknown>;
+          installSkill?: (skillMdPath: string) => Promise<unknown>;
+        });
         try {
-          await this.skillManager.installSkill(skillMdPath);
+          if (typeof register.registerInstalledFromMarketplace === "function") {
+            await register.registerInstalledFromMarketplace(skillMdPath, name);
+          } else if (typeof register.installSkill === "function") {
+            await register.installSkill(skillMdPath);
+          }
         } catch (regErr) {
           const msg = regErr instanceof Error ? regErr.message : String(regErr);
           process.stderr.write(`[SkillMarketplace] SkillManager registration failed for ${name}: ${msg}\n`);
-          // 注册失败不视为整体安装失败——文件已落盘，用户可后续手动修复
+          return {
+            success: false,
+            packageName: name,
+            version: targetVersion,
+            installedPath: skillMdPath,
+            error: `Skill downloaded and scanned, but registration failed: ${msg}`,
+          };
         }
       }
 

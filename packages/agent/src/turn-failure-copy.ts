@@ -220,6 +220,9 @@ export function exhaustedCopy(
 
 /** 各 non-transient reason 的终态指引（hermes _NONRETRYABLE_COPY 语义，中文本地化）。 */
 const NONRETRYABLE_COPY: Record<string, string> = {
+  context_overflow:
+    "本次输入规模已超出模型窗口，且自动压缩未能进一步缩减。请拆分输入/减少附件、开一个新会话（或执行 /compact），或切换到上下文窗口更大的模型。",
+  payload_too_large: COMPRESSION_EXHAUSTED_NOTICE,
   model_not_found:
     "模型 '{model}' 在 {label} 上不可用。请在模型设置中换一个模型，或核对模型名/前缀是否拼错。",
   format: "{label} 认为请求格式有误，模型未能应答。开一个新会话或换一个模型通常可以解决；若反复出现，请到 Ops 诊断页查看详情。",

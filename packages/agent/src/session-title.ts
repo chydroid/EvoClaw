@@ -29,7 +29,9 @@ const TITLE_SOURCE_RANK: Record<TitleSource, number> = {
   user: 3,
 };
 
-/** 机器生成的 opener 前缀（这些不派生标题）。 */
+import { isSyntheticUserRow } from "./synthetic-user";
+
+/** 机器生成的 opener 前缀（这些不派生标题）。与 synthetic-user 共用单一真相。 */
 const MACHINE_PREFIXES: ReadonlyArray<string> = [
   "[CONTEXT COMPACTION",
   "[CONVERSATION SUMMARY",
@@ -88,7 +90,7 @@ export function isTitleableUserMessage(message: string): boolean {
   if (typeof message !== "string") return false;
   const trimmed = message.trim();
   if (!trimmed) return false;
-  if (MACHINE_PREFIXES.some((p) => trimmed.startsWith(p))) return false;
+  if (MACHINE_PREFIXES.some((p) => trimmed.startsWith(p)) || isSyntheticUserRow(trimmed)) return false;
   if (isAttachmentOnlyOpener(message)) return false;
   return stripControlWrappers(trimmed).trim().length > 0;
 }

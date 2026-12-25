@@ -8,6 +8,7 @@ import {
 } from "@evoclaw/core";
 import { Script, createContext, runInContext, type Context } from "node:vm";
 import { spawn } from "child_process";
+import { buildChildEnv } from "@evoclaw/security";
 import * as path from "path";
 import * as fs from "fs";
 
@@ -326,12 +327,14 @@ export class SkillSandbox {
     }
 
     const timeout = policy.maxExecutionTime || 30000;
-    const env = { ...process.env };
+    // R41：不继承宿主全部 env（密钥默认不可见）；skill.config 是显式声明覆盖层。
+    const configOverlay: Record<string, string> = {};
     if (skill.config && typeof skill.config === "object") {
       for (const [k, v] of Object.entries(skill.config as Record<string, unknown>)) {
-        if (typeof v === "string" && !k.startsWith("_")) env[k] = v;
+        if (typeof v === "string" && !k.startsWith("_")) configOverlay[k] = v;
       }
     }
+    const env = buildChildEnv(configOverlay);
 
     // Prefer python3, fall back to python
     const pythonBin = this.resolvePythonBin();
@@ -530,16 +533,14 @@ export class SkillSandbox {
     }
 
     const timeout = policy.maxExecutionTime || 30000;
-    const env = { ...process.env };
-
-    // Pass skill config as environment variables
+    // R41：不继承宿主全部 env（密钥默认不可见）；skill.config 为显式声明覆盖层。
+    const configOverlay: Record<string, string> = {};
     if (skill.config && typeof skill.config === "object") {
       for (const [k, v] of Object.entries(skill.config as Record<string, unknown>)) {
-        if (typeof v === "string" && !k.startsWith("_")) {
-          env[k] = v;
-        }
+        if (typeof v === "string" && !k.startsWith("_")) configOverlay[k] = v;
       }
     }
+    const env = buildChildEnv(configOverlay);
 
     process.stdout.write(`[SkillSandbox] Executing: ${cmd.slice(0, 200)}\n`);
 
@@ -1243,7 +1244,7 @@ export class SkillSandbox {
             cwd: skillDir || undefined,
             timeout: 30000,
             encoding: "utf-8",
-            env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+            env: buildChildEnv({ PYTHONIOENCODING: "utf-8" }),
             windowsHide: true,
           }, (err: Error | null, stdout: string, stderr: string) => {
             if (err) { reject(err); } else { resolve(stdout); }

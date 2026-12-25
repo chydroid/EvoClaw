@@ -94,6 +94,9 @@ async function fetchBinary(
     headers: init.headers,
     body: init.body,
     signal: init.signal ?? AbortSignal.timeout(60_000),
+    // ★ R41（hermes e00535406f）：x-api-key / xi-api-key / x-goog-api-key
+    //   跨源重定向不会被 undici 剥除，307 还会重发文本 body。不跟随。
+    redirect: "manual",
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
@@ -560,6 +563,7 @@ export class GeminiTTSProvider implements TTSProvider {
       headers: { "Content-Type": "application/json", "x-goog-api-key": this.apiKey },
       body,
       signal: AbortSignal.timeout(60_000),
+      redirect: "manual", // ★ R41：key 不跟随重定向
     });
     if (!res.ok) {
       const errText = await res.text().catch(() => "");

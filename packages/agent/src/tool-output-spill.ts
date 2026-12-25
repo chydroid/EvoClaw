@@ -236,8 +236,9 @@ export function sanitizeExecResult(
   if (spilled.length > 0) {
     next.full_output_path = spilled[0].path;
     next.truncation_note =
-      `${spilled.map((s) => `${s.field} (${s.totalChars} chars)`).join(", ")} exceeded the capture window ` +
-      `(head+tail shown). Full text saved to ${spilled.map((s) => s.path).join(", ")} — ` +
+      `${spilled.map((s) => `${s.field} (${s.totalChars} chars)`).join(", ")} exceeded the ` +
+      `${maxChars}-char inline window (head+tail shown). Full captured text saved to ` +
+      `${spilled.map((s) => s.path).join(", ")} — ` +
       `read it with file_read or search it with code_search instead of re-running.`;
   }
   return next;

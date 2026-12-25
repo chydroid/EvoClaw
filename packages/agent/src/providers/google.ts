@@ -118,6 +118,8 @@ export class GoogleProvider implements ProviderPlugin {
             ...(this.config.headers ?? {}),
           },
           signal: AbortSignal.timeout(10000),
+          // ★ R41（hermes e00535406f）：不跟随重定向，防 key 跨源泄露。
+          redirect: "manual",
         });
         if (res.ok) {
           const data = (await res.json()) as { models?: Array<{ name: string; displayName?: string; supportedGenerationMethods?: string[] }> };
@@ -161,6 +163,7 @@ export class GoogleProvider implements ProviderPlugin {
         const res = await fetch(`${this.baseURL}/v1beta/models/${encodeURIComponent(modelId)}`, {
           headers: { "x-goog-api-key": apiKey, ...(this.config.headers ?? {}) },
           signal: AbortSignal.timeout(5000),
+          redirect: "manual", // ★ R41：同上，key 不跟随重定向
         });
         return res.ok;
       } catch {
@@ -623,7 +626,9 @@ export class GoogleProvider implements ProviderPlugin {
 
     for (let i = 0; i <= maxRetries; i++) {
       try {
-        const response = await fetch(url, init);
+        // ★ R41（hermes e00535406f）：x-goog-api-key 跨源重定向不会被剥，
+        //   307 还会重发 POST body（整个 prompt）。不跟随重定向。
+        const response = await fetch(url, { ...init, redirect: "manual" });
         if (response.ok || response.status < 500) return response;
         lastError = new Error(`HTTP ${response.status}`);
       } catch (err) {

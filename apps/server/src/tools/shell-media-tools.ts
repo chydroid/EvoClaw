@@ -200,6 +200,28 @@ const EBUSY_HINT =
   "`spawnSync ... EBUSY`（WorkBuddy 的 shim 目录导致），异步 `exec` / `spawn` 则正常。\n" +
   "若你的脚本里用了 execSync/spawnSync，请改成 Promise 形式的 exec/spawn（await 包裹）。";
 
+/**
+ * 安全序列化任意值（R41）：深度/长度有界、环检测，绝不抛异常。
+ * 用于子脚本协议行里的 `__evoclaw_log` 元素——它们是完全不可信的数据，
+ * 深嵌套会让 JSON.stringify 抛 RangeError。
+ */
+function safeStringify(value: unknown, maxLen = 2000): string {
+  try {
+    const seen = new WeakSet<object>();
+    const json = JSON.stringify(value, (_k, v: unknown) => {
+      if (v && typeof v === "object") {
+        if (seen.has(v as object)) return "[circular]";
+        seen.add(v as object);
+      }
+      return v;
+    });
+    if (json === undefined) return String(value);
+    return json.length > maxLen ? json.slice(0, maxLen) + "...[truncated]" : json;
+  } catch {
+    return "[unserializable value]";
+  }
+}
+
 function withEbusyHint(text: string): string {
   return /EBUSY/i.test(text) ? text + EBUSY_HINT : text;
 }
@@ -870,7 +892,7 @@ export function registerShellMediaTools(
             return {
               success: result.success,
               output: result.stdout.slice(0, MAX_CAPTURE_CHARS),
-              stderr: result.stderr.slice(0, 5000) || undefined,
+              stderr: result.stderr.slice(0, MAX_CAPTURE_CHARS) || undefined, // R41：与 output 同上限，交给下游 spill
               exitCode: result.exitCode,
               timedOut: result.timedOut,
               error: result.error,
@@ -901,7 +923,7 @@ export function registerShellMediaTools(
           return {
             success: result.success,
             output: result.stdout.slice(0, MAX_CAPTURE_CHARS),
-            stderr: result.stderr.slice(0, 5000) || undefined,
+            stderr: result.stderr.slice(0, MAX_CAPTURE_CHARS) || undefined, // R41：与 output 同上限，交给下游 spill
             exitCode: result.exitCode,
             timedOut: result.timedOut,
             error: result.error,
@@ -1066,6 +1088,8 @@ export function registerShellMediaTools(
         const stderrDecoder = new StringDecoder("utf-8");
         let stdout = "";
         let stderr = "";
+        let stdoutCapReached = false;
+        let stderrCapReached = false;
         let lastProgressTime = Date.now();
         const startTime = Date.now();
         const PROGRESS_INTERVAL = 30000; // 30s
@@ -1075,6 +1099,10 @@ export function registerShellMediaTools(
           stdout += chunk;
           if (stdout.length > 5 * 1024 * 1024) { // 5MB limit
             try { child.stdout?.destroy(); } catch {}
+            // ★ R41（hermes efcbd46029）：采集上限必须如实告知——否则下游会把
+            //   这份残本当全文落盘并写 "Full text saved"。用字段而非内联标记，
+            //   避免误触 isTruncatedOrSpilled 跳过 spill。
+            stdoutCapReached = true;
           }
 
           // 每30秒输出进度反馈
@@ -1092,6 +1120,7 @@ export function registerShellMediaTools(
           stderr += stderrDecoder.write(data);
           if (stderr.length > 5 * 1024 * 1024) {
             try { child.stderr?.destroy(); } catch {}
+            stderrCapReached = true;
           }
         });
 
@@ -1186,10 +1215,15 @@ export function registerShellMediaTools(
               // tail 的 0 掩盖）。仅 POSIX 包装路径非空。
               pipelineStatus: pipelineStatusCapture ?? undefined,
               output: withEbusyHint(output.slice(0, MAX_CAPTURE_CHARS)),
-              stderr: errorOutput.slice(0, 5000) || undefined,
+              // ★ R41（hermes efcbd46029 同源）：旧实现把 stderr 砍到 5000 字符，
+              //   而下游 sanitizeExecResult 的 spill 阈值是 48K——stderr 永远进不了
+              //   spill，5000 之后被静默丢弃。现在 stderr 用与 output 相同的捕获
+              //   上限，截断/落盘/头尾保留交给下游统一处理。
+              stderr: withEbusyHint(errorOutput.slice(0, MAX_CAPTURE_CHARS)) || undefined,
               command,
               cwd,
               backgroundPipeHeld: backgroundPipeHeld || undefined,
+              captureLimitReached: stdoutCapReached || stderrCapReached || undefined,
               ...hints,
             });
           } else {
@@ -1199,9 +1233,14 @@ export function registerShellMediaTools(
               pipelineStatus: pipelineStatusCapture ?? undefined,
               error: withEbusyHint((errorOutput.slice(0, 10000) || output.slice(0, 10000))),
               output: withEbusyHint(output.slice(0, MAX_CAPTURE_CHARS)),
+              // ★ R41：失败分支旧实现**没有 stderr 字段**（下游 spill 看不到错误流），
+              //   且 error 被硬切到 10K。现在带完整 stderr，由 sanitizeExecResult
+              //   统一头尾截断 + spill（error 仍作摘要）。
+              stderr: withEbusyHint(errorOutput.slice(0, MAX_CAPTURE_CHARS)) || undefined,
               command,
               cwd,
               backgroundPipeHeld: backgroundPipeHeld || undefined,
+              captureLimitReached: stdoutCapReached || stderrCapReached || undefined,
               ...hints,
             });
           }
@@ -1864,6 +1903,18 @@ export function registerShellMediaTools(
         // 实现「脚本 stdout 协议消息 → 宿主工具调用 → stderr 结果回传」的跨进程循环。
         // 脚本落在 workspace 内（与 shell_exec 的工作区约定一致），宿主 ESM 环境可直接 import 依赖。
         const workspaceForExec = fs.existsSync(workspaceDir) ? workspaceDir : process.cwd();
+        // 清扫历史残留：进程被杀/重启时正在跑的 .programmatic-*.mjs 会永久留在 workspace。
+        // 只清理 2 小时以前的（当前仍在运行的脚本年龄必然小于其超时上限）。
+        try {
+          const staleBefore = Date.now() - 2 * 3600_000;
+          for (const name of fs.readdirSync(workspaceForExec)) {
+            if (!/^\.programmatic-[0-9a-f]+\.mjs$/.test(name)) continue;
+            const full = path.join(workspaceForExec, name);
+            try {
+              if (fs.statSync(full).mtimeMs < staleBefore) fs.unlinkSync(full);
+            } catch { /* best-effort */ }
+          }
+        } catch { /* best-effort */ }
         const scriptFile = path.join(workspaceForExec, `.programmatic-${crypto.randomUUID().slice(0, 8)}.mjs`);
         fs.writeFileSync(scriptFile, scriptSource, "utf-8");
 
@@ -1975,39 +2026,79 @@ export function registerShellMediaTools(
         let stdoutBuf = "";
         let capturedStdout = "";
         let stderr = "";
+        let malformedProtocolLines = 0;
         const MAX_CAPTURE = 5 * 1024 * 1024;
+        // ★ R41（hermes 5c94cac49e）：单行缓冲上限。无换行的洪泛输出旧实现
+        //   无界累积（实测 80MB 单行 → heap 157MB）。超限丢弃该行剩余并计数。
+        const MAX_LINE_CHARS = 8 * 1024 * 1024;
+        let droppedLineBytes = 0;
+        let droppingLine = false;
         const processStdoutLine = (line: string): void => {
+          // ★ R41（hermes 0a189369a5 / 4497c687fe 同源）：子脚本能写出任意
+          //   JSON（`__evoclaw_log: "boom"` → .join 抛 TypeError；深嵌套 name
+          //   → String() 抛 RangeError）。这些异常发生在 `data` 事件回调里，
+          //   直接逃逸到 uncaughtException → 服务退出。解析整体 try/catch，
+          //   坏行降级为可见输出而不是崩溃。
+          try {
+            processStdoutLineInner(line);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (capturedStdout.length < MAX_CAPTURE) capturedStdout += `[programmatic parser dropped a malformed protocol line: ${msg}]\n`;
+            malformedProtocolLines++;
+          }
+        };
+        const processStdoutLineInner = (line: string): void => {
           const trimmed = line.trim();
           if (!trimmed.startsWith("{")) {
             // 非协议行（异常裸输出）：保留为可见输出
             if (capturedStdout.length < MAX_CAPTURE) capturedStdout += line + "\n";
             return;
           }
-          let msg: { __evoclaw_call?: { id: number; name: string; params?: Record<string, unknown>; token?: unknown }; __evoclaw_log?: unknown[] };
-          try { msg = JSON.parse(trimmed); } catch {
+          let parsed: unknown;
+          try { parsed = JSON.parse(trimmed); } catch {
             if (capturedStdout.length < MAX_CAPTURE) capturedStdout += line + "\n";
             return;
           }
-          if (msg.__evoclaw_call) {
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            if (capturedStdout.length < MAX_CAPTURE) capturedStdout += line + "\n";
+            return;
+          }
+          const msg = parsed as { __evoclaw_call?: unknown; __evoclaw_log?: unknown };
+          if (msg.__evoclaw_call !== undefined && msg.__evoclaw_call !== null) {
+            // 逐字段窄化：协议字段类型不对就按未认证拒绝，绝不 String() 任意值
+            const call = msg.__evoclaw_call as { id?: unknown; name?: unknown; params?: unknown; token?: unknown };
+            const callId = typeof call.id === "number" && Number.isFinite(call.id) ? call.id : 0;
             // 第一道门：来源认证。未带/带错 token 的协议行一律不派发。
-            if (!isValidProgrammaticToken(msg.__evoclaw_call.token)) {
-              reply(msg.__evoclaw_call.id, false, { success: false, error: "Unauthorized programmatic RPC request" });
+            if (!isValidProgrammaticToken(call.token)) {
+              reply(callId, false, { success: false, error: "Unauthorized programmatic RPC request" });
               rejectedCalls++;
               return;
             }
+            if (typeof call.name !== "string" || call.name.length === 0 || call.name.length > 256) {
+              reply(callId, false, { success: false, error: "Invalid programmatic RPC call name" });
+              rejectedCalls++;
+              return;
+            }
+            const callParams = call.params && typeof call.params === "object" && !Array.isArray(call.params)
+              ? call.params as Record<string, unknown>
+              : {};
             // 上限约束的是「积压队列深度」而非累计调用数：pendingCount 是生命周期
             // 累计值（只 ++ 从不 --），用它做上限会把「并发 ≤4 的 70 次顺序调用」
             // 误判为超限；队列长度才是真正的背压量（FORBIDDEN 调用不入队、不计数）。
             if (queue.length > MAX_PENDING) {
-              reply(msg.__evoclaw_call.id, false, { success: false, error: "too many pending programmatic calls" });
+              reply(callId, false, { success: false, error: "too many pending programmatic calls" });
               rejectedCalls++;
               return;
             }
-            queue.push({ id: msg.__evoclaw_call.id, name: String(msg.__evoclaw_call.name || ""), params: msg.__evoclaw_call.params ?? {} });
-            calledTools.push(msg.__evoclaw_call.name || "?");
+            queue.push({ id: callId, name: call.name, params: callParams });
+            calledTools.push(call.name);
             runNext();
           } else if (msg.__evoclaw_log !== undefined) {
-            if (capturedStdout.length < MAX_CAPTURE) capturedStdout += msg.__evoclaw_log.join(" ") + "\n";
+            // 只接受数组；非数组降级为 String 前的安全序列化（深嵌套也不递归展开）
+            const parts = Array.isArray(msg.__evoclaw_log)
+              ? msg.__evoclaw_log.map((v) => (typeof v === "string" ? v : safeStringify(v)))
+              : [safeStringify(msg.__evoclaw_log)];
+            if (capturedStdout.length < MAX_CAPTURE) capturedStdout += parts.join(" ") + "\n";
           }
         };
         // R31（hermes UTF-8 跨 chunk 解码族）：按 chunk 各自 toString("utf-8")
@@ -2021,7 +2112,18 @@ export function registerShellMediaTools(
           while ((nl = stdoutBuf.indexOf("\n")) >= 0) {
             const line = stdoutBuf.slice(0, nl);
             stdoutBuf = stdoutBuf.slice(nl + 1);
+            if (droppingLine) {
+              // 该行前段已因超限被丢弃——整行作废，只保留丢弃计数
+              droppingLine = false;
+              droppedLineBytes += line.length;
+              continue;
+            }
             processStdoutLine(line);
+          }
+          if (!droppingLine && stdoutBuf.length > MAX_LINE_CHARS) {
+            droppedLineBytes += stdoutBuf.length;
+            stdoutBuf = "";
+            droppingLine = true;
           }
         };
         const handleStderr = (chunk: Buffer): void => {
@@ -2088,7 +2190,17 @@ export function registerShellMediaTools(
         try { fs.unlinkSync(scriptFile); } catch { /* best-effort */ }
 
         const MAX_OUTPUT = MAX_CAPTURE_CHARS;
-        const truncate = (s: string) => (s.length > MAX_OUTPUT ? s.slice(0, MAX_OUTPUT) + "\n... [output truncated]" : s);
+        // ★ R41（hermes efcbd46029）：用下游可识别的截断标记（truncationNotice 同格式），
+        //   否则 sanitizeExecResult 会把这份残本当全文落盘并写 "Full text saved"。
+        // R41：头 40%/尾 60%（失败摘要/断言差异都在尾部），与 truncateHeadTail 同比例。
+        const truncate = (s: string) => {
+          if (s.length <= MAX_OUTPUT) return s;
+          const headLen = Math.floor(MAX_OUTPUT * 0.4);
+          const tailLen = MAX_OUTPUT - headLen;
+          return s.slice(0, headLen) +
+            `\n\n... [OUTPUT TRUNCATED - ${s.length - MAX_OUTPUT} chars omitted out of ${s.length} total (tool capture limit)] ...\n\n` +
+            s.slice(s.length - tailLen);
+        };
         return {
           success,
           exitCode: closeInfo.code ?? -1,
@@ -2104,6 +2216,9 @@ export function registerShellMediaTools(
           rejectedCalls,
           maxToolCalls,
           budgetExhausted,
+          // ★ R41：解析器丢弃/降级的协议行如实上报（不静默）
+          ...(malformedProtocolLines > 0 ? { malformedProtocolLines } : {}),
+          ...(droppedLineBytes > 0 ? { droppedOutputChars: droppedLineBytes } : {}),
         };
       }
 
@@ -2204,7 +2319,16 @@ export function registerShellMediaTools(
             reset: params.reset === true,
           });
           const MAX_OUTPUT_K = MAX_CAPTURE_CHARS;
-          const truncateK = (s: string): string => (s.length > MAX_OUTPUT_K ? s.slice(0, MAX_OUTPUT_K) + "\n... [output truncated]" : s);
+          // R41：可识别截断标记（同上），防止下游把残本当全文落盘。
+          // R41：头 40%/尾 60%（kernel 的 traceback 在尾部）。
+          const truncateK = (s: string): string => {
+            if (s.length <= MAX_OUTPUT_K) return s;
+            const headLen = Math.floor(MAX_OUTPUT_K * 0.4);
+            const tailLen = MAX_OUTPUT_K - headLen;
+            return s.slice(0, headLen) +
+              `\n\n... [OUTPUT TRUNCATED - ${s.length - MAX_OUTPUT_K} chars omitted out of ${s.length} total (tool capture limit)] ...\n\n` +
+              s.slice(s.length - tailLen);
+          };
           if (cell.status === "success") {
             return {
               success: true,
@@ -2336,7 +2460,17 @@ export function registerShellMediaTools(
 
         // 截断超长输出
         const MAX_OUTPUT = MAX_CAPTURE_CHARS;
-        const truncate = (s: string) => (s.length > MAX_OUTPUT ? s.slice(0, MAX_OUTPUT) + "\n... [output truncated]" : s);
+        // ★ R41（hermes efcbd46029）：用下游可识别的截断标记（truncationNotice 同格式），
+        //   否则 sanitizeExecResult 会把这份残本当全文落盘并写 "Full text saved"。
+        // R41：头 40%/尾 60%（失败摘要/断言差异都在尾部），与 truncateHeadTail 同比例。
+        const truncate = (s: string) => {
+          if (s.length <= MAX_OUTPUT) return s;
+          const headLen = Math.floor(MAX_OUTPUT * 0.4);
+          const tailLen = MAX_OUTPUT - headLen;
+          return s.slice(0, headLen) +
+            `\n\n... [OUTPUT TRUNCATED - ${s.length - MAX_OUTPUT} chars omitted out of ${s.length} total (tool capture limit)] ...\n\n` +
+            s.slice(s.length - tailLen);
+        };
 
         return {
           success: result.success,

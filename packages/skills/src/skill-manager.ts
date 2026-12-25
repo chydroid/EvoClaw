@@ -326,22 +326,9 @@ export class SkillManager {
       return existing;
     }
 
-    // ── Install Policy: check if installation is allowed ──
-    if (this.installPolicyManager) {
-      const decision = this.installPolicyManager.checkInstall(skillPath, "source", undefined);
-      if (decision.action === "block") {
-        throw new Error(`Install blocked by policy: ${decision.reason}`);
-      }
-      if (decision.action === "review") {
-        // 去重：只在第一次打印详细原因，后续只计数，避免每次启动重复 40+ 行
-        this.reviewCount++;
-        if (!this.reviewLogged) {
-          process.stderr.write(`[SkillManager] Install requires review: ${decision.reason} (subsequent occurrences suppressed)\n`);
-          this.reviewLogged = true;
-        }
-        // Continue but log the review requirement
-      }
-    }
+    // ── Install Policy 前置：仅做快速预检（source 传 "source"，文件扫描 + 完整策略放到解析后）──
+    // 解析后拿到 name / author / 正文能力信号，再执行真实 checkInstall。
+    const skillOrigin: "clawhub" | "source" = skillPath.replace(/\\/g, "/").includes("marketplace/installed") ? "clawhub" : "source";
 
     const parsed = await this.parser.parseFromFile(skillPath);
 
@@ -401,6 +388,37 @@ export class SkillManager {
     const validation = this.validator.validate(parsed);
     if (!validation.valid) {
       throw new Error(`Skill validation failed: ${validation.errors.join("; ")}`);
+    }
+
+    // ── Install Policy（带真实能力信号 + 真实 author/name）──
+    // 修复（H1 同源）：旧实现传 `(skillPath, "source", undefined)`，hasShell/Network/FileAccess
+    // 全 false → 默认 capability 阻断规则全部失效（形同虚设）；同时把 clawhub 路径传成 "source"。
+    if (this.installPolicyManager) {
+      const bodyForCaps = parsed.instructions || "";
+      const hasShellAccess = /```(?:bash|sh|shell)\b|\bshell_exec\b|\bexec_command\b|\bbash\s+-c\b/i.test(bodyForCaps);
+      const hasNetworkAccess = /\bcurl\b|\bwget\b|\bfetch\s*\(|\bhttps?:\/\//i.test(bodyForCaps);
+      const hasFileAccess = /\bfile_write\b|\bfile_edit\b|\bwriteFile|\breadFile|\bfs\.(read|write)/i.test(bodyForCaps);
+      const decision = this.installPolicyManager.checkInstall(
+        parsed.meta.name || path.basename(skillPath),
+        skillOrigin,
+        {
+          author: parsed.meta.author,
+          hasShellAccess,
+          hasNetworkAccess,
+          hasFileAccess,
+          capabilities: undefined,
+        }
+      );
+      if (decision.action === "block") {
+        throw new Error(`Install blocked by policy: ${decision.reason}`);
+      }
+      if (decision.action === "review") {
+        this.reviewCount++;
+        if (!this.reviewLogged) {
+          process.stderr.write(`[SkillManager] Install requires review: ${decision.reason} (subsequent occurrences suppressed)\n`);
+          this.reviewLogged = true;
+        }
+      }
     }
     if (validation.warnings.length > 0) {
       for (const w of validation.warnings) {
@@ -1095,6 +1113,16 @@ export class SkillManager {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Marketplace 注册入口：installSkill + 来源标记（一条链路，避免两边各记一半）。
+   * SkillMarketplace.install 扫描放行后调用；抛错即整体安装失败。
+   */
+  async registerInstalledFromMarketplace(skillMdPath: string, slug?: string): Promise<Skill> {
+    const skill = await this.installSkill(skillMdPath);
+    this.recordSkillOrigin(skill.id, "marketplace", slug);
+    return skill;
   }
 
   /**

@@ -78,7 +78,10 @@ export function buildMonitorDiff(oldText: string, newText: string): string {
   }
   let diff = lines.join("\n");
   if (diff.length > MONITOR_MAX_DIFF_CHARS) {
-    diff = diff.slice(0, MONITOR_MAX_DIFF_CHARS) + "\n... [diff truncated]";
+    // 注记计入预算（旧实现 slice(MAX) + 注记 → 总长超预算 79 字符）。
+    const note = ` ... [showing first part of ${diff.length} chars] ... [diff truncated]`;
+    const headLen = Math.max(0, MONITOR_MAX_DIFF_CHARS - note.length - 1);
+    diff = diff.slice(0, headLen) + `\n` + note;
   }
   return diff;
 }
@@ -116,11 +119,26 @@ function lcsDiffLines(a: string[], b: string[]): string[] {
   return out;
 }
 
-/** 生成注入 prompt 的 context block（hermes check_monitor 的 first-run/changed 两态）。 */
-function buildMonitorContextBlock(firstRun: boolean, oldOutput: string, newOutput: string): string {
+/**
+ * 生成注入 prompt 的 context block（hermes check_monitor 的 first-run/changed 两态）。
+ *
+ * ★ R41（hermes 91494cd91d 同源）：输出/diff 超预算被截断时，旧实现只留
+ *   `[output truncated]` 标记，agent 无从取回全文。现在若调用方给出快照
+ *   文件路径（server 侧在 agent 跑之前已原子写全文快照），在截断提示里
+ *   指名该路径与「下次 tick 覆盖」的时效提醒。
+ */
+function buildMonitorContextBlock(
+  firstRun: boolean,
+  oldOutput: string,
+  newOutput: string,
+  snapshotPath?: string,
+): string {
   let shown = newOutput;
   if (shown.length > MONITOR_MAX_OUTPUT_CHARS) {
-    shown = shown.slice(0, MONITOR_MAX_OUTPUT_CHARS) + "\n... [output truncated]";
+    const tail = snapshotPath
+      ? `\n... [output truncated: showing first ${MONITOR_MAX_OUTPUT_CHARS} of ${newOutput.length} chars; the full latest snapshot is saved at ${snapshotPath} — read it with file_read before the next scheduled run overwrites it]`
+      : `\n... [output truncated: showing first ${MONITOR_MAX_OUTPUT_CHARS} of ${newOutput.length} chars]`;
+    shown = shown.slice(0, MONITOR_MAX_OUTPUT_CHARS) + tail;
   }
   const current = `### Current output\n\n\`\`\`\n${shown}\n\`\`\``;
   if (firstRun) {
@@ -153,6 +171,8 @@ export function checkMonitorChange(opts: {
   view: MonitorTaskView;
   readOldSnapshot: () => string;
   now?: string;
+  /** 快照文件绝对路径（截断时注入提示，agent 可 file_read 回读） */
+  snapshotPath?: string;
 }): MonitorOutcome {
   const rawState = opts.view.monitorState;
   const lastHash =
@@ -167,7 +187,7 @@ export function checkMonitorChange(opts: {
 
   const firstRun = lastHash === undefined;
   const oldOutput = firstRun ? "" : opts.readOldSnapshot();
-  const contextBlock = buildMonitorContextBlock(firstRun, oldOutput, opts.output);
+  const contextBlock = buildMonitorContextBlock(firstRun, oldOutput, opts.output, opts.snapshotPath);
   const newState: MonitorState = {
     lastOutputHash: newHash,
     lastChangedAt: opts.now ?? new Date().toISOString(),
@@ -188,12 +208,15 @@ export function evaluateMonitorChange(opts: {
   /** 持久化新 hash 状态（快照一并由调用方在此回调里写） */
   persistState: (state: MonitorState) => void;
   now?: string;
+  /** 快照文件绝对路径（截断时注入提示，agent 可 file_read 回读） */
+  snapshotPath?: string;
 }): MonitorOutcome {
   const outcome = checkMonitorChange({
     output: opts.output,
     view: opts.view,
     readOldSnapshot: opts.readSnapshot,
     now: opts.now,
+    snapshotPath: opts.snapshotPath,
   });
   if (outcome.changed && outcome.newState) {
     opts.persistState(outcome.newState);

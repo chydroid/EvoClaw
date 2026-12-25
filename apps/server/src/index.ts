@@ -10,6 +10,11 @@ import { resolveToolSessionId } from "./tool-session";
 // IPv4 优先：避免 IPv6 DNS 解析延迟（借鉴 hermes-agent apply_ipv4_preference）
 dns.setDefaultResultOrder("ipv4first");
 
+// ★ R41（hermes 9dd4f051ee）：stdout/stderr 管道断开（EPIPE）不是服务崩溃。
+//   server 有多处 process.stdout.write + uncaughtException→exit(1)，不加监听
+//   时日志管道关闭会打掉整个服务。只吞 EPIPE/流已销毁族。
+installSafeIOHandlers();
+
 dotenv.config({ path: path.resolve(__dirname, "..", "..", "..", ".env") });
 
 function getServerVersion(): string {
@@ -48,7 +53,7 @@ import { SkillManager, AutoSkillManager, SkillDispatcher, SkillCurator, SkillLea
 import { EvolutionEngine, EvolutionTriggers, ExecutionAnalyzer, SkillQualityStore, SkillEvolver, EvolutionCoordinator, type SkillMetrics } from "@evoclaw/evolution";
 import { MemoryHub, SemanticMemoryStore, MemoryHost } from "@evoclaw/memory";
 import { SecurityGovernor, AuditCenter, TenantManager, SelfHealingManager, PermissionManager, ErrorRecoveryManager, ToolPolicyManager, DMPairingManager, PermissionRelay, TranscriptRedactor, MCPToolPoisoningScanner, ApprovalTimeoutManager, DevicePairingManager, setActiveSecurityLevel } from "@evoclaw/security";
-import { MessageQueue, ProcessManager, FileSystemManager, BrowserController, PlaywrightBrowser, Logger, Crestodian, Observability, SandboxManager, CodeKernelRegistry, ShutdownForensics, createDefaultTTSProvider, TTSPlaybackRegistry, createTTSRegistry, createSttRegistry, processRegistry, ProcessCheckpointStore, SourceUpdater } from "@evoclaw/infrastructure";
+import { MessageQueue, ProcessManager, FileSystemManager, BrowserController, PlaywrightBrowser, Logger, Crestodian, Observability, SandboxManager, CodeKernelRegistry, ShutdownForensics, createDefaultTTSProvider, TTSPlaybackRegistry, createTTSRegistry, createSttRegistry, processRegistry, ProcessCheckpointStore, SourceUpdater, installSafeIOHandlers } from "@evoclaw/infrastructure";
 import { EmailClient } from "@evoclaw/email";
 import { ScheduleManager, CronSuggestionManager, CronScheduler, RunLogStore, SchedulerExecutionStore, listBlueprints, getBlueprint, fillBlueprint, type ScheduledTask, type SqliteDatabaseLike } from "@evoclaw/scheduler";
 import { ReportGenerator } from "@evoclaw/reporting";

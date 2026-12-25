@@ -93,7 +93,8 @@ describe("cron-monitor：hash 抑制门纯逻辑", () => {
   it("diff 注入上限：巨型输出退化 + 4000 字符封顶", () => {
     const big = Array.from({ length: 5000 }, (_, i) => `line-${i}`).join("\n");
     const diff = buildMonitorDiff("seed", big);
-    expect(diff.length).toBeLessThanOrEqual(MONITOR_MAX_DIFF_CHARS + 40); // 截断注记余量
+    // 注记计入预算：总长绝不超过 MONITOR_MAX_DIFF_CHARS
+    expect(diff.length).toBeLessThanOrEqual(MONITOR_MAX_DIFF_CHARS);
     expect(diff.endsWith("... [diff truncated]")).toBe(true);
     // 行数积超预算 → 退化为前 20 行
     const hugeA = Array.from({ length: 2000 }, (_, i) => `a${i}`).join("\n");
@@ -112,8 +113,21 @@ describe("cron-monitor：hash 抑制门纯逻辑", () => {
       readOldSnapshot: () => "",
       now: FIXED_NOW,
     });
-    expect(out.contextBlock).toContain("... [output truncated]");
+    expect(out.contextBlock).toContain("... [output truncated:");
+    expect(out.contextBlock).toContain(`${MONITOR_MAX_OUTPUT_CHARS} of ${MONITOR_MAX_OUTPUT_CHARS + 500} chars`);
     expect(out.contextBlock).not.toContain("x".repeat(MONITOR_MAX_OUTPUT_CHARS + 1));
+  });
+
+  it("输出截断时指名快照路径（agent 可 file_read 回读全文）", () => {
+    const out = checkMonitorChange({
+      output: "x".repeat(MONITOR_MAX_OUTPUT_CHARS + 500),
+      view: {},
+      readOldSnapshot: () => "",
+      now: FIXED_NOW,
+      snapshotPath: "/tmp/monitor-snap.md",
+    });
+    expect(out.contextBlock).toContain("/tmp/monitor-snap.md");
+    expect(out.contextBlock).toContain("file_read");
   });
 
   it("hasMonitorSource：仅 monitorScript/monitorUrl 非空串判真", () => {

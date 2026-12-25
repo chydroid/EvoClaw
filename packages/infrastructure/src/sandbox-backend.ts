@@ -22,6 +22,7 @@ import * as fs from "node:fs";
 import type { SandboxResult } from "./docker-sandbox";
 import type { SandboxBackendType } from "./sandbox-manager";
 import type { SandboxPolicy } from "@evoclaw/core";
+import { buildChildEnv } from "@evoclaw/security";
 
 // ── 接口定义 ──────────────────────────────────────────────
 
@@ -293,7 +294,9 @@ export class LocalSandboxBackend implements ISandboxBackend {
 
       let child: ReturnType<typeof spawn>;
       try {
-        const childEnv = { ...process.env, ...opts.env };
+        // R41：子进程不再继承宿主全部 env（OPENAI_API_KEY 等密钥默认不可见，hermes _scrub_child_env 对位）。
+        // opts.env 是调用方显式声明的覆盖层（如内存限额 NODE_OPTIONS / PYTHONIOENCODING）。
+        const childEnv = buildChildEnv(opts.env);
         child = spawn(executable, spawnArgs, {
           cwd: opts.cwd,
           env: childEnv,

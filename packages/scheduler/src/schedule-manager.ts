@@ -1626,6 +1626,11 @@ export class ScheduleManager {
     }
   }
 
+  /** monitor 快照文件的绝对路径（R41：截断提示注入用，供 agent file_read 回读）。 */
+  getMonitorSnapshotPath(taskId: string): string {
+    return path.resolve(this.monitorSnapshotDir(), `${taskId}.txt`);
+  }
+
   /** 写 monitor 输出快照（原子写；检测时刻即状态边界，agent 跑之前落盘）。 */
   writeMonitorSnapshot(taskId: string, output: string): void {
     try {

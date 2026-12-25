@@ -331,6 +331,9 @@ export class AnthropicProvider implements ProviderPlugin {
         method: "GET",
         headers: this.buildHeaders(apiKey),
         signal: AbortSignal.timeout(5000),
+        // ★ R41（hermes e00535406f 同源）：Node fetch 跨源 3xx 只剥 Authorization/
+        //   Cookie，**不剥 x-api-key**。API key 头绝不能跟随重定向到别的 origin。
+        redirect: "manual",
       });
       // 200 = healthy; 401/403 = auth issue (服务可达但鉴权失败)
       return { healthy: res.ok || res.status === 401 || res.status === 403 };
@@ -578,7 +581,10 @@ export class AnthropicProvider implements ProviderPlugin {
 
     for (let i = 0; i <= maxRetries; i++) {
       try {
-        const response = await fetch(url, init);
+        // ★ R41（hermes e00535406f）：x-api-key 跨源重定向会被原样发送
+        //   （undici 只剥 Authorization/Cookie），且 307 还会重发整个请求体。
+        //   一律不跟随重定向；3xx 由调用方按状态码报错。
+        const response = await fetch(url, { ...init, redirect: "manual" });
         if (response.ok || response.status < 500) return response;
         lastError = new Error(`HTTP ${response.status}`);
       } catch (err) {

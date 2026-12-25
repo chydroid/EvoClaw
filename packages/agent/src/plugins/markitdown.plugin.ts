@@ -6,6 +6,7 @@ import * as path from "path";
 import * as os from "os";
 import { lookup } from "dns";
 import { promisify as p } from "util";
+import { truncationNotice, writeToolSpill } from "../tool-output-spill";
 
 const execFileAsync = promisify(execFile);
 const lookupAsync = p(lookup);
@@ -224,6 +225,35 @@ function isConvertibleUrl(url: string): boolean {
   return false;
 }
 
+/**
+ * 把转换后的 Markdown 合入工具结果。
+ *
+ * ★ R41：旧实现 `markdown.slice(0, 30000)` **静默**截断——既无 truncated
+ *   标记也无回读途径，模型会把残本当全文使用（长文档/PDF 的结论在尾部）。
+ *   与 markitdown_convert 工具同口径：超限时置 truncated 并落盘全文（脱敏后）。
+ */
+export function mergeConvertedMarkdown(
+  resultObj: Record<string, unknown>,
+  markdown: string,
+  inlineMax = 30_000,
+): Record<string, unknown> {
+  const merged = { ...resultObj };
+  if (markdown.length > inlineMax) {
+    const spill = writeToolSpill(undefined, "markitdown-hook", markdown);
+    merged.markdown =
+      markdown.slice(0, inlineMax) +
+      truncationNotice(markdown.length - inlineMax, markdown.length) +
+      (spill ? ` Full text saved to ${spill.path} — read it with file_read.` : "");
+    merged.truncated = true;
+    if (spill) merged.full_output_path = spill.path;
+  } else {
+    merged.markdown = markdown;
+    merged.truncated = false;
+  }
+  merged.convertedBy = "markitdown";
+  return merged;
+}
+
 export function createMarkItDownPlugin(): Plugin {
   const hooks: PluginHookRegistration[] = [
     {
@@ -250,9 +280,7 @@ export function createMarkItDownPlugin(): Plugin {
           convertCount++;
           console.log(`[MarkItDown] Auto-converted ${url} to Markdown (${markdown.length} chars)`);
 
-          const merged = { ...resultObj };
-          merged.markdown = markdown.slice(0, 30000);
-          merged.convertedBy = "markitdown";
+          const merged = mergeConvertedMarkdown(resultObj, markdown);
 
           return { result: merged };
         } catch (err: any) {

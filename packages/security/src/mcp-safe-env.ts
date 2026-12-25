@@ -64,3 +64,51 @@ export function buildMcpSafeEnv(userEnv?: Record<string, string>): Record<string
   }
   return out;
 }
+
+// ── 沙箱子进程 env 清洗（hermes `_scrub_child_env` 对位）──────────────────────
+/**
+ * 密钥名判定（substring，对齐 hermes `is_secret_env_name` 的常见集合）。
+ * 覆盖 API_KEY/TOKEN/SECRET/PASSWORD/… 以及 provider 令牌键（_KEY/_PAT/_PWD/_AUTH）。
+ * 用于 `buildChildEnv` 的「先剥密钥名」一步——即便落在安全前缀里也剥。
+ */
+export function isSecretEnvName(key: string): boolean {
+  const upper = key.toUpperCase();
+  return /(API[_-]?KEY|ACCESS[_-]?KEY|_KEY$|TOKEN|SECRET|PASSWORD|PASSWD|_PWD$|CREDENTIAL|_PAT$|PRIVATE[_-]?KEY|AUTH)/.test(upper);
+}
+
+/**
+ * 构造 execute_code / skill sandbox / code-kernel 子进程 env（hermes `_scrub_child_env` 对位）。
+ *
+ * 与 `buildMcpSafeEnv` 的差别：MCP 只放行**显式声明**；sandbox 需要保留一组
+ * 「进程/路径定位 + 运行时」前缀（HOME/PATH/LANG/XDG_/PYTHONPATH/VIRTUAL_ENV/…），
+ * 因为这些脚本常 `import` 依赖运行时目录。顺序（与 hermes 一致）：
+ *   1. 密钥名（isSecretEnvName）**先剥**，即使落在安全前缀里；
+ *   2. 安全前缀放行；
+ *   3. 调用方显式 env 覆盖层最后合并（用户声明的变量由用户负责）。
+ *
+ * `userEnv` = 子进程必须拿到的覆盖层（如 PYTHONIOENCODING、内存限额 NODE_OPTIONS），
+ * 合并后不再二次过滤——它们不含密钥。
+ */
+const SAFE_CHILD_ENV_PREFIXES: readonly string[] = [
+  "PATH", "HOME", "USER", "LANG", "LC_", "TERM", "TMPDIR", "TMP", "TEMP", "SHELL",
+  "LOGNAME", "XDG_", "PYTHONPATH", "PYTHONIOENCODING", "VIRTUAL_ENV", "CONDA",
+  "NVM_DIR", "GOPATH", "CARGO_HOME", "RUSTUP_HOME", "JAVA_HOME", "SYSTEMROOT",
+  "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PROCESSOR_", "NUMBER_OF_",
+  "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+  "PROGRAMDATA", "PROGRAMFILES", "COMPUTERNAME", "USERDOMAIN", "PUBLIC",
+];
+
+export function buildChildEnv(userEnv?: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (isSecretEnvName(key)) continue; // 1. 密钥名先剥
+    if (SAFE_CHILD_ENV_PREFIXES.some((p) => key.toUpperCase().startsWith(p))) {
+      out[key] = value; // 2. 安全前缀放行
+    }
+  }
+  if (userEnv) {
+    for (const [key, value] of Object.entries(userEnv)) out[key] = value; // 3. 显式覆盖层
+  }
+  return out;
+}

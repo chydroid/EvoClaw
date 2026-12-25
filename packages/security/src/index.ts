@@ -124,7 +124,7 @@ export type { FileSafetyResult } from "./file-safety";
 
 // MCP Config Security — MCP 服务器配置安全检查
 export { validateMCPServerConfig } from "./mcp-config-security";
-export { buildMcpSafeEnv } from "./mcp-safe-env";
+export { buildMcpSafeEnv, buildChildEnv, isSecretEnvName } from "./mcp-safe-env";
 export type { MCPServerSecurityResult, MCPSecurityThreat } from "./mcp-config-security";
 
 // Redact — 全栈密钥脱敏（对标 Hermes agent/redact.py）
@@ -240,7 +240,9 @@ export {
   scanSkill,
   evaluateTrustPolicy,
   BLOCKING_THREAT_KINDS,
+  BLOCKING_PATTERN_IDS,
   hasBlockingThreats,
+  isBlockingThreat,
 } from "./skill-scanner";
 export type {
   ThreatScope,

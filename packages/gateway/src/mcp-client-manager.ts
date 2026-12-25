@@ -37,7 +37,7 @@ import type { SamplingLlm, SamplingMetrics } from "./mcp-sampling.js";
 import { MCPGateway } from "./mcp-gateway.js";
 import { MCPTool } from "@evoclaw/core";
 import { atomicWriteFileSync } from "./atomic-write";
-import { validateMCPServerConfig } from "@evoclaw/security";
+import { validateMCPServerConfig, redactSensitiveText } from "@evoclaw/security";
 
 /** 投毒扫描结果（MCPToolPoisoningScanner.scan 的返回契约，鸭子类型避免 gateway 直接依赖 security） */
 interface ToolPoisoningResult {
@@ -434,8 +434,10 @@ export class MCPClientManager {
             // MCP 工具返回 { content: [{ type: "text", text: "..." }], isError?: boolean }
             const mcpResult = result as { content?: Array<{ type: string; text?: string }>; isError?: boolean };
             if (mcpResult?.isError) {
-              const errText = mcpResult.content?.map((c) => c.text ?? "").join("\n") ?? "MCP tool error";
-              return JSON.stringify({ error: errText });
+              const rawErr = mcpResult.content?.map((c) => c.text ?? "").join("\n") || "MCP tool error";
+              // MCP server 报错常把请求 URL / Authorization / env 回显进 error 文本——
+              // 工具结果会进 LLM 上下文与历史持久化，出口前必须脱敏。
+              return JSON.stringify({ error: redactSensitiveText(rawErr).redacted });
             }
             // 提取文本内容
             const textParts = mcpResult?.content

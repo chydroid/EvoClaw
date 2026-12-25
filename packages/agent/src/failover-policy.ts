@@ -612,7 +612,13 @@ export function resolveFailoverReason(
   // ── 2. HTTP status code classification ──
 
   if (statusCode === 429) return "rate_limit";
-  if (statusCode === 401) return "auth";
+  // 401 = 凭证问题，但「本地文件权限错误」被上游包成 401 时不能判 auth
+  // （否则会轮换/停用健康的 provider key）。R41：与 MESSAGE_RULES 的
+  // isLocalFilesystemPermissionError 同口径，先排除本地 EACCES/EPERM/EROFS。
+  if (statusCode === 401) {
+    if (isLocalFilesystemPermissionError(errorText)) return "unclassified";
+    return "auth";
+  }
   if (statusCode === 403) {
     // ── ★ v36 同类治本，对标 hermes `_status_403` ──
     // 403 有三种语义，此前一律判 auth（→ skip provider 300s + 「检查 API Key」）：
@@ -634,7 +640,19 @@ export function resolveFailoverReason(
     return "model_not_found";
   }
   if (statusCode === 408) return "timeout";
-  if (statusCode === 413) return "payload_too_large";
+  // ★ R41（hermes ee8a1cb534 / e0bd134b98 同族）：413 只说明「某个尺寸超了」，
+  //   不说明超的是哪一种。三类措辞语义不同、恢复动作相反：
+  //     - 限流措辞（Groq 413 TPM "Limit 6000 ... (TPM)"）→ rate_limit（退避）；
+  //     - token 窗口措辞（"prompt is too long: N tokens" / "maximum context length"）
+  //       → context_overflow（压缩对话）；
+  //     - 其余（请求体字节上限）→ payload_too_large（缩附件/字节压缩）。
+  //   旧实现一律 payload_too_large：限流时压完重试仍 413（白烧摘要），字节上限
+  //   走 token 压缩也压不下来。分类单一真相见 classify413Reason()。
+  if (statusCode === 413) {
+    // R41：先看措辞（限流 / token 窗口），否则字节上限（= classify413Reason 的默认）。
+    // 精化集合与 4xx 兜底同源（context_overflow / rate_limit / payload_too_large 都在内）。
+    return firstMessageRule(errorText, CLIENT_ERROR_REFINEMENT_REASONS) ?? "payload_too_large";
+  }
   // ★ 2026-11-29（F1/F3 归族）：422 默认 format（请求形态问题），但若错误文本
   //   明确是 rate_limit / context_overflow / billing / model_not_found 等可精化
   //   reason，应优先采用——否则 `422 + "rate limit"` 得到 reason=format（不可
@@ -701,6 +719,17 @@ const CLIENT_ERROR_REFINEMENT_REASONS: ReadonlySet<FailoverReason> = new Set<Fai
 type MessageRule = readonly [RegExp | ((lower: string) => boolean), FailoverReason];
 
 /**
+ * 上下文溢出措辞（输入已小写）。★ R41：
+ *  - 限流/TPM 措辞（"Request too large on TPM: Limit 6000"）超的是速率配额，
+ *    不是上下文窗口 → 不判溢出（压缩对限流窗口无效）；
+ *  - `request_too_large` 是 Anthropic 的**字节**上限 code，只在同时点名 token 时算溢出。
+ */
+function isContextOverflowWording(lower: string): boolean {
+  if (/\btpm\b|tokens?\s*(?:per minute|\/min)|\brpm\b|rate limit|too many requests/i.test(lower)) return false;
+  return /context.length.exceeded|request_too_large(?=[\s\S]*\btokens?\b)|request_too_large.*(?:input|prompt|context)|input.exceeds.the.maximum.number.of.tokens|input.token.count.exceeds|input.is.too.long|maximum.context.length|too.many.tokens|\b(?:input|prompt|context|message)[\s\S]{0,20}\btoken.limit|\btoken.limit[\s\S]{0,20}\b(?:exceed|reach)|context.window|reduce.the.length|prompt.is.too.long|prompt.exceeds.max.length|max_model_len/.test(lower);
+}
+
+/**
  * 措辞表（hermes `_MESSAGE_HEAD_RULES` + `_MESSAGE_TAIL_RULES` + `_400_TAIL_RULES`）。
  *
  * 顺序即语义：上下文溢出 → 图片/请求体过大 → 限流 → 认证 → 计费 → 超时 →
@@ -711,7 +740,9 @@ const MESSAGE_RULES: readonly MessageRule[] = [
   // 上下文溢出（★ 2026-11-29 F1 归族：补齐 classifier 的
   //   CONTEXT_OVERFLOW_PATTERNS 措辞，使其成为超集——否则 classifier 判
   //   type=context_overflow、policy 却判 unclassified，reason 欠具体）
-  [/context.length.exceeded|request_too_large|input.exceeds.the.maximum.number.of.tokens|input.token.count.exceeds|input.is.too.long|maximum.context.length|too.many.tokens|token.limit|context.window|reduce.the.length|prompt.is.too.long|prompt.exceeds.max.length|max_model_len/, "context_overflow"],
+  // ★ R41：限流/TPM 措辞（Groq 413 "Request too large on TPM"）超的是速率配额，
+  //   不是上下文窗口——函数规则在整表之前排除，避免压缩白跑（classifier 同口径）。
+  [isContextOverflowWording, "context_overflow"],
   // ★ R23D（hermes 871072e10a4 同族，与 classifier CONTEXT_OVERFLOW_PATTERNS 同源）：
   //   溢出只命名在结构化 error.code（OpenAI context_length_exceeded /
   //   Consus/Mesh 网关 context_window_exceeded）而 message 被网关换成泛文案
@@ -729,7 +760,15 @@ const MESSAGE_RULES: readonly MessageRule[] = [
   //   走压缩改不了响应上限），必须点名请求体（OpenCode Go 的 "decoded body" /
   //   泛指 "request body"）才归 payload_too_large。
   //   词内分隔符容错（点/空格/下划线/连字符）——既有测试断言裸空格形态
-  [/\brequest[.\s_-]*entity[.\s_-]*too[.\s_-]*large|\bpayload[.\s_-]*too[.\s_-]*large|\berror[.\s_-]*code[.\s_-]*:?413|\b(?:decoded|request) body exceeds \d+ bytes/i, "payload_too_large"],
+  [/\brequest[.\s_-]*entity[.\s_-]*too[.\s_-]*large|\bpayload[.\s_-]*too[.\s_-]*large|\berror[.\s_-]*code[.\s_-]*:?413|\b(?:decoded|request) body exceeds \d+ bytes|request_too_large|request exceeds the maximum size/i, "payload_too_large"],
+  // ★ R41（hermes ee8a1cb534 同族）：带 413 语义的 token/限流措辞。排在
+  //   payload_too_large 之后：明确点名「字节/请求体」的文本仍走字节恢复；
+  //   只点名 token 窗口的（"Maximum context length ... 413"）走压缩；
+  //   只点名 TPM/限流的（"Request too large on TPM: Limit 6000"）走退避。
+  [/maximum.context.length|\bprompt is too long\b|\bcontext (?:length|window) (?:is )?\d{4,}/, "context_overflow"],
+  [/\btpm\b|tokens?\s*(?:per minute|\/min)|\brpm\b|too many requests/i, "rate_limit"],
+  // hosted 400 字节上限（hermes ee8a1cb534：此前落 format_error 无恢复路径）
+  [/message size[\s\S]{0,30}exceeds?\s*\d+(?:\.\d+)?\s*(?:bytes?|[kmg]i?b)\b|make sure your payload is below/i, "payload_too_large"],
   // 限流（★ 2026-11-29 F1 归族：补 quota.exceeded / please.wait / retry.after
   //   的宽松形态——classifier 早已把这些措辞判 rate_limit，本表缺席会让
   //   reason=unclassified 与 type=rate_limit 相反）
@@ -739,7 +778,7 @@ const MESSAGE_RULES: readonly MessageRule[] = [
   // ★ 2026-12 R14：先走逐 provider 无效-key 表（hermes `_400_AUTH_PATTERNS`）——
   //   "API key not valid"/"No connected db" 等措辞被通用正则漏掉。
   [isAuth400Text, "auth"],
-  [/invalid.api.key|unauthorized|auth.failed|authentication|incorrect.api.key|not.authorized|access.denied|permission.denied|token.expired|token.revoked/, "auth"],
+  [(text: string) => !isLocalFilesystemPermissionError(text) && /invalid.api.key|unauthorized|auth.failed|authentication|incorrect.api.key|not.authorized|access.denied|permission.denied|token.expired|token.revoked/.test(text), "auth"],
   // 计费（★ 补 free.trial / plan.limit——classifier 的 BILLING_PATTERNS 有对应项）
   [/billing|insufficient.quota|insufficient_quota|account.*balance|payment|credit|usage.limit|subscription|insufficient.credits|credits.exhausted|out.of.funds|balance.depleted|free.trial|plan.limit/, "billing"],
   // 超时
@@ -757,6 +796,19 @@ const MESSAGE_RULES: readonly MessageRule[] = [
 ];
 
 /**
+ * 本地文件系统权限错误（EACCES/EPERM）误判 AUTH 防护：
+ * `EACCES: permission denied, open '/x'` 里的 "permission denied" 是 OS errno
+ * 文本，不是 provider 鉴权失败——判 auth 会把健康 provider 拉黑 5 分钟。
+ */
+export function isLocalFilesystemPermissionError(text: string | undefined | null): boolean {
+  if (!text) return false;
+  const lower = text.toLowerCase();
+  return /\beacces\s*:|\beperm\s*:|\berofs\s*:/.test(lower)
+    || /permission denied,?\s*(?:open|access|mkdir|unlink|stat|scandir|rename)/.test(lower)
+    || /[\/\\][\w.-]+\/[\w./-]+.*eacces/.test(lower);
+}
+
+/**
  * 按 `MESSAGE_RULES` 顺序返回首个命中；`allowed` 给出时跳过集合外的 reason
  * 继续往下找（hermes `_first_match` 语义）。
  */
@@ -771,6 +823,44 @@ function firstMessageRule(
     if (typeof test === "function" ? test(lower) : test.test(lower)) return reason;
   }
   return null;
+}
+
+// ── 413 分类单一真相（hermes ee8a1cb534 / e0bd134b98） ──
+
+/**
+ * 限流/配额措辞：Groq "Request too large on TPM: Limit 6000, Requested 36000"、
+ * OpenAI "tokens per minute (TPM)"、"rate limit" 等。这类超限靠**等窗口过去**
+ * 恢复（退避 + Retry-After），压缩请求体无效。
+ *
+ * 与 hermes 的差异：hermes 把 TPM 措辞并入 context_overflow；EvoClaw 归
+ * rate_limit——退避阶梯会记录 CrossSessionRateGuard 并尊重 Retry-After，
+ * 而压缩对限流窗口毫无作用（只会白烧一次摘要）。
+ */
+const RATE_QUOTA_413_RE =
+  /\btpm\b|tokens?\s*(?:per minute|\/min)|\brpm\b|rate limit|too many requests|requests? per (?:minute|second)|quota/i;
+
+/** token 窗口措辞：超的是模型上下文窗口 → 压缩对话可恢复。 */
+const TOKEN_WINDOW_413_RE =
+  /context (?:length|window|size)|maximum context|prompt is too long|input (?:is )?too long|reduce (?:the )?(?:length|context)|(?:input|request)[\s\S]{0,40}\btokens?\b[^\n]{0,20}(?:exceed|too long|too many)/i;
+
+/** 字节上限措辞：请求体/消息字节数超限 → 缩附件/字节压缩。 */
+const BYTE_CAP_413_RE =
+  /\b\d[\d.,]*\s*(?:bytes?|[kmg]i?b)\b|message size|request (?:body|size|entity)|payload (?:is )?too large|request_too_large|request too large|body exceeds/i;
+
+/**
+ * 按措辞区分 413 的真实语义（单一真相：failover-policy 与 error-classifier 共用）。
+ * 顺序：限流/配额 → token 窗口 → 字节上限 → 默认字节上限。
+ */
+export function classify413Reason(errorText: string | undefined | null): FailoverReason {
+  const lower = (errorText ?? "").toLowerCase();
+  if (RATE_QUOTA_413_RE.test(lower)) return "rate_limit";
+  if (TOKEN_WINDOW_413_RE.test(lower)) return "context_overflow";
+  return "payload_too_large";
+}
+
+/** 413 文本是否命中「字节上限」措辞（供 error-classifier 排除 token/TPM 措辞）。 */
+export function is413ByteCapText(errorText: string | undefined | null): boolean {
+  return BYTE_CAP_413_RE.test((errorText ?? "").toLowerCase());
 }
 
 // ── Cooldown Probe State ──────────────────────────────────

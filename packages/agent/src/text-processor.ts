@@ -344,9 +344,14 @@ export function compactJsonValue(obj: unknown, depth: number): string {
 
   if (Array.isArray(obj)) {
     if (obj.length === 0) return "[]";
+    // ★ hermes 对齐 R41（ec9175fb7f）：旧实现在数组 >10 时输出
+    //   `... /* N more items */`——**语法上非法的 JSON**，且模型若
+    //   JSON.parse / 用脚本消费会直接失败。现在保持严格合法 JSON：
+    //   保留前 3 项，另附 `__omitted_items` 计数与 `__original_length`，
+    //   让模型知道被省略了多少、且结果可被解析。
     if (obj.length > 10) {
       const sample = obj.slice(0, 3).map(v => compactJsonValue(v, depth + 1));
-      return `[\n  ${sample.join(",\n  ")},\n  ... /* ${obj.length - 3} more items */\n]`;
+      return `{\n  "__items": [\n    ${sample.join(",\n    ")}\n  ],\n  "__omitted_items": ${obj.length - 3},\n  "__original_length": ${obj.length}\n}`;
     }
     const items = obj.map(v => compactJsonValue(v, depth + 1));
     return `[\n  ${items.join(",\n  ")}\n]`;
@@ -357,19 +362,14 @@ export function compactJsonValue(obj: unknown, depth: number): string {
     const keys = Object.keys(record);
     if (keys.length === 0) return "{}";
 
-    const skipKeys = new Set([
-      "css", "styles", "style", "class", "className", "id", "onclick",
-      "script", "javascript", "html", "rawHtml", "innerHTML",
-      "tracking", "analytics", "ads", "advertisement", "cookie",
-      "favicon", "icon", "logo", "thumbnail", "avatar", "banner",
-      "sidebar", "footer", "header", "nav", "menu", "breadcrumb",
-    ]);
-
+    // ★ R41（ec9175fb7f 同源）：通用 JSON 紧凑化**不再删除业务键**。
+    //   旧 skipKeys 把 `id`/`style`/`header` 等当作 HTML 噪声键删掉，
+    //   但这里处理的是任意工具/MCP 结构化数据——`id` 是数据主键。
+    //   HTML 噪声清洗属于 stripHtml 的职责，不在此处。
     const entries: string[] = [];
     for (const key of keys) {
-      if (skipKeys.has(key.toLowerCase())) continue;
       const val = record[key];
-      if (val === null || val === undefined || val === "") continue;
+      if (val === undefined) continue;
       if (typeof val === "string" && val.length > 2000) {
         const truncated = smartTruncateString(val, 200);
         entries.push(`  ${JSON.stringify(key)}: ${JSON.stringify(truncated + "...[truncated]")}`);

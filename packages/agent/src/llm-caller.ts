@@ -117,9 +117,11 @@ let defaultTransformsRegistered = false;
 /**
  * 注册 ToolResultMiddleware 的默认结果转换（幂等）。
  *
- * 保守脱敏：只匹配高置信度的凭据格式，且只作用于字符串结果文本，
- * 不改变 JSON 结构（替换值均为无引号的安全占位符）。这样工具结果进入
- * 模型上下文与 spill 文件之前，密钥不会以原文出现。
+ * ★ R41（hermes 2de8ab7da5 同源）：旧实现只跑 5 条窄正则（sk-/ghp_/AKIA/
+ * xox/Bearer），JWT、glpat-、sk_live_、AIza、数据库连接串、PEM 私钥全部
+ * 明文进入模型上下文与落盘文件。现改为复用 security 包的完整
+ * `redactSensitiveText`——与 writeToolSpill / 出站 finalReply / 会话持久化
+ * 同一口径（单一真相），不再维护第二份漂移的密钥表。
  */
 function ensureDefaultToolResultTransforms(): void {
   if (defaultTransformsRegistered) return;
@@ -129,12 +131,7 @@ function ensureDefaultToolResultTransforms(): void {
     if (mw.getStats().resultTransforms > 0) return;
     mw.addResultTransform((ctx) => {
       if (typeof ctx.result !== "string" || ctx.result.length < 20) return;
-      const redacted = ctx.result
-        .replace(/\bsk-[A-Za-z0-9_-]{20,}\b/g, "[REDACTED:openai-key]")
-        .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, "[REDACTED:github-token]")
-        .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED:aws-key]")
-        .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "[REDACTED:slack-token]")
-        .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]{20,}/g, "$1[REDACTED:bearer]");
+      const redacted = redactSensitiveText(ctx.result, { preservePrefix: false }).redacted;
       if (redacted === ctx.result) return;
       return { ...ctx, result: redacted };
     });
@@ -149,13 +146,13 @@ import type { ModelConfig, ProviderConfig, ToolDefinition, AgentProgressCallback
 import type { ClassifiedError } from "./error-classifier";
 import type { LedgerEntry, LedgerEventType } from "./event-ledger";
 import { classifyLLMError, LLMErrorType, formatClassifiedErrorForUser, parseAvailableOutputTokens } from "./error-classifier";
-import { clampOutputCap } from "./turn-overflow";
+import { clampOutputCap, shouldSoftFailUnexplainedRejection } from "./turn-overflow";
 import { stampFailure, terminalFailureCopy, type TerminalFailureEvidence } from "./turn-failure-copy";
 import { taskStatusTracker } from "./task-status-tracker";
 import type { ExecutionCheckpointStore } from "./execution-checkpoint";
 import type { HumanApprovalManager } from "./human-approval";
 import { summarizeToolResult as summarizeToolResultFn, stripWebNoise as stripWebNoiseImpl } from "./text-processor";
-import { isTruncatedOrSpilled, sanitizeExecResult, truncateExecJson, truncateHeadTail, writeToolSpill } from "./tool-output-spill";
+import { isTruncatedOrSpilled, sanitizeExecResult, truncateExecJson, truncateHeadTail, truncationNotice, writeToolSpill } from "./tool-output-spill";
 import { SUBAGENT_BLOCKED_TOOLS } from "./delegate-engine";
 import { sanitizeToolSchemas, reactiveSanitize, unrenameToolArgs, type BackendType } from "./schema-sanitizer";
 import { getToolResultPersistenceManager } from "./tool-result-persistence";
@@ -236,7 +233,7 @@ function cacheExtrasFromResult(
   };
 }
 import { getProviderSkipList } from "./provider-skip-list";
-import { ToolCallLoopDetector, LOOP_GUARD_REFUSAL_KEY, LOOP_GUARD_STEER_KEY } from "./guardrails";
+import { ToolCallLoopDetector, LOOP_GUARD_REFUSAL_KEY, LOOP_GUARD_STEER_KEY, READ_ONLY_ACTIONS } from "./guardrails";
 import { validateToolResult } from "./tool-types";
 import { PromptRegistry } from "./prompt-registry";
 import { parseXmlToolCalls, stripProviderToolMarkup } from "./xml-tool-calls";
@@ -826,13 +823,25 @@ function fmtMoney(v: unknown): string {
   return n.toFixed(2);
 }
 
+/**
+ * 截断用户可见的命令输出并如实标注（★ R41）。
+ *
+ * 旧实现三处 `rawOutput.slice(0, 4000)` 静默截断——而这段文本既展示给用户，
+ * 又被 persist 成 assistant 轮进入后续上下文，模型会把残本当全文使用。
+ * 用统一下游可识别的截断标记（tool-output-spill 单一真相）。
+ */
+export function truncateCommandOutput(text: string, maxChars = 4000): string {
+  if (text.length <= maxChars) return text;
+  return text.slice(0, maxChars) + truncationNotice(text.length - maxChars, text.length);
+}
+
 function formatCommandOutput(execObj: Record<string, unknown> | null, execStr: string): string {
   const rawOutput = String(execObj?.output || execStr);
   let outputData: unknown;
   try {
     outputData = JSON.parse(rawOutput);
   } catch {
-    return `✅ 已执行您批准的命令，结果如下：\n\`\`\`\n${rawOutput.slice(0, 4000)}\n\`\`\``;
+    return `✅ 已执行您批准的命令，结果如下：\n\`\`\`\n${truncateCommandOutput(rawOutput)}\n\`\`\``;
   }
 
   // Market ranking data
@@ -978,9 +987,9 @@ function formatCommandOutput(execObj: Record<string, unknown> | null, execStr: s
   // Generic JSON
   try {
     const pretty = JSON.stringify(outputData, null, 2);
-    return `✅ 已执行您批准的命令，结果如下：\n\`\`\`json\n${pretty.slice(0, 4000)}\n\`\`\``;
+    return `✅ 已执行您批准的命令，结果如下：\n\`\`\`json\n${truncateCommandOutput(pretty)}\n\`\`\``;
   } catch {
-    return `✅ 已执行您批准的命令，结果如下：\n\`\`\`\n${rawOutput.slice(0, 4000)}\n\`\`\``;
+    return `✅ 已执行您批准的命令，结果如下：\n\`\`\`\n${truncateCommandOutput(rawOutput)}\n\`\`\``;
   }
 }
 
@@ -1363,6 +1372,8 @@ export interface CallLLMOnceResult {
   truncatedByLength?: boolean;
   /** ★ hermes 对齐 R10：流内重复看门狗已中断（REPETITION_LOOP_INTERRUPTED）。 */
   runawayDetected?: boolean;
+  /** R41：本地构造请求体失败（非 provider 故障）——caller 不记 provider 失败/重试，直接结束本回合。 */
+  localBuildFailed?: boolean;
 }
 
 export interface ParseStreamingResponseResult {
@@ -1868,6 +1879,13 @@ export function truncateToolResult(text: string, maxChars: number = TOOL_RESULT_
     if (jsonResult !== null) {
       return jsonResult + note("，已按结构保留前段完整条目");
     }
+
+    // ★ R41（ec9175fb7f 同源）：大 JSON 对象但没有超预算数组时，旧逻辑落到
+    //   下面的裸 slice —— 切出半截 JSON 再拼中文说明，JSON.parse 必失败。
+    //   改为按字段做带标记截断后重新序列化，结果仍是合法 JSON；截断说明
+    //   写在 `__truncated_note` 字段内（不能拼在 JSON 之后）。
+    const legal = truncateJsonFields(text, maxChars);
+    if (legal !== null) return legal;
   }
 
   // 非 JSON 输出：保留头部（主干信息密度最高），尾部丢弃并如实告知
@@ -1931,6 +1949,65 @@ function truncateJsonResult(text: string, maxChars: number): string | null {
     return JSON.stringify(obj);
   }
   return null;
+}
+
+/**
+ * 截断「没有超预算数组」的大 JSON 对象/字符串：递归把超长字符串字段替换为
+ * 带省略计数的前缀，再重新序列化。
+ *
+ * 契约：返回 null 表示无需截断（原样交给调用方）；返回字符串时**必然是
+ * 合法 JSON**（含 `__truncated_note` 说明字段）。这是 `truncateToolResult`
+ * 对 JSON 的最后一道结构保护——绝不允许把 JSON 裸 slice 成半截。
+ */
+function truncateJsonFields(text: string, maxChars: number): string | null {
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return null;
+  }
+
+  const budget = Math.max(0, maxChars - 200);
+  let truncated = false;
+
+  const shrink = (val: unknown): unknown => {
+    if (typeof val === "string") {
+      if (val.length <= 512) return val;
+      truncated = true;
+      const keep = 256;
+      return val.slice(0, keep) + `...[truncated ${val.length - keep} of ${val.length} chars]`;
+    }
+    if (Array.isArray(val)) {
+      const items = val.map(shrink);
+      if (items.length > 20) {
+        truncated = true;
+        return [...items.slice(0, 20), `...(共 ${val.length} 项，仅保留前 20 项)`];
+      }
+      return items;
+    }
+    if (val && typeof val === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) out[k] = shrink(v);
+      return out;
+    }
+    return val;
+  };
+
+  const shrunk = shrink(data);
+  if (!truncated) return null;
+
+  const payload: Record<string, unknown> = shrunk && typeof shrunk === "object" && !Array.isArray(shrunk)
+    ? { ...(shrunk as Record<string, unknown>) }
+    : { __root: shrunk };
+  const note = `结果过长已截断：原文 ${text.length} 字符（超长字符串/超量数组仅保留前缀与计数）`;
+  payload.__truncated_note = note;
+
+  let out = JSON.stringify(payload);
+  if (out.length > maxChars) {
+    // 仍超预算（字段极多）：退化为前缀预览，但以 JSON 字符串包裹，保持可解析
+    out = JSON.stringify({ __truncated_note: note, __preview: out.slice(0, Math.max(0, budget)) });
+  }
+  return out;
 }
 
 /**
@@ -4826,6 +4903,11 @@ export async function callLLMOnce(
 
   const startTime = Date.now();
   let callStart = startTime;
+  // ★ R41（H6）：区分「本地构造/序列化请求体失败」与「网络/provider 失败」。
+  //   本地构建抛错（TypeError 循环引用、字段类型异常、无效 baseURL）重试一万次
+  //   也不会成功，不该退避重发、不该计入 provider 熔断、更不该原样把坏消息接力
+  //   给下一个 provider 连环炸。
+  let requestBodyReady = false;
 
   try {
     // ★ 内层 try/finally：流式响应头到达即 resolve（P0-5 nativeFetch），
@@ -5018,6 +5100,7 @@ bodyChars: bodyJson.length,
 // ★ P0-4：dump 开启时复用已序列化的 bodyJson，省一次全量序列化；
 //   dump 关闭时保持原行为
 // ★ P0-5：流式模式下 body 增量推送，首 token 延迟不再含全响应缓冲时间
+requestBodyReady = true;
 const response = await nativeFetch(apiURL, {
   method: "POST",
   headers,
@@ -5235,6 +5318,34 @@ const response = await nativeFetch(apiURL, {
     let classified: ClassifiedError | undefined;
     let errorMessage = "Unknown error";
     let errorType = "UNKNOWN";
+    const errCode = (err as NodeJS.ErrnoException | null)?.code;
+    const isLocalRequestError = !requestBodyReady || errCode === "ERR_INVALID_URL";
+    if (isLocalRequestError) {
+      errorMessage = `Local request build/URL error (not a provider failure): ${err instanceof Error ? err.message : String(err)}`;
+      process.stderr.write(`[AgentModelExecutor] ❌ ${errorMessage}\n`);
+      classified = {
+        type: LLMErrorType.PROVIDER_ERROR,
+        retryable: false,
+        shouldCompact: false,
+        shouldRotateAuth: false,
+        shouldSkipProvider: false,
+        shouldFallbackWithoutBench: true,
+        backoffMs: 0,
+        message: errorMessage,
+        reason: "format_error",
+        isTransient: false,
+      };
+      errorType = classified.type;
+      // 本地代码/配置缺陷不计 provider 健康度（不 bench）。
+      return {
+        message: { role: "assistant", content: null },
+        tokensUsed: 0,
+        promptTokens: 0,
+        classifiedError: classified,
+        responseMs: Date.now() - callStart,
+        localBuildFailed: true,
+      };
+    }
     if (err instanceof DOMException && err.name === "AbortError") {
       const msg = `LLM provider "${provider.name}" timed out after ${timeout}ms`;
       process.stderr.write(`[AgentModelExecutor] ${msg}\n`);
@@ -5475,7 +5586,9 @@ export async function tryCallLLM(
     for (const p of providers) {
       const models = p.models && p.models.length > 0 ? p.models : (p.model ? [p.model] : []);
       if (models.length === 0) {
-        expandedProviders.push(p);
+        // ★ R41（F4）：展开副本不写回原配置对象——否则 OUTPUT_CAP clamp 会
+        //   就地改写用户配置并跨 turn/跨会话残留（模块级缓存）。
+        expandedProviders.push({ ...p });
       } else {
         for (const m of models) {
           expandedProviders.push({ ...p, model: m });
@@ -5675,9 +5788,30 @@ export async function tryCallLLM(
   // 再命中同一个预算检查（1,856,874 → 1,934,331 tokens，多烧 ~77K），最后
   // 仍返回兜底文案。预算是会话级累计量，换 provider 不可能成功。
   let sessionBudgetExhausted = false;
+  // ★ R41（F4/F3）：per-turn 输出 cap clamp 记录（不写回 provider 对象）+
+  //   本回合已观察到的超窗输入 token 规模（用于跳过窗口更小的候选 provider）。
+  const perTurnOutputCapClamp = new Map<string, number>();
+  let knownOverflowInputTokens = 0;
+  // ★ R41（F1/H5）：每 turn 溢出压缩预算——旧实现每次 shouldCompact 都无条件
+  //   压缩+退款+sleep 1s 重发，连压不动（compact 返回 false，如历史 ≤6 条）时
+  //   每 provider 盲重试 3 次再 failover 连环重发同一份超窗请求。
+  let overflowCompactionsThisTurn = 0;
 
   for (let providerIdx = 0; providerIdx < expandedProviders.length; providerIdx++) {
     const provider = expandedProviders[providerIdx];
+    // F3 最小护栏：本回合已经确认某输入规模在更大窗口模型上 overflow 且无法压缩
+    // 救回时，窗口更小的后续 provider 必然同样超窗——直接跳过，不白烧 3 次重试。
+    if (knownOverflowInputTokens > 0) {
+      try {
+        const candidateWindow = resolveContextWindow({ model: provider.model, provider: provider.provider || provider.name }).limit;
+        if (candidateWindow > 0 && candidateWindow < knownOverflowInputTokens) {
+          asyncLog(
+            `[LLMCaller] Skipping "${provider.name}" (${provider.model}) — window ${candidateWindow} < confirmed overflowing input ~${knownOverflowInputTokens} tokens\n`,
+          );
+          continue;
+        }
+      } catch { /* best-effort */ }
+    }
     // 是否还有下一个候选 provider：决定「本 provider 中途失败」是换人继续还是收尾。
     // 注意这只是**候选**——下一个也可能被熔断/skip list 跳过，那时仍会走兜底文案。
     const hasNextProvider = providerIdx < expandedProviders.length - 1;
@@ -6135,17 +6269,26 @@ if (deps.contextPruningManager && !prunerNoop) {
       }
 
       // ── User message length guard ──
-      // Truncate excessively long messages to avoid LLM timeout and token waste.
-      // 4000 chars ≈ 2000-4000 tokens (CJK chars are ~1-2 tokens each).
-      const MAX_USER_MESSAGE_LEN = 4000;
+      // ★ R41（hermes ad6fa4e362 同源）：旧实现把用户消息硬切到 4000 字符，
+      //   而 HTTP 入口（/api/chat）接受 32K 并在超限时显式 413——请求已被接受、
+      //   模型却只看到前 4KB，CE 已组装的完整 currentTask 也被截断串覆盖，
+      //   搜索增强注入的「请基于搜索结果回答」指令块整段丢失。现在 4000 硬切
+      //   取消：长度边界只由入口契约（32K 显式 413）与 CE token 预算决定。
+      //   这里仅保留一个远高于任何入口上限的内存防护（头尾保留 + 省略计数）。
+      const MAX_USER_MESSAGE_LEN = 200_000;
       let effectiveMessage = message;
 
       // XSS sanitization is now handled by InputPipeline's createXssSanitizeStage()
       // No need to duplicate the logic here.
 
-      if (effectiveMessage.length >= MAX_USER_MESSAGE_LEN) {
-        effectiveMessage = effectiveMessage.slice(0, MAX_USER_MESSAGE_LEN) + `\n\n[系统提示：原始消息过长，已截断至${MAX_USER_MESSAGE_LEN}字符。如需完整处理，请分段发送。]`;
-        asyncLog(`[AgentModelExecutor] User message truncated for session "${sessionId}"\n`);
+      if (effectiveMessage.length > MAX_USER_MESSAGE_LEN) {
+        const headLen = Math.floor(MAX_USER_MESSAGE_LEN / 2);
+        const tailLen = MAX_USER_MESSAGE_LEN - headLen;
+        const omitted = effectiveMessage.length - MAX_USER_MESSAGE_LEN;
+        effectiveMessage = effectiveMessage.slice(0, headLen) +
+          `\n\n[系统提示：原始消息 ${message.length} 字符，中间 ${omitted} 字符已省略（保留首尾）]...\n\n` +
+          effectiveMessage.slice(effectiveMessage.length - tailLen);
+        asyncLog(`[AgentModelExecutor] User message head/tail-truncated for session "${sessionId}" (${message.length} chars)\n`);
       }
 
       // Build user message — use multimodal format when images are attached.
@@ -6792,9 +6935,13 @@ if (deps.contextPruningManager && !prunerNoop) {
         //    大概率再次被截断——按重试次数指数放大 max_tokens，给工具调用
         //    足够空间一次写完（2→4→8→16→32，上限 32×）。
         const maxTokensBoost = getStreamingRecoveryManager().getMaxTokensBoost();
+        const clampedMax = perTurnOutputCapClamp.get(`${provider.name}::${provider.model}`);
+        const baseMax = Math.max(provider.maxTokens ?? 4096, 4096);
+        const boostedMax = maxTokensBoost > 1 ? baseMax * maxTokensBoost : baseMax;
+        const effectiveMax = clampedMax !== undefined ? Math.min(clampedMax, boostedMax) : boostedMax;
         const callProvider =
-          maxTokensBoost > 1
-            ? { ...provider, maxTokens: Math.max(provider.maxTokens ?? 4096, 4096) * maxTokensBoost }
+          effectiveMax !== provider.maxTokens
+            ? { ...provider, maxTokens: effectiveMax }
             : provider;
         // ★ 2026-10-27 修复：tc="none" 时**不再**传空 tools 数组。tools 是请求体
         //   固定段，逐轮在「有/无」之间翻转会击穿前缀缓存（nudge 在 2 次成功工具
@@ -6934,6 +7081,24 @@ if (deps.contextPruningManager && !prunerNoop) {
         }
 
         const classified = result.classifiedError;
+        // ★ R41（H6）：本地请求体构造失败（TypeError/JSON 序列化/坏 URL）不是
+        //   provider 故障。重试与换人都会拿同一份本地输入再炸一次——直接结束
+        //   本回合，不记 provider 失败、不接力污染消息给下一个 provider。
+        if (classified && result.localBuildFailed) {
+          process.stderr.write(
+            `[LLMCaller] Local request build failed — stopping turn without provider failover: ${classified.message}\n`,
+          );
+          lastFailureEvidence = {
+            reason: classified.reason ?? "format_error",
+            label: `${provider.name}（本地请求构造错误）`,
+            attempts: 1,
+            retryable: false,
+            detail: classified.message,
+            model: provider.model,
+          };
+          turnExitReason = "format_error";
+          break;
+        }
         // ★ v35：任何 classifiedError 都进错误分支。此前把 UNKNOWN 排除在外，
         //   未识别的 4xx/传输故障会**掉进成功路径**（recordProviderSuccess +
         //   consecutiveErrors=0 + 空回复）——既不退避也不 failover，整轮空转
@@ -7008,7 +7173,7 @@ if (deps.contextPruningManager && !prunerNoop) {
               const newMax = providerCap
                 ? clampOutputCap(providerCap, inputEstimate, contextLength)
                 : Math.max(256, Math.floor(oldMax / 2));
-              provider.maxTokens = newMax;
+              perTurnOutputCapClamp.set(`${provider.name}::${provider.model}`, newMax);
               asyncLog(
                 `[LLMCaller] Output cap detected for "${provider.name}" — clamping max_tokens ${oldMax} → ${newMax}` +
                 `${providerCap ? ` (provider-declared cap ${providerCap})` : " (no cap parsed, halved defensively)"} and retrying in place\n`,
@@ -7120,30 +7285,128 @@ if (deps.contextPruningManager && !prunerNoop) {
 
           // ── fix-1: 基于 shouldCompact 统一处理压缩（覆盖 CONTEXT_OVERFLOW 和 PAYLOAD_TOO_LARGE） ──
           if (classified.shouldCompact) {
-            asyncLog(`[AgentModelExecutor] Compacting due to ${classified.type}...\n`);
-            await compactConversationHistoryFn(getSessionPersistenceDeps(deps), sessionId);
-            // R11 GAP-6：压缩边界前进读追踪 generation（同主路径 4785 行）
+            const providerWindow = resolveContextWindow({
+              model: provider.model,
+              provider: provider.provider || provider.name,
+            }).limit;
+            const requestTokensEst = estimateMessagesTokensCached(
+              callMessages.map((m) => ({
+                role: String(m.role),
+                content: m.content == null ? null : (typeof m.content === "string" ? m.content : JSON.stringify(m.content)),
+              })),
+            );
+            const isPayload413 = classified.reason === "payload_too_large" || classified.type === LLMErrorType.PAYLOAD_TOO_LARGE;
+
+            // 1) 未解释拒绝守卫（hermes _UNEXPLAINED_REJECTION_FRACTION=0.5）：
+            //    请求远低于该模型窗口一半时，不是真溢出——压缩救不了，不压不退款，
+            //    直接换人（不 sleep、不计连续重试）。
+            if (!isPayload413 && shouldSoftFailUnexplainedRejection(requestTokensEst, providerWindow)) {
+              process.stderr.write(
+                `[LLMCaller] Context overflow reported for "${provider.name}" but request (~${requestTokensEst} tokens) is well below window ${providerWindow} — failing over without compaction\n`,
+              );
+              lastFailureEvidence = {
+                reason: "context_overflow",
+                label: `${provider.name}（${provider.provider || provider.name}/${provider.model}）`,
+                attempts: errorAttemptsByProvider.get(provider.name) ?? 1,
+                retryable: false,
+                detail: classified.message,
+                model: provider.model,
+              };
+              turnExitReason = "context_overflow";
+              handoffProgress = true;
+              break;
+            }
+
+            // 2) 413 媒体剥除优先/兜底：413 是**字节**错误，图片/PDF 的 base64 往往占
+            //    请求体 90%+ 但 token 估算只占几个百分点——压缩文字历史纹丝不动。
+            //    先剥一次媒体再重试（每 turn 一次，TurnRetryState 守卫）。
+            if (isPayload413 && getErrorRecoveryExecutor().checkAndMark("omit_media_for_413")) {
+              let strippedCount = 0;
+              const stripMedia = (msgs: typeof conversationMessages): void => {
+                for (const m of msgs) {
+                  if (Array.isArray(m.content)) {
+                    const nextParts: unknown[] = [];
+                    for (const part of m.content as unknown as Array<Record<string, unknown>>) {
+                      if (part && typeof part === "object" && (part.type === "image_url" || part.type === "input_audio" || part.type === "file")) {
+                        strippedCount++;
+                        nextParts.push({ type: "text", text: "[附件因 413 请求体字节超限已省略]" });
+                      } else {
+                        nextParts.push(part);
+                      }
+                    }
+                    (m as { content: unknown }).content = nextParts;
+                  }
+                }
+              };
+              stripMedia(conversationMessages);
+              if (strippedCount > 0) {
+                process.stderr.write(
+                  `[LLMCaller] 413 payload_too_large: stripped ${strippedCount} media part(s) (base64 bytes) and retrying in place\n`,
+                );
+                consecutiveErrors = 0;
+                continue;
+              }
+            }
+
+            // 3) 压缩预算：context_overflow 每 turn 最多 1 次，payload_too_large 最多 2 次。
+            const maxOverflowCompactions = isPayload413 ? 2 : 1;
+            let compacted = false;
+            if (overflowCompactionsThisTurn < maxOverflowCompactions) {
+              overflowCompactionsThisTurn++;
+              asyncLog(`[AgentModelExecutor] Compacting due to ${classified.type} (attempt ${overflowCompactionsThisTurn}/${maxOverflowCompactions})...\n`);
+              compacted = (await compactConversationHistoryFn(getSessionPersistenceDeps(deps), sessionId)) === true;
+            }
+
+            if (!compacted) {
+              // 压缩返回 false（历史过短/冷却/单飞在飞）或预算耗尽：压缩救不了本次。
+              // 若输入规模已达窗口量级，对任何窗口更小的 provider 都是确定性溢出，
+              // 记录 knownOverflowInputTokens 让后续小窗 provider 直接跳过。
+              if (!isPayload413) {
+                knownOverflowInputTokens = Math.max(knownOverflowInputTokens, requestTokensEst);
+              }
+              process.stderr.write(
+                `[LLMCaller] ${isPayload413 ? "Payload too large" : "Context overflow"} on "${provider.name}": compaction returned false or budget exhausted (input ~${requestTokensEst} tokens, window ${providerWindow}) — not retrying in place\n`,
+              );
+              lastFailureEvidence = {
+                reason: isPayload413 ? "payload_too_large" : "context_overflow",
+                label: `${provider.name}（${provider.provider || provider.name}/${provider.model}）`,
+                attempts: errorAttemptsByProvider.get(provider.name) ?? 1,
+                retryable: false,
+                detail: classified.message,
+                model: provider.model,
+              };
+              turnExitReason = isPayload413 ? "payload_too_large" : "context_overflow";
+              handoffProgress = true;
+              break;
+            }
+
+            // 压缩确实生效：重建消息并立即原地重试（不退避 sleep、不重复塞当前 user）。
             ReadTracker.getInstance().advanceGeneration(sessionId);
-            // ★ P0-7：与主路径同布局——易变内容前置，history 在后。
+            const rebuiltHistory = deps.conversationHistory.get(sessionId) || [];
             conversationMessages = [
               { role: "system", content: stableSystemPrompt + ephemeralSuffix },
               ...(skillsMessage ? [{ role: "system", content: skillsMessage }] : []),
               ...(dynamicSystemTail ? [{ role: "system", content: dynamicSystemTail }] : []),
-              ...(deps.conversationHistory.get(sessionId) || []),
+              ...rebuiltHistory,
             ];
-            if (imageAtts && imageAtts.length > 0) {
-              const retryParts: ChatContent[] = [];
-              if (message) retryParts.push({ type: "text", text: message });
-              for (const img of imageAtts) {
-                retryParts.push({ type: "image_url", image_url: { url: img.data!, detail: "auto" } });
+            const lastHistoryEntry = rebuiltHistory[rebuiltHistory.length - 1] as { role?: string; content?: unknown } | undefined;
+            const historyAlreadyHasCurrentUser =
+              lastHistoryEntry?.role === "user" &&
+              (lastHistoryEntry.content === message || lastHistoryEntry.content === effectiveMessage);
+            if (!historyAlreadyHasCurrentUser) {
+              // 压缩后当前 user 文本仍在（不因历史截断而丢）；媒体已剥过的也不再塞回大附件。
+              const keepMedia = !(classified.reason === "payload_too_large");
+              if (keepMedia && imageAtts && imageAtts.length > 0) {
+                const retryParts: ChatContent[] = [];
+                if (message) retryParts.push({ type: "text", text: message });
+                for (const img of imageAtts) {
+                  retryParts.push({ type: "image_url", image_url: { url: img.data!, detail: "auto" } });
+                }
+                conversationMessages.push({ role: "user", content: retryParts });
+              } else {
+                conversationMessages.push({ role: "user", content: message });
               }
-              conversationMessages.push({ role: "user", content: retryParts });
-            } else {
-              conversationMessages.push({ role: "user", content: message });
             }
-            // ★ P0-7：重建后重新执行 Anthropic volatile system 合并（见主路径注释；
-            // 必须在 user push 之后，合并目标是当前 user 消息）。
-            // 易变段固定在 index 1-2，volatileSystemStartIdx 恒为 1（有任一易变段时）。
             if (providers.some((p) => p.provider === "anthropic")) {
               deps.volatileSystemStartIdx = skillsMessage || dynamicSystemTail ? 1 : -1;
               conversationMessages = mergeVolatileSystemIntoUser(
@@ -7151,24 +7414,21 @@ if (deps.contextPruningManager && !prunerNoop) {
                 deps.volatileSystemStartIdx,
               );
             }
-            // v34 T4：压缩重建了消息数组 → 接力起点随之重置（旧下标已失效）。
             carryBaseIdx = conversationMessages.length;
             liveMessages = conversationMessages;
-          }
 
-          // ── IterationBudget: 压缩重启退款 ──
-          // 借鉴 hermes-agent iteration_budget.py refund_for_compression：
-          // 上下文压缩后重启 turn 时，退还压缩前消耗的迭代——压缩不是决策，
-          // 不应消耗预算。此前退款机已实现但零活调用点（死代码），现接入活路径。
-          if (budget && classified.shouldCompact) {
-            try {
-              const refunded = await budget.refundForCompaction();
-              if (refunded > 0) {
-                // 压缩重启不是一次决策：退款同样延长循环上限（见 extendRoundLimitForRefund）。
-                roundLimit = extendRoundLimitForRefund(roundLimit, maxToolRounds, refunded);
-                asyncLog(`[AgentModelExecutor] Compaction refund: returned ${refunded} iteration(s) to budget for session "${sessionId}" (limit now ${roundLimit})\n`);
-              }
-            } catch { /* best-effort — refund must never block recovery */ }
+            // 压缩重启退款：**仅**在压缩真发生时才退款并延长预算（F5/H5）。
+            if (budget) {
+              try {
+                const refunded = await budget.refundForCompaction();
+                if (refunded > 0) {
+                  roundLimit = extendRoundLimitForRefund(roundLimit, maxToolRounds, refunded);
+                  asyncLog(`[AgentModelExecutor] Compaction refund: returned ${refunded} iteration(s) to budget for session "${sessionId}" (limit now ${roundLimit})\n`);
+                }
+              } catch { /* best-effort */ }
+            }
+            consecutiveErrors = 0;
+            continue;
           }
 
           // ★ 2026-10-30：abort 快速通道——abort 是用户/系统主动取消（软超时暂停、
@@ -8343,13 +8603,38 @@ if (deps.contextPruningManager && !prunerNoop) {
         // Tools with side-effects or dependencies must be executed sequentially.
         // 注意：browser_* 工具已从并行安全集合中移除，因为 Playwright 不支持
         // 并发操作同一浏览器实例。浏览器工具通过 browserToolMutex 串行化。
+        // ★ R41（hermes 2c47f59e52 / f1167776fc 同源）：
+        //   - memory / skill_manage 是**复合工具**，写 action（memory add/patch/
+        //     remove、skill_manage install/uninstall/execute）会落盘；旧实现按
+        //     工具名整体并行，两个写调用会交错执行（与 guardrails 的
+        //     MUTATING_TOOL_NAMES 自相矛盾）。这里按 action 区分：
+        //     只读 action 并行安全，写 action 落入顺序段。
+        //   - 混合批次不再「并行安全的全前置」——那会让 [file_write(a),
+        //     memory{search}] 的读取先于写入执行，读到旧状态。改为按原始
+        //     下标切连续并行段（遇到顺序调用即闭合当前段），结果按原序回填。
         const PARALLEL_SAFE_TOOLS = new Set([
           "web_search", "web_fetch", "file_read", "file_list",
-          "skill_manage", "skill_list", "skill_view",
-          "memory_retrieve", "memory",
+          "skill_list", "skill_view",
+          "memory_retrieve",
           "sequential_thinking", "assess_coding_capability",
           "markitdown_convert",
         ]);
+        const PARALLEL_SAFE_BY_ACTION: Record<string, Set<string>> = {
+          memory: READ_ONLY_ACTIONS,
+          skill_manage: new Set(["list", "view", "info", "search"]),
+        };
+        const isParallelSafeCall = (tc: typeof toolCalls[0]): boolean => {
+          const name = tc.function.name;
+          if (PARALLEL_SAFE_TOOLS.has(name)) return true;
+          const readOnlyActions = PARALLEL_SAFE_BY_ACTION[name];
+          if (!readOnlyActions) return false;
+          try {
+            const parsed = JSON.parse(tc.function.arguments || "{}") as { action?: unknown };
+            return typeof parsed.action === "string" && readOnlyActions.has(parsed.action);
+          } catch {
+            return false;
+          }
+        };
 
         // ── 工具执行并发控制（灵感来自 hermes-agent 的 semaphore 限制） ──
         // 防止 LLM 返回大量并行工具调用时耗尽 socket/文件句柄/浏览器实例。
@@ -8363,9 +8648,11 @@ if (deps.contextPruningManager && !prunerNoop) {
           return globalToolSemaphore;
         };
 
-        // Separate tool calls into parallel-safe and sequential groups
-        const parallelCalls: typeof toolCalls = [];
-        const sequentialCalls: typeof toolCalls = [];
+        // Separate tool calls into ordered segments: runs of consecutive
+        // parallel-safe calls become one concurrent batch; anything else is a
+        // sequential barrier. Execution walks segments in original order.
+        type CallSegment = { parallel: boolean; calls: typeof toolCalls };
+        const segments: CallSegment[] = [];
 
         // ── IterationBudget: 收集本轮工具名（execute_code 退款用） ──
         // 借鉴 hermes-agent iteration_budget.py refund_for_execute_code：
@@ -8373,23 +8660,14 @@ if (deps.contextPruningManager && !prunerNoop) {
         // 此前退款机已实现但零活调用点（死代码），现接入活路径。
         const roundToolNames = toolCalls.map((tc) => tc.function.name);
 
-        if (toolCalls.length > 1) {
-          // If ALL tool calls are parallel-safe, execute them all in parallel
-          const allParallelSafe = toolCalls.every(tc => PARALLEL_SAFE_TOOLS.has(tc.function.name));
-          if (allParallelSafe) {
-            parallelCalls.push(...toolCalls);
+        for (const tc of toolCalls) {
+          const safe = isParallelSafeCall(tc);
+          const last = segments[segments.length - 1];
+          if (safe && last && last.parallel) {
+            last.calls.push(tc);
           } else {
-            // Mixed: execute parallel-safe ones first (in parallel), then sequential ones
-            for (const tc of toolCalls) {
-              if (PARALLEL_SAFE_TOOLS.has(tc.function.name)) {
-                parallelCalls.push(tc);
-              } else {
-                sequentialCalls.push(tc);
-              }
-            }
+            segments.push({ parallel: safe, calls: [tc] });
           }
-        } else {
-          sequentialCalls.push(...toolCalls);
         }
 
         // Helper: execute a single tool call and return the result message
@@ -8567,7 +8845,7 @@ if (deps.contextPruningManager && !prunerNoop) {
           // JSON.stringify(args)，大参数（文件内容/搜索结果可达数百 KB）时
           // 重复序列化纯浪费。现在在解析完成后序列化一次，全流程复用；
           // 字符串即最终键，等价替换，无行为变化。
-          const argsKey = `${toolName}:${JSON.stringify(args)}`;
+          let argsKey = `${toolName}:${JSON.stringify(args)}`;
 
           // ★ 决策入轨迹的**唯一**位置（2026-10-11）：此处三条来源（流式
           //   tool_calls / 非流式 tool_calls / 正文 XML 解析）已汇合，参数也已
@@ -8690,7 +8968,37 @@ if (deps.contextPruningManager && !prunerNoop) {
               };
             }
             const mergedBTC = merged as Partial<import("@evoclaw/core").BeforeToolCallResult>;
-            if (mergedBTC.params) args = mergedBTC.params as Record<string, unknown>;
+            if (mergedBTC.params) {
+              // ★ R41（hermes 75106a929c 同源）：插件改写参数发生在护栏之后，
+              //   旧实现直接 `args = mergedBTC.params` 不重新授权——插件可把
+              //   `{action:"search"}` 改成 `{action:"remove"}` 而护栏不再审。
+              //   现在参数一变就重跑护栏，并重建 argsKey（缓存/幂等键必须匹配
+              //   实际执行的参数）。
+              const nextArgs = mergedBTC.params as Record<string, unknown>;
+              const changed = JSON.stringify(nextArgs) !== JSON.stringify(args);
+              args = nextArgs;
+              if (changed && skipWithResult === undefined) {
+                argsKey = `${toolName}:${JSON.stringify(args)}`;
+                if (deps.checkToolGuardrail) {
+                  const recheck = deps.checkToolGuardrail(toolName, args);
+                  if (!recheck.passed && recheck.severity === "high") {
+                    noteToolRefusal(toolName);
+                    return {
+                      role: "tool",
+                      tool_call_id: tc.id,
+                      name: toolName,
+                      content: JSON.stringify({
+                        success: false,
+                        skipped: true,
+                        reason: "blocked",
+                        error: `[工具安全拦截] 插件改写后的参数未通过护栏检查：${recheck.reason}`,
+                      }),
+                    };
+                  }
+                  if (recheck.passed && recheck.requiresApproval) guardrailApproval = true;
+                }
+              }
+            }
             if (mergedBTC.skipWithResult !== undefined) {
               skipWithResult = mergedBTC.skipWithResult;
             }
@@ -8934,7 +9242,13 @@ if (deps.contextPruningManager && !prunerNoop) {
           }
 
           // ── Skip with result from plugin hook ──
-          if (skipWithResult !== undefined) {
+          // ★ R41（hermes f1167776fc 同源）：被插件跳过的调用**没有执行**——
+          //   不能计入 successfulToolCalls / executedToolCalls / anyToolExecuted
+          //   （否则验证门会对「插件跳过但带 path 参数」的调用触发变更核验，
+          //   对账器也会把未发生的副作用当证据）。skipWithResult 分支末尾统一
+          //   早退并抑制这三项记账。
+          const pluginSkipped = skipWithResult !== undefined;
+          if (pluginSkipped) {
             toolResult = typeof skipWithResult === "string" ? skipWithResult : JSON.stringify(skipWithResult);
           } else if (!toolErrored) {
             // ── Execute the tool ──
@@ -9050,6 +9364,16 @@ if (deps.contextPruningManager && !prunerNoop) {
                   Object.assign(r, sanitizeExecResult(deps.workspacePath, tc.id, r, 48000));
                 }
                 toolResult = JSON.stringify(r);
+              }
+              // ★ R41（hermes 2de8ab7da5 同源）：脱敏必须发生在**截断之前**。
+              //   旧顺序是先 truncateHeadTail（头 40%/尾 60%）再在 9700 行附近做
+              //   窄正则脱敏——一个跨过 tail 起点的 `ghp_...` 被截掉前缀后，
+              //   后续脱敏正则认不出 token 中段，明文进入上下文与落盘文件。
+              //   现在在进入任何截断/spill 之前对**完整文本**跑同一套
+              //   redactSensitiveText（单一真相，与 writeToolSpill / finalReply 同口径）。
+              if (toolResult.length >= 20) {
+                const redacted = redactSensitiveText(toolResult, { preservePrefix: false }).redacted;
+                if (redacted !== toolResult) toolResult = redacted;
               }
               // ★ 2026-11-03 修复：file_read/code_search 使用更高上限（32K），
               //   因为 JSON 序列化后比原始内容大 5-10%（引号/换行转义），
@@ -9201,10 +9525,18 @@ if (deps.contextPruningManager && !prunerNoop) {
               // 历史实现在持久化时硬编码成 [{name:"llm_tools",arguments:{}}]，
               // 导致会话恢复后模型完全看不到自己上一轮调用过什么、返回了什么，
               // 只能靠猜——这是「反复要求用户说『继续』」的直接成因之一。
-              executedToolCalls.push({ id: tc.id, name: toolName, arguments: args });
-              trace.addToolResult(toolName, toolResult, { round: round + 1, ok: !semanticallyFailed });
+              // R41：插件跳过的调用不是「已执行」——不进 executedToolCalls（验证门
+              // 与 receipt 对账读它），trace 以 ok:false + skipped 标注。
+              if (pluginSkipped) {
+                trace.addToolResult(toolName, toolResult, { round: round + 1, ok: false });
+              } else {
+                executedToolCalls.push({ id: tc.id, name: toolName, arguments: args });
+                trace.addToolResult(toolName, toolResult, { round: round + 1, ok: !semanticallyFailed });
+              }
               if (semanticallyFailed) {
                 asyncLog(`[AgentModelExecutor] Tool "${toolName}" finished with a failure result (not counted as success)\n`);
+              } else if (pluginSkipped) {
+                asyncLog(`[AgentModelExecutor] Tool "${toolName}" skipped by plugin hook (not counted as executed)\n`);
               } else {
                 asyncLog(`[AgentModelExecutor] Tool "${toolName}" executed successfully\n`);
                 successfulToolCalls++;
@@ -9300,8 +9632,10 @@ if (deps.contextPruningManager && !prunerNoop) {
                   (typeof args.path === "string" ? args.path : undefined);
                 if (editedPath) evidenceStore.markEdited([editedPath]);
               }
-              anyToolExecuted = true;
-              recordToolSuccess(toolName);
+              if (!pluginSkipped) {
+                anyToolExecuted = true;
+                recordToolSuccess(toolName);
+              }
               // ★ 2026-11-16 接线：ToolQualityManager 记录真实执行结果。
               //   此前该类只有定义，执行路径从不记录，/api/agent/tool-quality-stats
               //   永远返回 enabled:false。现在按 toolName+args 作为键累计成功率/延迟。
@@ -9702,7 +10036,14 @@ if (deps.contextPruningManager && !prunerNoop) {
                   code_search: 32_000,
                 },
               });
-              const persisted = persistence.maybePersistToolResult(toolResult, toolName, tc.id);
+              const persisted = persistence.maybePersistToolResult(
+                // ★ R41：落盘再脱敏一次（双保险）——上面虽已对完整文本脱敏，
+                //   但中间可能有工具/插件重新拼装；落盘文件长期存在且会被
+                //   file_read 读回上下文，绝不允许明文密钥写盘。
+                redactSensitiveText(toolResult, { preservePrefix: false }).redacted,
+                toolName,
+                tc.id,
+              );
               if (persisted.persisted) {
                 toolResult = persisted.content;
                 // ★ R16：登记持久化路径，同参同果 stub 引用首调时附回读入口（防悬空）
@@ -9734,9 +10075,13 @@ if (deps.contextPruningManager && !prunerNoop) {
           return makeToolResultMessage(toolName, boundedResult, tc.id);
         };
 
-        // ── Execute parallel-safe tools concurrently ──
-        if (parallelCalls.length > 1) {
-          asyncLog(`[AgentModelExecutor] Executing ${parallelCalls.length} tools in parallel: ${parallelCalls.map(tc => tc.function.name).join(", ")}\n`);
+        // ── Execute segments in original call order ──
+        // ★ R41（hermes 2c47f59e52）：连续的并行安全调用组成一个并发批次；
+        //   顺序调用是屏障。执行按原始顺序走段——混合批次不再把读类调用
+        //   整体前置（旧实现会让 [file_write(a), memory{search}] 的读取先于写入）。
+        for (const seg of segments) {
+          if (seg.parallel && seg.calls.length > 1) {
+          asyncLog(`[AgentModelExecutor] Executing ${seg.calls.length} tools in parallel: ${seg.calls.map(tc => tc.function.name).join(", ")}\n`);
           // ── ConcurrentToolExecutor：承载并行批次（信号量 + 超时 + 心跳 + 顺序还原）──
           // 该批次在进入此处之前已由 PARALLEL_SAFE_TOOLS 过滤，因此关闭二次
           // 安全分类（避免把 file_read 同路径串行化等行为变化）；浏览器工具
@@ -9753,7 +10098,7 @@ if (deps.contextPruningManager && !prunerNoop) {
             enableSafetyClassification: false,
           });
           const batch = await executor.execute(
-            parallelCalls.map((tc) => {
+            seg.calls.map((tc) => {
               // R19B：与顺序路径同口径——统一走 parseToolCallArguments
               // （严格解析失败先过修复管线；坏 JSON 留 _parseError 标记由
               // executeSingleToolCall 的 R12 诊断分支归因）。
@@ -9761,20 +10106,25 @@ if (deps.contextPruningManager && !prunerNoop) {
               return { id: tc.id, name: tc.function.name, args: parsedArgs };
             }),
             async (tool) => {
-              const original = parallelCalls.find((tc) => tc.id === tool.id);
+              const original = seg.calls.find((tc) => tc.id === tool.id);
               if (!original) throw new Error(`unknown tool call id ${tool.id}`);
               return executeSingleToolCall(original);
             },
           );
           for (let i = 0; i < batch.length; i++) {
             const result = batch[i];
-            const toolCall = parallelCalls[i];
+            const toolCall = seg.calls[i];
             if (result.success && result.output) {
               conversationMessages.push(result.output as { role: string; tool_call_id: string; name: string; content: string });
             } else {
               // 失败结果也以工具消息形式加入对话，避免 LLM 等待永远不会到来的工具结果导致卡死
+              // ★ R41（S6）：失败证据与顺序路径同口径——failedTools + trace +
+              //   anyToolExecuted 三件套齐全，并行外层失败不再有静默缺口。
               const reason = result.error || "Tool execution failed";
               process.stderr.write(`[AgentModelExecutor] Parallel tool execution failed: ${reason}\n`);
+              failedTools.push({ name: toolCall.function.name, error: reason, target: extractToolTarget(toolCall.function.name, parseToolCallArguments(toolCall.function.arguments)) });
+              trace.addToolResult(toolCall.function.name, reason, { round: round + 1, ok: false });
+              anyToolExecuted = true;
               conversationMessages.push({
                 role: "tool",
                 tool_call_id: toolCall.id,
@@ -9783,13 +10133,12 @@ if (deps.contextPruningManager && !prunerNoop) {
               });
             }
           }
-        } else if (parallelCalls.length === 1) {
-          const result = await executeSingleToolCall(parallelCalls[0]);
-          conversationMessages.push(result);
-        }
-
-        // ── Execute sequential tools one by one ──
-        for (const tc of sequentialCalls) {
+          } else if (seg.parallel && seg.calls.length === 1) {
+            const result = await executeSingleToolCall(seg.calls[0]);
+            conversationMessages.push(result);
+          } else {
+            // Sequential barrier：逐个执行（含 reflection / 循环阻断检查）
+            for (const tc of seg.calls) {
           // Reflection check before each sequential tool
           if (deps.checkAndReflect && toolCallCount > 0 && toolCallCount % 3 === 0) {
             try {
@@ -9824,16 +10173,10 @@ if (deps.contextPruningManager && !prunerNoop) {
             turnExitReason = "guardrail_halt";
             break;
           }
-        }
-
-        // R1-3: 工具循环阻断检查（parallel 执行后）
-        if (toolLoopHaltFlag && sequentialCalls.length === 0) {
-          pendingTransient.push({
-            role: "user",
-            content: `[系统提示] 检测到工具调用循环（${toolLoopHaltDet}）。已停止工具调用。请基于已完成的工具执行结果，总结当前进展并给出回复。不要再调用相同的工具。`,
-          });
-          turnExitReason = "guardrail_halt";
-          break;
+            }
+            // R1-3: 循环阻断发生在顺序段内时，后续段全部跳过
+            if (toolLoopHaltFlag) break;
+          }
         }
 
         // ── ToolResultPersistenceManager Layer 3：turn 级聚合预算 ──

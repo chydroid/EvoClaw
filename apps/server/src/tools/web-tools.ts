@@ -438,13 +438,34 @@ export function registerWebTools(
    *  返回原始 HTML，由调用方统一做标签剥离。 */
   const execFileAsync = promisify(execFile);
   async function curlFallback(targetUrl: string): Promise<string> {
-    // curl -sL 跟随重定向，-A 设置浏览器 UA，--max-time 限制超时
-    const { stdout } = await execFileAsync(
-      "curl",
-      ["-sL", "--max-time", "15", "-A", "Mozilla/5.0 (compatible; EvoClaw/1.0)", targetUrl],
-      { timeout: 20000, maxBuffer: 5 * 1024 * 1024 },
-    );
-    return stdout;
+    // ★ R41（hermes e00535406f / EvoClaw 自身「每跳 SSRF 校验」标准）：
+    //   旧实现用 `curl -sL` 让 curl 自己跟随重定向——目标页回 302 到
+    //   http://169.254.169.254/ 或内网地址时，逐跳 SSRF 校验被完全绕过，
+    //   抓回的内网内容直接拼进工具结果。现在手动逐跳：curl 只取单跳
+    //   （-s -D - 输出响应头），每跳 Location 先过 checkSsrf 再请求。
+    let current = targetUrl;
+    for (let hop = 0; hop < 4; hop++) {
+      const { stdout } = await execFileAsync(
+        "curl",
+        ["-s", "-D", "-", "--max-time", "15", "-A", "Mozilla/5.0 (compatible; EvoClaw/1.0)", current],
+        { timeout: 20000, maxBuffer: 5 * 1024 * 1024 },
+      );
+      const sep = stdout.indexOf("\r\n\r\n");
+      const headerBlock = sep >= 0 ? stdout.slice(0, sep) : "";
+      const body = sep >= 0 ? stdout.slice(sep + 4) : stdout;
+      const statusLines = [...headerBlock.matchAll(/^HTTP\/[\d.]+\s+(\d{3})/gm)];
+      const status = statusLines.length > 0 ? Number(statusLines[statusLines.length - 1][1]) : 0;
+      const locMatch = headerBlock.match(/^location:\s*(\S+)/im);
+      if (status >= 300 && status < 400 && locMatch) {
+        const next = new URL(locMatch[1], current).toString();
+        const reason = await checkSsrf(next);
+        if (reason) throw new Error(`curl fallback redirect blocked: ${reason}`);
+        current = next;
+        continue;
+      }
+      return body;
+    }
+    throw new Error("curl fallback: too many redirects");
   }
 
   /** 原 web_fetch */

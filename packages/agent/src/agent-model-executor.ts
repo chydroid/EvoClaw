@@ -6,7 +6,7 @@ import { PromptRegistry } from "./prompt-registry";
 import { classifyLLMError, LLMErrorType, type ClassifiedError } from "./error-classifier";
 import type { LedgerEntry, LedgerEventType } from "./event-ledger";
 import type { ChatContent } from "@evoclaw/plugin-sdk";
-import { tryCallLLM as tryCallLLMFn, callLLMOnce as callLLMOnceFn, parseStreamingResponse as parseStreamingResponseFn, buildOpenAITools as buildOpenAIToolsFn, nativeFetch, type LLMCallerDeps, type LLMMessage, type NativeFetchResponse } from "./llm-caller";
+import { truncateCommandOutput, tryCallLLM as tryCallLLMFn, callLLMOnce as callLLMOnceFn, parseStreamingResponse as parseStreamingResponseFn, buildOpenAITools as buildOpenAIToolsFn, nativeFetch, type LLMCallerDeps, type LLMMessage, type NativeFetchResponse } from "./llm-caller";
 import { callAuxLLM, type AuxChatFn, type AuxTask } from "./auxiliary-client";
 import { runBackgroundReview, resolveReviewRuntime, type ReviewChatFn, type ReviewMessage, type ReviewAction } from "./background-review";
 // P0-2：共享异步日志（替代热路径同步 process.stdout/stderr.write，16ms 批量刷新）
@@ -4595,7 +4595,7 @@ export class AgentModelExecutor {
       outputData = JSON.parse(rawOutput);
     } catch {
       // Not JSON, return as-is
-      return `✅ 已执行您批准的命令，结果如下：\n\`\`\`\n${rawOutput.slice(0, 4000)}\n\`\`\``;
+      return `✅ 已执行您批准的命令，结果如下：\n\`\`\`\n${truncateCommandOutput(rawOutput)}\n\`\`\``;
     }
 
     // Check if it's a market ranking result (has items array with stock data)
@@ -4621,9 +4621,9 @@ export class AgentModelExecutor {
     // Generic JSON formatting: pretty print with key highlights
     try {
       const pretty = JSON.stringify(outputData, null, 2);
-      return `✅ 已执行您批准的命令，结果如下：\n\`\`\`json\n${pretty.slice(0, 4000)}\n\`\`\``;
+      return `✅ 已执行您批准的命令，结果如下：\n\`\`\`json\n${truncateCommandOutput(pretty)}\n\`\`\``;
     } catch {
-      return `✅ 已执行您批准的命令，结果如下：\n\`\`\`\n${rawOutput.slice(0, 4000)}\n\`\`\``;
+      return `✅ 已执行您批准的命令，结果如下：\n\`\`\`\n${truncateCommandOutput(rawOutput)}\n\`\`\``;
     }
   }
 
@@ -5285,6 +5285,13 @@ export class AgentModelExecutor {
   cancelSessionByUser(sessionId: string): boolean {
     this.userCancelEpoch.set(sessionId, (this.userCancelEpoch.get(sessionId) ?? 0) + 1);
     const aborted = this.abortSessionInternal(sessionId, true);
+    // ★ R41（hermes `/stop` → interrupt_all / interrupt_for_session）：用户按 Stop
+    //   同时中止本会话派生的运行中子代理。旧实现只 abort 父会话 turn（父会话空闲
+    //   时连 controller 都没有，直接返回 false），后台子代理照跑不误。
+    try {
+      this.registry?.resolveService<{ stopByParentSession?(sid: string): number }>("delegateEngine")
+        ?.stopByParentSession?.(sessionId);
+    } catch { /* best-effort */ }
     const prevId = this.activeTaskBySession.get(sessionId);
     if (prevId) {
       // 显式取消 = 用户不想再继续这条后台任务：置 cancelled（complete/pause 均无法把它改回）

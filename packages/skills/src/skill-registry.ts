@@ -414,7 +414,10 @@ export class SkillRegistry {
     if (query.limit) params.set("limit", String(query.limit));
     if (query.offset) params.set("offset", String(query.offset));
 
-    const url = `${remote.url}/v1/search?${params.toString()}`;
+    // ClawHub / 镜像站暴露 GET /api/v1/search；旧实现漏了 /api 前缀 → 恒 404。
+    // 自建注册表若只认 /v1/search，调用方可在 config 的 url 中带 /api 前缀自行规避。
+    const base = remote.url.replace(/\/+$/, "");
+    const url = `${base}/api/v1/search?${params.toString()}`;
 
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
@@ -436,25 +439,67 @@ export class SkillRegistry {
         throw new Error(`Remote registry returned ${response.status}`);
       }
 
-      const data = (await response.json()) as RegistrySearchResult;
+      const raw = (await response.json()) as Record<string, unknown>;
 
       // 防御性检查：远程注册表可能返回非预期格式（如 HTML 错误页、空对象、字段缺失）
-      if (!data || typeof data !== "object") {
+      if (!raw || typeof raw !== "object") {
         throw new Error(`Remote registry "${remote.url}" returned non-object response`);
       }
-      if (!Array.isArray(data.entries)) {
-        const bodyPreview = JSON.stringify(data).slice(0, 200);
-        throw new Error(`Remote registry "${remote.url}" returned unexpected shape (entries is ${data.entries === undefined ? "missing" : typeof data.entries}): ${bodyPreview}`);
+
+      // ClawHub 官方/镜像返回 { results: [{ slug, displayName, summary, version, updatedAt, metaContent }] }；
+      // 旧实现只认 EvoClaw 自建注册表的 { entries }，导致默认 registry（clawhub.ai）恒报 unexpected shape。
+      let entries: SkillRegistryEntry[];
+      let total: number;
+      if (Array.isArray(raw.results)) {
+        const mapped = (raw.results as Array<Record<string, unknown>>).map((r) => {
+          const slug = String(r.slug ?? r.name ?? "");
+          const meta = (r.metaContent ?? {}) as Record<string, unknown>;
+          const latest = (meta.latest ?? {}) as Record<string, unknown>;
+          const version = String(r.version ?? latest.version ?? meta.version ?? "0.0.0");
+          const author = String(meta.owner ?? (typeof r.owner === "string" ? r.owner : "unknown"));
+          return {
+            skillId: `remote:${slug}@${version}`,
+            name: slug,
+            version,
+            description: String(meta.DisplayDescription ?? r.summary ?? ""),
+            author,
+            license: String(meta.License ?? "MIT-0"),
+            keywords: Array.isArray(meta.Keywords) ? (meta.Keywords as string[]).map(String) : [],
+            category: "utility" as SkillCategory,
+            triggers: [],
+            requires: [],
+            provides: [],
+            rating: 0,
+            downloads: 0,
+            installCount: 0,
+            publishedAt: r.updatedAt ? new Date(Number(r.updatedAt) || String(r.updatedAt)) : new Date(),
+            updatedAt: r.updatedAt ? new Date(Number(r.updatedAt) || String(r.updatedAt)) : new Date(),
+            verified: false,
+          } satisfies SkillRegistryEntry;
+        }).filter((e) => e.name.length > 0);
+        entries = mapped;
+        total = typeof raw.total === "number" ? raw.total : mapped.length;
+      } else if (Array.isArray(raw.entries)) {
+        entries = raw.entries as SkillRegistryEntry[];
+        total = typeof raw.total === "number" ? raw.total : entries.length;
+      } else {
+        const bodyPreview = JSON.stringify(raw).slice(0, 200);
+        throw new Error(`Remote registry "${remote.url}" returned unexpected shape (neither results nor entries array): ${bodyPreview}`);
       }
 
-      for (const entry of data.entries) {
+      for (const entry of entries) {
         if (!entry.skillId) {
           entry.skillId = `remote:${entry.name}@${entry.version}`;
         }
         entry.verified = entry.verified ?? false;
       }
 
-      return data;
+      return {
+        entries,
+        total,
+        page: typeof raw.page === "number" ? raw.page : 1,
+        pageSize: typeof raw.pageSize === "number" ? raw.pageSize : entries.length,
+      };
     } catch (err) {
       if (err instanceof Error && err.name === "TimeoutError") {
         throw new Error(`Registry "${remote.url}" timed out`, { cause: err });

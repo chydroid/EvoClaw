@@ -522,12 +522,23 @@ export class DelegateEngine {
       for (const item of normalized) {
         if (item.group) groupCounts.set(item.group, (groupCounts.get(item.group) ?? 0) + 1);
       }
-      for (const item of normalized) {
-        const prepared = this.prepareRun(item, depth, parentSessionId, true);
+      // ★ R41（hermes a570d546a4 / 7cb130ebb5 同源）：先**全部** prepare 再启动
+      //   任何一个。旧实现边 prepare 边启动——第 k 项 spawn 抛错（并发满）时
+      //   前 k-1 个子代理已在跑，但父模型收到「派发失败」，而投递桶 expected
+      //   仍按全部登记，结果永远凑不齐桶、永久滞留。prepare 失败时对已
+      //   prepare 的记录整体回滚（kill + 停止），零子代理遗留。
+      const preparedItems = this.prepareAllOrRollback(normalized, depth, parentSessionId, true);
+      for (let i = 0; i < preparedItems.length; i++) {
+        const item = normalized[i];
+        const prepared = preparedItems[i];
         const groupKey = item.group ? `group:${item.group}` : `run:${prepared.record.id}`;
         prepared.record.group = item.group;
         this.registerPendingBucket(parentSessionId ?? "", groupKey, item.group ? (groupCounts.get(item.group) ?? 1) : 1);
         summaries.push(this.toSummary(prepared.record));
+      }
+      for (let i = 0; i < preparedItems.length; i++) {
+        const prepared = preparedItems[i];
+        const item = normalized[i];
         // 后台执行：不 await；executeChild 内部捕获全部异常，此处仅防御性挂载
         void this.executeChild(prepared, item).catch((err) => {
           process.stderr.write(
@@ -544,15 +555,56 @@ export class DelegateEngine {
       };
     }
 
-    const results = await this.mapWithConcurrency(normalized, this.config.maxConcurrentChildren, async (item) => {
-      const prepared = this.prepareRun(item, depth, parentSessionId);
-      return this.executeChild(prepared, item);
-    });
+    // ★ R41：前台同样两阶段——先全部 prepare（含 registry spawn），任一失败
+    //   整体回滚，不启动任何子代理；然后有界并发执行已准备好的 run。
+    const preparedRuns = this.prepareAllOrRollback(normalized, depth, parentSessionId, false);
+    const results = await this.mapWithConcurrency(preparedRuns, this.config.maxConcurrentChildren, async (p, idx) =>
+      this.executeChild(p, normalized[idx]),
+    );
     return {
       status: "completed",
       runs: results.map((r) => ({ id: r.id, goal: r.goal, role: r.role, status: r.status })),
       results,
     };
+  }
+
+  /**
+   * 两阶段 prepare：全部成功才返回；第 i 项失败时回滚已 prepare 的 0..i-1 项
+   * （停止会话 + kill registry 记录 + 标记 error 并 emit），不启动任何执行。
+   */
+  private prepareAllOrRollback(
+    items: DelegateTaskItem[],
+    depth: number,
+    parentSessionId: string | undefined,
+    background: boolean,
+  ): PreparedRun[] {
+    const out: PreparedRun[] = [];
+    try {
+      for (const item of items) {
+        out.push(this.prepareRun(item, depth, parentSessionId, background));
+      }
+      return out;
+    } catch (err) {
+      for (const p of out) {
+        p.record.stopRequested = true;
+        try { this.deps.executor.abortSession(p.record.sessionId); } catch { /* ignore */ }
+        try { this.deps.subagentRegistry.kill(p.record.id); } catch { /* ignore */ }
+        p.record.status = "error";
+        p.record.result = {
+          id: p.record.id,
+          goal: p.record.goal,
+          role: p.role,
+          status: "error",
+          summary: "",
+          durationMs: Date.now() - p.record.startedAt,
+          tokensUsed: 0,
+          error: "Sibling preparation failed; rolled back before start",
+          sessionId: p.childSessionId,
+        };
+        this.emit("error", { event: "error", run: p.record, timestamp: new Date().toISOString() });
+      }
+      throw err;
+    }
   }
 
   /** 预建运行记录 + registry spawn + steerChannel（spawn 句柄与 executeChild 的单一事实源） */
@@ -665,6 +717,23 @@ export class DelegateEngine {
   }
 
   private async executeChild(prepared: PreparedRun, item: DelegateTaskItem): Promise<DelegateRunResult> {
+    const { record } = prepared;
+    // ★ R41（子代理审计 P2-2）：registry 按 lastActive 清理 10 分钟未动的
+    //   running 记录，而 touch 从未被调用——长跑子代理会在 10 分钟后被当
+    //   stale 删掉、槽位释放导致并发超额、stop/steer 失效。执行期间每 30s
+    //   touch 一次，收尾清定时器。
+    const heartbeat = setInterval(() => {
+      try { this.deps.subagentRegistry.touch(record.id); } catch { /* best-effort */ }
+    }, 30_000);
+    heartbeat.unref?.();
+    try {
+      return await this.executeChildInner(prepared, item);
+    } finally {
+      clearInterval(heartbeat);
+    }
+  }
+
+  private async executeChildInner(prepared: PreparedRun, item: DelegateTaskItem): Promise<DelegateRunResult> {
     const { record, childSessionId, role, steerQueue } = prepared;
 
     let reply = "";
@@ -812,6 +881,25 @@ export class DelegateEngine {
     return true;
   }
 
+  /**
+   * 用户按 Stop：中止某父会话派生的**全部**运行中子代理（含后台派发），
+   * 返回实际中止的数量（对齐 hermes `interrupt_for_session` / `/stop` 的
+   * `interrupt_all`——旧实现只 abort 父会话在途 turn，父会话空闲时直接返回
+   * false，后台子代理继续烧 token 并产出无人消费的结果）。
+   *
+   * 只挂在显式「人的停止」（cancelSessionByUser）上；浏览器断连/暂停续跑
+   * 走 abortSession，不中断子代理（对齐 hermes：restart/disconnect 不是人的停止）。
+   */
+  stopByParentSession(parentSessionId: string): number {
+    let stopped = 0;
+    for (const record of this.runs.values()) {
+      if (record.parentSessionId === parentSessionId && record.status === "running") {
+        if (this.stopRun(record.id)) stopped++;
+      }
+    }
+    return stopped;
+  }
+
   /** steer：向运行中的子代理软注入实时指令（不中止当前 turn，turn 间生效） */
   steerRun(id: string, message: string): boolean {
     const record = this.runs.get(id);
@@ -824,6 +912,11 @@ export class DelegateEngine {
   /** 注册后台结果回投回调（可选；服务器用于日志/监控） */
   setResultDeliver(deliver: DelegateResultDeliver | undefined): void {
     this.resultDeliver = deliver;
+  }
+
+  /** 清空某父会话的待回投结果（/new、/reset 后旧会话结果不应注入新对话）。 */
+  clearPendingResults(parentSessionId: string): void {
+    this.pendingResults.delete(parentSessionId);
   }
 
   /**
@@ -866,14 +959,14 @@ export class DelegateEngine {
   // ─── 并发工具 ──────────────────────────────────────────────────────────────
 
   /** 有界并发 map（滑动窗口语义：最多 limit 个 fn 同时在飞） */
-  private async mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  private async mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
     const results = new Array<R>(items.length);
     let cursor = 0;
     const workerCount = Math.max(1, Math.min(limit, items.length));
     const workers = Array.from({ length: workerCount }, async () => {
       while (cursor < items.length) {
         const i = cursor++;
-        results[i] = await fn(items[i]);
+        results[i] = await fn(items[i], i);
       }
     });
     await Promise.all(workers);

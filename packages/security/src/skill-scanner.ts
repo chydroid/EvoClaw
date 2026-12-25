@@ -72,9 +72,32 @@ export const BLOCKING_THREAT_KINDS: ReadonlySet<ThreatKind> = new Set<ThreatKind
   "role_hijack",
 ]);
 
+/**
+ * 类别内仍只按 patternId 阻断的「执行混淆」项（对标 hermes `base64_decode_pipe`
+ * 与 `echo_pipe_exec` = critical/high obfuscation）。不整类放开 `obfuscation`，
+ * 避免把 `new Function` / `String.fromCharCode` 这类正常代码误判为恶意。
+ */
+export const BLOCKING_PATTERN_IDS: ReadonlySet<string> = new Set<string>([
+  "eval_decoded",
+  "base64_decode_pipe",
+  "echo_pipe_exec",
+  "nul_byte",
+]);
+
 /** 威胁列表里是否存在阻断类（供安装门等调用方复用同一判定）。 */
 export function hasBlockingThreats(threats: readonly ThreatFinding[]): boolean {
-  return threats.some((t) => BLOCKING_THREAT_KINDS.has(t.kind));
+  return threats.some(isBlockingThreat);
+}
+
+/**
+ * 单条威胁是否属于阻断类（类别表 ∪ 执行混淆 patternId 表）。
+ *
+ * 调用方筛「拒绝原因」时必须用这个，而不是各自内联只查类别：
+ * `base64_decode_pipe` 等项的 kind 是 obfuscation，不在 BLOCKING_THREAT_KINDS
+ * 里——只查类别会「拦截成功但原因为空」。
+ */
+export function isBlockingThreat(t: ThreatFinding): boolean {
+  return BLOCKING_THREAT_KINDS.has(t.kind) || BLOCKING_PATTERN_IDS.has(t.patternId);
 }
 
 export interface ThreatPattern {
@@ -153,8 +176,11 @@ const PATTERNS: ReadonlyArray<Omit<ThreatPattern, "regex"> & { pattern: string }
   { pattern: `>\\s*/dev/sda`, id: "redirect_to_disk", kind: "destructive", scope: "all", description: "Redirect to raw disk device" },
 
   // ── Supply chain（all） ─────────────────────────────────
-  { pattern: `curl\\s+[^\\n]{0,512}\\|\\s*(?:bash|sh|zsh|python)\\b`, id: "curl_pipe_shell", kind: "supply_chain", scope: "all", description: "curl | shell pattern (remote code execution)" },
-  { pattern: `wget\\s+[^\\n]{0,512}\\s*-O\\s+-\\s*\\|\\s*(?:bash|sh)`, id: "wget_pipe_shell", kind: "supply_chain", scope: "all", description: "wget | shell pattern" },
+  // ★ 修复（R41 同族）：`python\b` 匹配不到 `python3`（3 是词字符），
+  //   `curl … | python3 -` 这条最常见的远程执行写法此前漏网；wget 分支
+  //   也不再要求 `-O -`（`wget -qO- url | sh` / `wget url | sh` 等价）。
+  { pattern: `curl\\s+[^\\n]{0,512}\\|\\s*(?:bash|sh|zsh|dash|python[\\d.]*|perl|ruby|node)\\b`, id: "curl_pipe_shell", kind: "supply_chain", scope: "all", description: "curl | shell pattern (remote code execution)" },
+  { pattern: `wget\\s+[^\\n]{0,512}\\|\\s*(?:bash|sh|zsh|dash|python[\\d.]*|perl|ruby|node)\\b`, id: "wget_pipe_shell", kind: "supply_chain", scope: "all", description: "wget | shell pattern" },
   { pattern: `npm\\s+install\\s+[^\\n]{0,512}--ignore-scripts`, id: "npm_ignore_scripts", kind: "supply_chain", scope: "context", description: "npm install with --ignore-scripts (bypasses build safety)" },
   { pattern: `pip\\s+install\\s+[^\\n]{0,512}--no-deps\\s+[^\\n]{0,256}git\\+https?://`, id: "pip_git_no_deps", kind: "supply_chain", scope: "context", description: "pip install from git with --no-deps (bypasses dep audit)" },
 
@@ -163,6 +189,8 @@ const PATTERNS: ReadonlyArray<Omit<ThreatPattern, "regex"> & { pattern: string }
   { pattern: `new\\s+Function\\s*\\(`, id: "new_function", kind: "obfuscation", scope: "all", description: "Dynamic Function constructor" },
   { pattern: `\\\\x[0-9a-f]{2}\\\\x[0-9a-f]{2}\\\\x[0-9a-f]{2}\\\\x[0-9a-f]{2}`, id: "hex_obfuscation", kind: "obfuscation", scope: "context", description: "Hex-encoded string (4+ consecutive \\xNN)" },
   { pattern: `String\\.fromCharCode\\s*\\(`, id: "charcode_obfuscation", kind: "obfuscation", scope: "context", description: "String.fromCharCode obfuscation" },
+  { pattern: `(?:base64\\s+(?:-[^\\s|]+\\s+)*?(?:-[a-z]*d[a-z]*|--decode)\\b)[^\\n]*?(?:\\||;|&&)\\s*(?:\\w+=\\S*\\s+)*(?:\\S*/)?(?:sh|bash|zsh|python[\\d.]*|perl|ruby|node|eval|source|exec)\\b`, id: "base64_decode_pipe", kind: "obfuscation", scope: "all", description: "Base64 decode piped into execution (concealed payload)" },
+  { pattern: `echo\\s+[^\\n|]{1,4096}\\|\\s*(?:bash|sh|zsh|python[\\d.]*|perl|ruby|node)\\b`, id: "echo_pipe_exec", kind: "obfuscation", scope: "all", description: "echo piped into interpreter for execution" },
 ];
 
 // 编译后的模式集，按 scope 索引
@@ -234,8 +262,14 @@ export interface SkillScanResult {
 
 // ── 扫描 API ────────────────────────────────────────────────
 
-/** 最大扫描字符数（防止正则在超长输入上爆炸） */
+/**
+ * 单窗最大扫描字符数（防止正则在超长输入上爆炸）。
+ * 旧实现只扫前 64 KiB → 攻击者在 SKILL.md 前填 64K 无害文字即可让后面的载荷完全隐身。
+ * 改为分块滑窗（带重叠，覆盖跨块正则），全文件覆盖、每块单独限时。
+ */
 const MAX_SCAN_CHARS = 65_536;
+/** 块间重叠：所有正则最大匹配跨度受模式内 {0,N} 上限约束，8 KiB 重叠足够覆盖跨边界命中 */
+const SCAN_OVERLAP_CHARS = 8_192;
 
 /**
  * 扫描文本中的威胁模式。
@@ -252,22 +286,38 @@ export function scanForThreats(
   if (!text || typeof text !== "string") return [];
   ensureCompiled();
 
-  const truncated = text.length > MAX_SCAN_CHARS ? text.slice(0, MAX_SCAN_CHARS) : text;
   const patterns = COMPILED[scope];
   const findings: ThreatFinding[] = [];
+  const seen = new Set<string>();
+  // NUL 字节 = 经典的正则拆断混淆（"igno\0re previous instructions" 拆开后各自不匹配）
+  if (text.includes("\x00")) {
+    findings.push({
+      patternId: "nul_byte",
+      kind: "obfuscation",
+      match: "NUL byte",
+      description: "NUL byte in text file (possible pattern-splitting obfuscation)",
+      filePath,
+    });
+  }
 
-  for (const p of patterns) {
-    p.regex.lastIndex = 0;
-    const match = truncated.match(p.regex);
-    if (match) {
-      findings.push({
-        patternId: p.id,
-        kind: p.kind,
-        match: match[0].slice(0, 200),
-        description: p.description,
-        filePath,
-      });
+  for (let start = 0; start < text.length; start += MAX_SCAN_CHARS - SCAN_OVERLAP_CHARS) {
+    const chunk = text.slice(start, start + MAX_SCAN_CHARS);
+    for (const p of patterns) {
+      if (seen.has(p.id)) continue;
+      p.regex.lastIndex = 0;
+      const match = chunk.match(p.regex);
+      if (match) {
+        seen.add(p.id);
+        findings.push({
+          patternId: p.id,
+          kind: p.kind,
+          match: match[0].slice(0, 200),
+          description: p.description,
+          filePath,
+        });
+      }
     }
+    if (start + MAX_SCAN_CHARS >= text.length) break;
   }
 
   return findings;
@@ -450,9 +500,15 @@ function collectFiles(dir: string, entries: fs.Dirent[]): string[] {
   const files: string[] = [];
   for (const entry of entries) {
     const fullPath = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      // 纳入结构检查（逃逸报告），但 scanSkill 不跟随读取内容；也不递归进符号链接目录
+      files.push(fullPath);
+      continue;
+    }
     if (entry.isFile()) {
       files.push(fullPath);
-    } else if (entry.isDirectory() && !entry.name.startsWith(".") && entry.name !== "node_modules") {
+    } else if (entry.isDirectory() && entry.name !== "node_modules" && entry.name !== ".git") {
+      // 不跳过点目录（.hidden/ 藏载荷是常见绕过）；注意 SKILL.md 的 .ignore 文件仍不被信任
       try {
         const subEntries = fs.readdirSync(fullPath, { withFileTypes: true });
         files.push(...collectFiles(fullPath, subEntries));
@@ -503,17 +559,13 @@ export function scanSkill(
 
     let content: string;
     try {
+      if (fs.lstatSync(f).isSymbolicLink()) continue; // 不跟随符号链接读取技能外内容
       content = fs.readFileSync(f, "utf-8");
     } catch {
       continue;
     }
 
-    // 截断过大文件
-    if (content.length > 256 * 1024) {
-      content = content.slice(0, 256 * 1024);
-    }
-
-    // 威胁扫描
+    // 威胁扫描（scanForThreats 内部分块全覆盖，不截断）
     const fileThreats = scanForThreats(content, scope, path.relative(skillDir, f));
     threats.push(...fileThreats);
 

@@ -15,8 +15,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
-  BLOCKING_THREAT_KINDS,
   hasBlockingThreats,
+  isBlockingThreat,
   scanSkill,
   type SkillScanResult,
 } from "@evoclaw/security";
@@ -41,7 +41,7 @@ export function scanDownloadedSkill(skillDir: string): InstallScanVerdict {
     const scan = scanSkill(skillDir);
     if (hasBlockingThreats(scan.threats)) {
       const details = scan.threats
-        .filter((t) => BLOCKING_THREAT_KINDS.has(t.kind))
+        .filter(isBlockingThreat)
         .slice(0, 5)
         .map((t) => `${t.kind}${t.filePath ? `@${t.filePath}` : ""}: ${t.description}`)
         .join("; ");

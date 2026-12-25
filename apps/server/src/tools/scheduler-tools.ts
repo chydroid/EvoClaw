@@ -190,6 +190,8 @@ export function registerSchedulerTools(
         output: monitorOutput,
         view: task,
         readSnapshot: () => sched.readMonitorSnapshot(task.id),
+        // ★ R41（hermes 91494cd91d）：截断时指名全文快照路径（本轮 tick 已写盘）。
+        snapshotPath: sched.getMonitorSnapshotPath(task.id),
         persistState: (state: MonitorState) => {
           // hermes 状态纪律：hash + 快照在 agent 跑**之前**落盘
           sched.writeMonitorSnapshot(task.id, monitorOutput);

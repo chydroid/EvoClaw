@@ -15,6 +15,13 @@ import { VERSION, OPENCLAW_COMPAT_VERSION } from "./utils/api";
 import { c, ICONS } from "./utils/colors";
 import { getValidLevels } from "./utils/logger";
 import { sharedFlags, applySharedOptions } from "./utils/shared-options";
+import { installSafeIOHandlers } from "@evoclaw/infrastructure";
+
+// ★ R41（hermes 9dd4f051ee 同源）：`evoclaw doctor | head -5` 这类管道提前关闭
+//   时，stdout 上的 EPIPE 是未捕获 'error' 事件 → 进程以退出码 1 + 堆栈崩溃。
+//   终端断开不是程序错误。installSafeIOHandlers 只吞 EPIPE/流已销毁族，
+//   ENOSPC 等真实 IO 错误仍会抛出。必须在任何输出之前安装。
+installSafeIOHandlers();
 
 // 共享全局标志（--no-color / --dev / --profile / --log-level）从
 // utils/shared-options 引入，便于单元测试直接驱动（P1-7）。

@@ -151,7 +151,10 @@ export class ApiClient {
       } catch (err) {
         lastError = err as Error;
         // Only retry on network/timeout errors, not TypeError for bad URLs
-        if (attempt >= this.config.maxRetries) {
+        // （Node fetch 对非法 URL 抛 TypeError("Failed to parse URL")——确定性错误，重试纯浪费）
+        const e = err as { name?: string; message?: string; cause?: { code?: string } } | null;
+        const isBadUrl = e?.name === "TypeError" && /Invalid URL|Failed to parse URL/i.test(e.message ?? "");
+        if (isBadUrl || e?.cause?.code === "ERR_INVALID_URL" || attempt >= this.config.maxRetries) {
           break;
         }
         const delay = Math.min(500 * 2 ** attempt + random01() * 200, 5000);

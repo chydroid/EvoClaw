@@ -34,6 +34,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { buildChildEnv } from "@evoclaw/security";
 
 /** runner 侧单 cell 捕获上限（字符），宿主另施 100K 截断 */
 export const RUNNER_CAPTURE_LIMIT = 1_000_000;
@@ -303,12 +304,15 @@ class SessionKernel {
       this.sentinel = crypto.randomUUID();
       fs.writeFileSync(path.join(this.tmpDir, "kernel_runner.py"), PYTHON_KERNEL_RUNNER_SOURCE, "utf-8");
 
+      // R41：宿主密钥默认不可见（buildChildEnv 剥密钥名），只保留定位/运行时前缀；
+      // kernel 专用控制变量在此显式覆盖层注入（不含密钥）。
       const childEnv: Record<string, string | undefined> = {
-        ...process.env,
-        EVOCLAW_KERNEL_SENTINEL: this.sentinel,
-        EVOCLAW_KERNEL_CAPTURE: String(RUNNER_CAPTURE_LIMIT),
-        // 宿主死亡看门狗（仅 Linux）：runner 轮询 /proc/<this-pid>
-        EVOCLAW_KERNEL_PARENT_PID: String(process.pid),
+        ...buildChildEnv({
+          EVOCLAW_KERNEL_SENTINEL: this.sentinel,
+          EVOCLAW_KERNEL_CAPTURE: String(RUNNER_CAPTURE_LIMIT),
+          // 宿主死亡看门狗（仅 Linux）：runner 轮询 /proc/<this-pid>
+          EVOCLAW_KERNEL_PARENT_PID: String(process.pid),
+        }),
       };
       try {
         const stdio: Array<"pipe" | number> = ["pipe", "pipe", "pipe"];

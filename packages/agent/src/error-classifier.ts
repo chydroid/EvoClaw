@@ -6,6 +6,9 @@ import {
   isAccountWallText,
   isUpstreamBlockedText,
   isInputOverflowText,
+  classify413Reason,
+  is413ByteCapText,
+  isLocalFilesystemPermissionError,
   CONTENT_POLICY_BLOCKED_PATTERNS,
   MODEL_NOT_FOUND_PATTERNS as MODEL_NOT_FOUND_PATTERNS_TEXT,
   PROVIDER_POLICY_BLOCKED_PATTERNS,
@@ -116,7 +119,11 @@ const TRANSIENT_REASON_TYPES: Partial<Record<FailoverReason, LLMErrorType>> = {
 
 const CONTEXT_OVERFLOW_PATTERNS = [
   /context.length.exceeded/i,
-  /request_too_large/i,
+  // ★ R41：`request_too_large` 是 Anthropic 对**字节**上限的 code（"Request exceeds
+  //   the maximum size"），单独出现是字节超限、不是窗口溢出——只在同时点名 token
+  //   时才算溢出（下方 request_too_large.+token 规则）。
+  /request_too_large(?=[\s\S]*\btokens?\b)/i,
+  /request_too_large.*(?:input|prompt|context)/i,
   /input.exceeds.the.maximum.number.of.tokens/i,
   /input.token.count.exceeds/i,
   /input.is.too.long/i,
@@ -124,7 +131,13 @@ const CONTEXT_OVERFLOW_PATTERNS = [
   /context.window/i,
   /reduce.the.length/i,
   /too.many.tokens/i,
-  /token.limit/i,
+  // ★ R41（hermes e0bd134b98 同族）：裸 `token.limit` 会把 TPM 配额
+  //   （"Request too large on TPM: Limit 6000" / "rate limit: token limit reached"）
+  //   误判成窗口溢出。TPM 措辞归 rate_limit；只有 token 计数/配额式超限
+  //   （"token limit exceeded"、"exceeded token limit"）才走压缩。
+  /\b(?:input|prompt|context|message)[\s\S]{0,20}\btoken.limit/i,
+  // ★ R41：TPM/限流措辞由 matchesContextOverflow 的表前预检归 rate_limit。
+  /\btoken.limit[\s\S]{0,20}\b(?:exceed|reach)/i,
   /ollama.error.*context.length.exceeded/i,
   // ★ R23D（hermes 871072e10a4 同族）：溢出**只**命名在结构化 error.code
   //   （OpenAI "context_length_exceeded"、Consus/Mesh 等网关 "context_window_exceeded"）
@@ -275,6 +288,14 @@ const PAYLOAD_TOO_LARGE_PATTERNS = [
   //   压缩重试。必须点名**请求**体——裸 "body exceeds" 也会读响应限制
   //   （"response: body exceeds …"），压请求体修不了响应上限
   /\b(?:decoded|request) body exceeds \d+ bytes/i,
+  // ★ R41：Anthropic 字节上限 code（"request_too_large: Request exceeds the maximum
+  //   size"）——上面已把带 token 措辞的 request_too_large 归窗口溢出，到这里的是字节。
+  /request_too_large|request exceeds the maximum size/i,
+  // ★ R41（hermes ee8a1cb534 同族）：hosted 400 / NVIDIA NIM 的字节上限措辞。
+  //   此前落 format_error（不可重试）→ 整轮失败且无恢复；现归字节超限走压缩。
+  //   注意只在 overflow/output-cap 判定之后执行：token 窗口措辞已先行分流。
+  /message size[\s\S]{0,30}exceeds?\s*\d+(?:\.\d+)?\s*(?:bytes?|[kmg]i?b)\b/i,
+  /make sure your payload is below/i,
 ];
 
 /** OpenRouter upstream 429 模式（不轮换健康 key，因为上游 provider 已限流） */
@@ -478,6 +499,23 @@ export function classifyLLMError(
       isTransient: false,
     };
   }
+  // ★ R41（H6）：3xx 重定向（nativeFetch 不跟随跳转）——端点 URL 配置错误或
+  //   服务迁移，对当前 URL 重试必然再拿到 3xx。按不可重试的 upstream_blocked
+  //   语义换人但不熔断（不是 key 失效）。
+  if (typeof statusCode === "number" && statusCode >= 300 && statusCode < 400) {
+    return {
+      type: LLMErrorType.UPSTREAM_BLOCKED,
+      retryable: false,
+      shouldCompact: false,
+      shouldRotateAuth: false,
+      shouldSkipProvider: false,
+      shouldFallbackWithoutBench: true,
+      backoffMs: 0,
+      message: `Unexpected redirect (HTTP ${statusCode}). Endpoint may have moved; check baseURL. Falling back without benching.`,
+      reason: "upstream_blocked",
+      isTransient: false,
+    };
+  }
   for (const pattern of CONTENT_POLICY_PATTERNS) {
     if (pattern.test(lower)) {
       return {
@@ -514,20 +552,18 @@ export function classifyLLMError(
   // ★ 审计 2026-12-24（P1-7）：5xx 提前路由——排在 4xx 专用分支与措辞表之前。
   // 例外：上下文超长措辞（DeepInfra/HF/DashScope 等）在 5xx 壳里同样合法，先识别。
   if (typeof statusCode === "number" && statusCode >= 500 && statusCode < 600) {
-    for (const pattern of CONTEXT_OVERFLOW_PATTERNS) {
-      if (pattern.test(lower)) {
-        return {
-          type: LLMErrorType.CONTEXT_OVERFLOW,
-          retryable: true,
-          shouldCompact: true,
-          shouldRotateAuth: false,
-          shouldSkipProvider: false,
-          backoffMs: applyBackoffJitter(1000),
-          message: "Context overflow detected (5xx shell). Compacting conversation before retry.",
-          reason,
-          isTransient,
-        };
-      }
+    if (matchesContextOverflow(lower)) {
+      return {
+        type: LLMErrorType.CONTEXT_OVERFLOW,
+        retryable: true,
+        shouldCompact: true,
+        shouldRotateAuth: false,
+        shouldSkipProvider: false,
+        backoffMs: applyBackoffJitter(1000),
+        message: "Context overflow detected (5xx shell). Compacting conversation before retry.",
+        reason,
+        isTransient,
+      };
     }
     return classify5xx(statusCode, lower, reason, isTransient);
   }
@@ -580,6 +616,23 @@ export function classifyLLMError(
   }
 
   if (statusCode === 401 || statusCode === 403) {
+    // 本地文件权限错误（EACCES/EPERM/EROFS，如读取 token 文件失败）被上游包装成
+    // 401/403 时，绝不能判 AUTH 去轮换/熔断健康的 provider key（R41 回归实证：
+    // resolveFailoverReason 已排除，但本分支只看 statusCode 又把 reason 盖回 auth）。
+    if (isLocalFilesystemPermissionError(combinedText)) {
+      return {
+        type: LLMErrorType.PROVIDER_ERROR,
+        retryable: false,
+        shouldCompact: false,
+        shouldRotateAuth: false,
+        shouldSkipProvider: false,
+        shouldFallbackWithoutBench: true,
+        backoffMs: 0,
+        message: "Local filesystem permission error (EACCES/EPERM), not a provider credential failure. Fix local file permissions.",
+        reason: "format_error",
+        isTransient: false,
+      };
+    }
     // ── ★ v36 同类治本，对标 hermes `_status_403` / `_V_AUTH_FALLBACK` ──
     // 403 有三种语义（此前一律 auth + skip 300s）：
     //   ① 额度/账户墙 → billing（充值/换额度才有救）；
@@ -677,7 +730,37 @@ export function classifyLLMError(
   }
 
   // ── fix-1: 413 请求体过大（transient，需压缩后重试） ──
+  // ★ R41（hermes ee8a1cb534 同族）：413 按措辞分流，不再一律 payload_too_large。
+  //   限流（TPM 措辞）→ RATE_LIMIT 退避；token 窗口措辞 → CONTEXT_OVERFLOW 压缩；
+  //   其余（字节上限）→ PAYLOAD_TOO_LARGE。分类单一真相在 failover-policy。
   if (statusCode === 413) {
+    const reason413 = classify413Reason(combinedText);
+    if (reason413 === "rate_limit") {
+      return {
+        type: LLMErrorType.RATE_LIMIT,
+        retryable: true,
+        shouldCompact: false,
+        shouldRotateAuth: false,
+        shouldSkipProvider: false,
+        backoffMs: applyBackoffJitter(2000),
+        message: "Request too large for the current rate window (413). Backing off before retry.",
+        reason: "rate_limit",
+        isTransient: true,
+      };
+    }
+    if (reason413 === "context_overflow") {
+      return {
+        type: LLMErrorType.CONTEXT_OVERFLOW,
+        retryable: true,
+        shouldCompact: true,
+        shouldRotateAuth: false,
+        shouldSkipProvider: false,
+        backoffMs: applyBackoffJitter(1000),
+        message: "Prompt too long (413). Compacting conversation before retry.",
+        reason: "context_overflow",
+        isTransient: true,
+      };
+    }
     return {
       type: LLMErrorType.PAYLOAD_TOO_LARGE,
       retryable: true,
@@ -754,20 +837,18 @@ export function classifyLLMError(
     };
   }
 
-  for (const pattern of CONTEXT_OVERFLOW_PATTERNS) {
-    if (pattern.test(lower)) {
-      return {
-        type: LLMErrorType.CONTEXT_OVERFLOW,
-        retryable: true,
-        shouldCompact: true,
-        shouldRotateAuth: false,
-        shouldSkipProvider: false,
-        backoffMs: applyBackoffJitter(1000),
-        message: "Context overflow detected. Compacting conversation before retry.",
-        reason,
-        isTransient,
-      };
-    }
+  if (matchesContextOverflow(lower)) {
+    return {
+      type: LLMErrorType.CONTEXT_OVERFLOW,
+      retryable: true,
+      shouldCompact: true,
+      shouldRotateAuth: false,
+      shouldSkipProvider: false,
+      backoffMs: applyBackoffJitter(1000),
+      message: "Context overflow detected. Compacting conversation before retry.",
+      reason,
+      isTransient,
+    };
   }
 
   // ── ★ 2026-12 R14（hermes `5a501e5eeb2`）：逐 provider 输入溢出措辞 ──
@@ -816,7 +897,9 @@ export function classifyLLMError(
   }
 
   for (const pattern of AUTH_PATTERNS) {
-    if (pattern.test(lower)) {
+    // ★ R41（H6）：`EACCES: permission denied, open ...` 是本地文件系统错误，
+    //   不是 provider 凭证失效——排除 errno 形态，避免误拉黑健康 provider。
+    if (pattern.test(lower) && !isLocalFilesystemPermissionError(lower)) {
       return {
         type: LLMErrorType.AUTH,
         retryable: false,
@@ -1136,7 +1219,19 @@ export function classifyLLMError(
 
 export function isContextOverflowError(statusCode?: number, errorText?: string): boolean {
   if (!errorText) return false;
-  const lower = errorText.toLowerCase();
+  return matchesContextOverflow(errorText.toLowerCase());
+}
+
+/**
+ * ★ R41：限流/TPM 措辞（Groq "Request too large on TPM: Limit 6000"）说明超的是
+ * **速率配额**，不是上下文窗口——压缩对话毫无作用。这条预检放在整个溢出表之前，
+ * 单条正则内做前瞻会被 alternation 回溯绕过。
+ */
+const RATE_QUOTA_WORDING_RE = /\btpm\b|tokens?\s*(?:per minute|\/min)|\brpm\b|rate limit|too many requests/i;
+
+/** 上下文溢出措辞判定（CONTEXT_OVERFLOW_PATTERNS 的唯一消费者；输入须已小写）。 */
+function matchesContextOverflow(lower: string): boolean {
+  if (RATE_QUOTA_WORDING_RE.test(lower)) return false;
   return CONTEXT_OVERFLOW_PATTERNS.some((p) => p.test(lower));
 }
 

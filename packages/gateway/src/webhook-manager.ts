@@ -1034,12 +1034,25 @@ export class WebhookManager {
           this.recordDelivery(webhookId, blocked);
           return blocked;
         }
+        // ★ R41（hermes e00535406f）：跨 origin 跳转时剥除所有用户配置的
+        //   鉴权头（wh.headers 里的 Authorization / X-*-Key 等）与 Cookie。
+        //   这里手动跟随，undici 的「剥 Authorization」保护不生效——原样传
+        //   headers 对象会把用户 webhook token 发给重定向目标。
+        const crossOrigin = new URL(redirectUrl).origin !== new URL(currentUrl).origin;
+        const hopHeaders: Record<string, string> = crossOrigin
+          ? Object.fromEntries(
+              Object.entries(headers).filter(([k]) => {
+                const lk = k.toLowerCase();
+                return lk !== "authorization" && lk !== "cookie" && !/^(x-.*(?:key|token|secret|signature|auth).*)$/.test(lk);
+              }),
+            )
+          : headers;
         currentUrl = redirectUrl;
         // 重定向后改用 GET（HTTP 规范：301/302/303 将 POST 转为 GET）
         const method = [301, 302, 303].includes(response.status) ? "GET" : "POST";
         response = await fetch(redirectUrl, {
           method,
-          headers,
+          headers: hopHeaders,
           signal: controller.signal,
           redirect: "manual",
         });

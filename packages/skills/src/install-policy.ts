@@ -93,7 +93,7 @@ function createDefaultPolicy(): InstallPolicy {
         id: randomUUID(),
         pattern: "clawhub",
         action: "allow",
-        reason: "Skills from ClawHub are vetted and trusted",
+        reason: "ClawHub marketplace packages are allowed after passing the local security scan (not vetted by EvoClaw)",
         scope: "source",
         priority: 70,
       },

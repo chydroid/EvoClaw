@@ -638,7 +638,13 @@ export class PluginManager {
   /** Run all hooks of a given type in priority order */
   async runHooks<T extends PluginHook, R extends PluginHookResult>(
     hook: T,
+    options?: { failClosedOnError?: boolean },
   ): Promise<{ blocked: boolean; blockReason?: string; cancelled: boolean; results: R[] }> {
+    // ★ R41（hermes 3271b22f93 同源）：策略拦截型 hook（before_tool_call）若
+    //   handler 抛错/超时后被当成「不拦截」继续放行，安全插件自身的 bug 就
+    //   静默绕过策略。默认对该类 hook fail-closed（视为 blocked，理由写明）；
+    //   通知型 hook 与其它调用方仍可显式传 failClosedOnError:false。
+    const failClosed = options?.failClosedOnError ?? hook.type === "before_tool_call";
     // 快照 handlers 数组，避免 await 期间 registerPlugin 的 push 修改同一数组
     const handlers = [...(this.hookRegistry.get(hook.type) ?? [])];
     const results: R[] = [];
@@ -707,6 +713,11 @@ export class PluginManager {
         }
       } catch (err) {
         process.stderr.write(`[PluginManager] Hook "${hook.type}" handler in plugin "${plugin}" failed:` + " " + err + "\n");
+        if (failClosed) {
+          blocked = true;
+          blockReason = `Policy hook "${hook.type}" in plugin "${plugin}" failed and failed closed: ${err instanceof Error ? err.message : String(err)}`;
+          break;
+        }
       } finally {
         // handler 快速完成时也要清理超时定时器，避免其残留占用 30 秒
         if (timeoutHandle) clearTimeout(timeoutHandle);
@@ -719,8 +730,9 @@ export class PluginManager {
   /** Run all hooks of a given type and collect merged results */
   async runHooksMerged<T extends PluginHook, R extends PluginHookResult>(
     hook: T,
+    options?: { failClosedOnError?: boolean },
   ): Promise<{ blocked: boolean; blockReason?: string; cancelled: boolean; merged: Partial<R>; results: R[] }> {
-    const { blocked, blockReason, cancelled, results } = await this.runHooks<T, R>(hook);
+    const { blocked, blockReason, cancelled, results } = await this.runHooks<T, R>(hook, options);
 
     // Merge non-blocking results (later handlers override earlier ones for same keys)
     const merged: Record<string, unknown> = {};

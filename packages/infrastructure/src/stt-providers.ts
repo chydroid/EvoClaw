@@ -221,6 +221,7 @@ export class ElevenLabsSttProvider implements TranscriptionProvider {
         headers: { "xi-api-key": this.apiKey },
         body: form,
         signal: AbortSignal.timeout(300_000),
+        redirect: "manual", // ★ R41（hermes e00535406f）：xi-api-key 不跟随重定向
       });
       if (!res.ok) {
         const errText = await res.text().catch(() => "");

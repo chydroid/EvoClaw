@@ -25,6 +25,7 @@
  * 追加原值的 sha256 前 12 位（两个不同 id 清洗后撞名时不互相覆盖）。
  */
 import * as crypto from "node:crypto";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { atomicWriteFileSync } from "@evoclaw/core";
 import { redactValueDeep } from "./transcript-redactor";
@@ -88,6 +89,49 @@ export function dumpTimestamp(nowMs: number): string {
   );
 }
 
+/** 长 base64 负载阈值（字符）：超过即视为附件媒体，快照里不存原文。 */
+const MAX_BASE64_IN_DUMP = 1024;
+
+/**
+ * 递归省略超长 base64 / data URI 负载，只留类型与字节规模。
+ * 否则一次多模态 400 会把数 MB 图片 base64 写进 JSON（脱敏正则扫 MB 级
+ * base64 字符串极慢且易误切字符串引号），快照目录很快膨胀到几百 MB。
+ */
+export function stripBinaryPayloads(value: unknown, depth = 0): unknown {
+  if (depth > 12 || value === null || typeof value !== "object") {
+    return value;
+  }
+  if (Array.isArray(value)) return value.map((v) => stripBinaryPayloads(v, depth + 1));
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v === "string" && (k === "data" || k === "url" || k === "image_url") && v.length >= MAX_BASE64_IN_DUMP) {
+      if (/;base64,/.test(v.slice(0, 80)) || (k === "data" && !/\s/.test(v))) {
+        out[k] = `[base64 omitted, ${v.length} chars, sha256=${shortHash(v)}]`;
+        continue;
+      }
+    }
+    out[k] = stripBinaryPayloads(v, depth + 1);
+  }
+  return out;
+}
+
+function shortHash(s: string): string {
+  return crypto.createHash("sha256").update(s, "utf-8").digest("hex").slice(0, 12);
+}
+
+/** 只保留目录里最近 N 份 request_dump_*.json（超出删最旧，避免无限堆积）。 */
+function pruneOldDumps(dir: string, keep = 20): void {
+  try {
+    const files = fs.readdirSync(dir)
+      .filter((f) => f.startsWith("request_dump_") && f.endsWith(".json"))
+      .sort();
+    const excess = files.length - keep;
+    for (let i = 0; i < excess; i++) {
+      try { fs.rmSync(path.join(dir, files[i]), { force: true }); } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+}
+
 /**
  * 写一份脱敏的失败请求快照，返回落盘路径（失败返回 null）。
  * 永不抛异常。
@@ -108,7 +152,7 @@ export function dumpFailedApiRequest(input: ApiRequestDumpInput): string | null 
         method: "POST",
         url: input.url,
         headers: redactValueDeep(input.headers),
-        body: redactValueDeep(input.body),
+        body: redactValueDeep(stripBinaryPayloads(input.body)),
       },
       ...(input.error
         ? { error: redactValueDeep({ status: input.error.status, text: input.error.text }) }
@@ -116,6 +160,7 @@ export function dumpFailedApiRequest(input: ApiRequestDumpInput): string | null 
     };
 
     atomicWriteFileSync(target, JSON.stringify(payload, null, 2));
+    pruneOldDumps(dir);
     return target;
   } catch {
     return null;

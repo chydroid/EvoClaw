@@ -22,6 +22,8 @@ import { redactSensitiveText } from "@evoclaw/security";
  * 路径更是逐字复制对话原文。确定性兜底：所有派生文本在入库/注入前过一遍
  * redactSensitiveText（30+ 前缀模式 + 凭据语境裸值）。
  */
+import { isSyntheticUserRow } from "./synthetic-user";
+
 function redactCompactionText(text: string): string {
   return redactSensitiveText(text).redacted;
 }
@@ -648,7 +650,7 @@ export class CompactionManager {
     //   把漂移语言当「会话语言」写进摘要，摘要再注入为最新上下文 → 每次压缩
     //   重播种漂移。规则与 hermes 同：用户轮为锚点，助手/摘要/工具输出的语言
     //   一律是噪声；无用户轮的会话（cron/agent-only）以源轮的自然语言为准。
-    const hasUserTurn = turns.some((t) => t.role === "user" && t.content);
+    const hasUserTurn = turns.some((t) => t.role === "user" && t.content && !isSyntheticUserRow(t.content));
     const LANGUAGE_RULE = hasUserTurn
       ? "Write the summary in the language of the user's own messages (not assistant replies, earlier summaries, or tool output) — do not translate or switch to another language."
       : "This session contains no user-authored turns. Write the summary in the dominant natural language of the source turns being summarized.";
@@ -659,9 +661,15 @@ export class CompactionManager {
       .filter((t) => t.content)
       .map((t) => {
         const safe = redactCompactionText(t.content!).slice(0, 500);
-        return t.role === "user"
-          ? `<real_user_turn>\n${safe}\n</real_user_turn>`
-          : `<assistant_turn>\n${safe}\n</assistant_turn>`;
+        // ★ R41（2b93103372 / debdaef7d9 同源）：handoff/todo 快照/续跑指令等
+        //   合成 user 行绝不包进 <real_user_turn>——它们不是用户写的话。
+        if (t.role === "user" && !isSyntheticUserRow(t.content)) {
+          return `<real_user_turn>\n${safe}\n</real_user_turn>`;
+        }
+        if (t.role === "user") {
+          return `<runtime_user_row>\n${safe}\n</runtime_user_row>`;
+        }
+        return `<assistant_turn>\n${safe}\n</assistant_turn>`;
       })
       .join("\n\n");
 

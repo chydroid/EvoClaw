@@ -6,6 +6,7 @@
  */
 
 import type { ServiceRegistry } from "@evoclaw/core";
+import { hasBlockingThreats, isBlockingThreat, scanSkill } from "@evoclaw/security";
 import * as fs from "fs";
 import * as net from "net";
 import * as path from "path";
@@ -260,7 +261,7 @@ export async function handleSkillInstall(
 /**
  * Extract skill names or URLs from user message for batch install.
  * Supports: skill names, archive URLs (.zip/.tar.gz/.tgz), direct SKILL.md URLs,
- * and Hermes-style identifiers (`owner/repo/path` → marketplace).
+ * and Hermes-style GitHub identifiers (`owner/repo/path` → GitHub 安装).
  */
 export function extractSkillNames(message: string, regexMatch: RegExpMatchArray | null): string[] {
   const names: string[] = [];
@@ -291,14 +292,17 @@ export function extractSkillNames(message: string, regexMatch: RegExpMatchArray 
 
   // ── Phase 1b: Hermes-style qualified identifier (`owner/repo/path`) ──
   // 例：`openai/skills/skill-creator`、`anthropics/skills/pdf`。
-  // 这类名字本地/curated 都没有；末段才是技能名，用它作为 marketplace slug，
-  // 否则 `installFromMarketplace` 会因 name 含 `/` 被路径穿越守卫直接拒绝。
+  // ★ 修复（H2）：旧实现把 identifier 拆到末段当 ClawHub slug——`anthropics/skills/pdf`
+  //   变成安装 `pdf`，装到完全不相干的包；用户指名的仓库/路径被静默丢弃。
+  //   对齐 hermes skills_hub_github `_split_repo_id`：三段以上 = GitHub 安装，
+  //   前缀 `github:` 保留为显式来源标记（skills_hub_search 同款）。
   const qualifiedPattern = /(?:安装|下载|添加)\s*(?:技能)?\s*[:：]?\s*([a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.\/-]+)/g;
   let qMatch: RegExpExecArray | null;
   while ((qMatch = qualifiedPattern.exec(message)) !== null) {
     const identifier = qMatch[1].replace(/\/+$/, "");
-    const slug = identifier.split("/").filter(Boolean).pop();
-    names.push(slug || identifier);
+    // ≥3 段即 owner/repo/path 形态：保留完整 identifier 交给 GitHub 安装器，
+    // 不再做末段替换。若显式带 github: 前缀则原样透传。
+    names.push(identifier.startsWith("github:") ? identifier : `github:${identifier}`);
   }
   if (names.length > 0) {
     return names;
@@ -748,6 +752,26 @@ export async function handleBatchSkillInstall(
   const progressLines: string[] = [];
   const total = selectedSkills.length;
 
+  // ── Install GitHub identifier skills (`github:owner/repo/path`，对齐 hermes GitHubSource) ──
+  const ghSkills = nameSkills.filter(s => s.startsWith("github:"));
+  for (let i = 0; i < ghSkills.length; i++) {
+    const identifier = ghSkills[i].slice("github:".length);
+    const idx = i + 1;
+    progressLines.push(`⏳ [${idx}/${total}] 正在从 GitHub 获取 ${identifier}...`);
+    try {
+      const result = await installGitHubIdentifier(deps, identifier);
+      if (result.reply) {
+        progressLines.push(result.reply);
+      }
+      if (result.installedName) successList.push(result.installedName);
+      if (result.error) failList.push({ name: identifier, reason: result.error });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      failList.push({ name: identifier, reason });
+      progressLines.push(`❌ [${idx}/${total}] ${identifier}: ${reason}`);
+    }
+  }
+
   // ── Install URL-based skills (download zip, extract, install) ──
   for (let i = 0; i < urlSkills.length; i++) {
     const url = urlSkills[i];
@@ -946,6 +970,173 @@ export async function handleBatchSkillInstall(
   };
 }
 
+// ─── GitHub identifier install (`owner/repo/path`) ────────────────────────────
+
+export interface GitHubInstallOutcome {
+  /** 已安装的技能名（成功时） */
+  installedName?: string;
+  /** 失败原因 */
+  error?: string;
+  /** 展示给用户的一行进度 */
+  reply?: string;
+}
+
+/** GitHub API 请求（固定主机、带 UA、SSRF 防线复用 isPrivateHost） */
+async function githubApiGet<T>(urlPath: string): Promise<{ status: number; data: T | null }> {
+  const url = `https://api.github.com${urlPath}`;
+  const headers: Record<string, string> = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "evoclaw-skill-installer",
+  };
+  // 可选 token：未设置时仍走匿名限流（60 req/h 足够安装单个技能）
+  if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, { headers, timeout: 30_000 }, (res: any) => {
+      let body = "";
+      res.setEncoding("utf-8");
+      res.on("data", (c: string) => { body += c; });
+      res.on("end", () => {
+        if (res.statusCode === 404) return resolve({ status: 404, data: null });
+        if (res.statusCode !== 200) {
+          return reject(new Error(`GitHub API HTTP ${res.statusCode}: ${body.slice(0, 200)}`));
+        }
+        try { resolve({ status: 200, data: JSON.parse(body) as T }); }
+        catch (err) { reject(new Error(`GitHub API 返回非法 JSON: ${(err as Error).message}`)); }
+      });
+    });
+    req.on("error", (err) => reject(new Error(`GitHub API 请求失败: ${err.message}`)));
+    req.on("timeout", () => { req.destroy(); reject(new Error("GitHub API 超时")); });
+  });
+}
+
+/**
+ * 安装 `owner/repo/path` 形态的 GitHub 技能（对齐 hermes GitHubSource.fetch）。
+ *
+ * 解析顺序（任一命中即用）：
+ *   1. 仓库根 tree（recursive），在 skill 路径前缀下找 SKILL.md
+ *   2. 原路径 + SKILL.md（当路径就是技能目录）
+ *   3. skills/<path>/SKILL.md 与 .claude/skills/<path>/SKILL.md 常见目录约定
+ *   4. 仓库根 SKILL.md（single-skill layout，路径留空）
+ *
+ * 下载 SKILL.md + 其引用的支撑文件，写入本地 data/skills/<name>/，交给 installSkill。
+ * 注释中的标识符（`github:owner/repo/path`）显式来源；最终仍走 SkillManager 的扫描/校验。
+ */
+export async function installGitHubIdentifier(deps: SkillInstallerDeps, identifier: string): Promise<GitHubInstallOutcome> {
+  const raw = identifier.startsWith("github:") ? identifier.slice("github:".length) : identifier;
+  const parts = raw.split("/");
+  if (parts.length < 2 || parts.length > 3 || parts.some((p) => !p || p === ".." || p === ".")) {
+    return { error: `无效的 GitHub 标识符: ${identifier}（应为 owner/repo 或 owner/repo/path）` };
+  }
+  const owner = parts[0];
+  const repo = parts[1];
+  const skillPath = parts[2] ?? "";
+
+  const skillsDir = path.resolve(deps.workspacePath, "..", "skills");
+  if (!fs.existsSync(skillsDir)) fs.mkdirSync(skillsDir, { recursive: true });
+
+  try {
+    // 仓库根 tree（一次，避免每候选一次 API）
+    const treeResp = await githubApiGet<{ tree: Array<{ path: string; type: string }>; sha: string; truncated?: boolean }>(
+      `/repos/${owner}/${repo}/git/trees/HEAD?recursive=1`
+    );
+    if (!treeResp.data || !Array.isArray(treeResp.data.tree)) {
+      return { error: `GitHub 仓库 ${owner}/${repo} 不存在或不可读` };
+    }
+    const tree = treeResp.data.tree;
+    const commitSha = treeResp.data.sha;
+
+    // 候选 skill 目录前缀（skillPath 为空时表示仓库根）
+    const candidates: string[] = [];
+    if (skillPath) {
+      candidates.push(skillPath);
+      candidates.push(`skills/${skillPath}`);
+      candidates.push(`.claude/skills/${skillPath}`);
+      // 单技能布局：owner/repo/skill 中 skill 是 SKILL.md 所在目录，path 可能就是它
+      const leaf = skillPath.split("/").pop();
+      if (leaf) {
+        for (const t of tree) {
+          if (t.type === "blob" && t.path.endsWith(`/${leaf}/SKILL.md`)) {
+            candidates.push(t.path.slice(0, -"/SKILL.md".length));
+          }
+        }
+      }
+    } else {
+      candidates.push("");
+    }
+    // 去重并保留顺序
+    const seen = new Set<string>();
+    let chosen: string | null = null;
+    for (const c of candidates) {
+      const key = c || "__root__";
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const skillMdPath = c ? `${c}/SKILL.md` : "SKILL.md";
+      if (tree.some((t) => t.type === "blob" && t.path === skillMdPath)) {
+        chosen = c;
+        break;
+      }
+    }
+    if (chosen === null) {
+      return { error: `在 ${owner}/${repo} 中未找到 SKILL.md（尝试路径: ${candidates.map(c => c || "<root>").join(", ")}）` };
+    }
+
+    const skillName = chosen ? chosen.split("/").pop()! : repo;
+    const safeName = skillName.replace(/[^a-zA-Z0-9._-]/g, "_") || `skill-${Date.now()}`;
+    const targetDir = path.join(skillsDir, safeName);
+    fs.mkdirSync(targetDir, { recursive: true });
+
+    // 下载该目录下所有文件（不递归到兄弟技能），保持相对结构
+    const prefix = chosen ? `${chosen}/` : "";
+    const blobPaths = tree
+      .filter((t) => t.type === "blob" && t.path.startsWith(prefix))
+      .map((t) => t.path);
+    let count = 0;
+    for (const blobPath of blobPaths) {
+      // 防路径穿越：拼接后必须仍在 targetDir 下
+      const rel = blobPath.slice(prefix.length);
+      const dest = path.resolve(targetDir, rel);
+      if (dest !== targetDir && !dest.startsWith(targetDir + path.sep)) {
+        return { error: `拒绝安装：路径 ${blobPath} 逃逸到技能目录之外` };
+      }
+      const content = await githubApiGet<{ content: string; encoding: string }>(
+        `/repos/${owner}/${repo}/contents/${encodeURIComponent(blobPath)}?ref=${encodeURIComponent(commitSha)}`
+      );
+      if (!content.data || content.data.encoding !== "base64") {
+        return { error: `下载 ${blobPath} 失败` };
+      }
+      const buf = Buffer.from(content.data.content, "base64");
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, buf);
+      count++;
+    }
+    const skillMd = path.join(targetDir, "SKILL.md");
+    if (!fs.existsSync(skillMd)) {
+      return { error: `下载完成但 SKILL.md 缺失（${owner}/${repo}/${chosen || ""}）` };
+    }
+
+    // 供应链扫描（URL/GitHub = 不可信输入）
+    const blocked = scanInstalledSkillDir(targetDir);
+    if (blocked) {
+      try { fs.renameSync(targetDir, `${targetDir}-blocked-${Date.now()}`); } catch { /* ignore */ }
+      return { error: blocked };
+    }
+
+    const skillManager = deps.registry?.resolveService<{
+      installSkill(skillPath: string): Promise<{ name: string }>;
+    }>("skillManager");
+    if (!skillManager) return { error: "技能管理器未就绪" };
+
+    const installed = await skillManager.installSkill(skillMd);
+    return {
+      installedName: installed.name,
+      reply: `✅ [${installed.name}] 从 GitHub ${owner}/${repo}${chosen ? `/${chosen}` : ""} 安装成功（${count} 个文件）`,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { error: `GitHub 安装失败: ${msg}` };
+  }
+}
+
 // ─── Download and extract skill ZIP ───────────────────────────────────────────
 
 /**
@@ -1041,10 +1232,63 @@ export async function downloadAndExtractSkill(deps: SkillInstallerDeps, url: str
   }
 
   process.stdout.write(`[AgentModelExecutor] Found SKILL.md at: ${skillMdPath}\n`);
+
+  // ── Step 4: 供应链安全扫描（URL = 不可信输入）──
+  // 修复：ZIP 安装此前只把 SKILL.md 交给 installSkill（其 securityScan 只看
+  // frontmatter 内嵌 scripts），同包里的 .js/.py/.sh/.hidden/ 载荷完全没检查，
+  // 而 marketplace 路径是有 scanDownloadedSkill 的。这里补齐同样的门（fail-closed）。
+  const blocked = scanInstalledSkillDir(path.dirname(skillMdPath));
+  if (blocked) {
+    return { skillPath: null, error: blocked };
+  }
   return { skillPath: skillMdPath };
 }
 
+/**
+ * 扫描技能目录并给出放行/拒绝。返回 null = 放行，否则为拒绝原因。
+ *
+ * 阻断范围与 marketplace 路径（scanDownloadedSkill）一致：BLOCKING_THREAT_KINDS
+ * + BLOCKING_PATTERN_IDS；扫描器自身异常 → fail-closed 拒绝。
+ */
+export function scanInstalledSkillDir(skillDir: string): string | null {
+  try {
+    const scan = scanSkill(skillDir);
+    if (hasBlockingThreats(scan.threats)) {
+      const details = scan.threats
+        .filter(isBlockingThreat)
+        .slice(0, 5)
+        .map((t) => `${t.kind}${t.filePath ? `@${t.filePath}` : ""}: ${t.description}`)
+        .join("; ");
+      process.stderr.write(`[AgentModelExecutor] Security scan blocked skill at ${skillDir}: ${details}\n`);
+      return `Security scan blocked this skill: ${details}`;
+    }
+    return null;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return `Security scan failed (fail-closed): ${msg}`;
+  }
+}
+
 // ─── HTTP/HTTPS file download ─────────────────────────────────────────────────
+
+/**
+ * DNS 复核（R41）：域名解析结果任一落在私有/环回/元数据段即拒绝。
+ * 解析失败视为不安全（fail-closed）。
+ */
+async function resolveAndCheckHost(hostname: string): Promise<string | null> {
+  if (net.isIP(hostname)) return null; // 字面 IP 已由 isPrivateHost 检查
+  const dns = await import("node:dns");
+  let addrs: Array<{ address: string }>;
+  try {
+    addrs = await dns.promises.lookup(hostname, { all: true });
+  } catch (err) {
+    return `DNS resolution failed for "${hostname}": ${err instanceof Error ? err.message : String(err)}`;
+  }
+  for (const a of addrs) {
+    if (isPrivateHost(a.address)) return `"${hostname}" resolves to internal address ${a.address}`;
+  }
+  return null;
+}
 
 /**
  * Check if a hostname is a private/internal/loopback IP address.
@@ -1140,24 +1384,46 @@ export function downloadFile(url: string, destPath: string): Promise<void> {
         cleanup(new Error(`重定向次数过多 (>${redirectCount})`));
         return;
       }
-      // SSRF 防护：所有 URL（含初始 URL 与重定向）均需校验是否为私有/内网地址
+      // SSRF 防护：所有 URL（含初始 URL 与重定向）均需校验是否为私有/内网地址。
+      // ★ R41（hermes e00535406f）：校验后再做 DNS 解析复核——公网域名解析到
+      //   127.0.0.1 / 169.254.169.254 时字面检查看不到。
+      let parsed: URL;
       try {
-        const parsed = new URL(urlStr);
-        if (isPrivateHost(parsed.hostname)) {
-          cleanup(new Error(`SSRF blocked: internal host "${parsed.hostname}"`));
-          return;
-        }
+        parsed = new URL(urlStr);
       } catch {
         cleanup(new Error(`无效的 URL: ${urlStr}`));
         return;
       }
+      if (isPrivateHost(parsed.hostname)) {
+        cleanup(new Error(`SSRF blocked: internal host "${parsed.hostname}"`));
+        return;
+      }
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+        cleanup(new Error(`SSRF blocked: unsupported protocol "${parsed.protocol}"`));
+        return;
+      }
+      void resolveAndCheckHost(parsed.hostname).then((reason) => {
+        if (reason) { cleanup(new Error(`SSRF blocked: ${reason}`)); return; }
+        requestOnce(urlStr);
+      }, (err) => cleanup(err));
+    };
+    const requestOnce = (urlStr: string) => {
       const mod = urlStr.startsWith("https") ? https : http;
       const req = mod.get(urlStr, { timeout: 30000 }, (res: any) => {
         // Handle redirects
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           redirectCount++;
           res.destroy();
-          request(res.headers.location);
+          // ★ R41：相对 Location（`/foo`）必须相对当前 URL 解析——旧实现
+          //   直接传原始字符串，GitHub Releases 等返回相对 302 时下载必失败。
+          let next: string;
+          try {
+            next = new URL(res.headers.location, urlStr).toString();
+          } catch {
+            cleanup(new Error(`无效的重定向 Location: ${res.headers.location}`));
+            return;
+          }
+          request(next);
           return;
         }
         if (res.statusCode !== 200) {
