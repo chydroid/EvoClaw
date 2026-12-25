@@ -323,6 +323,18 @@ describe("command-guard > checkHardline", () => {
     expect(checkHardline("\\reboot").blocked).toBe(true);
     expect(checkHardline("r\\eboot").blocked).toBe(true);
   });
+
+  it("timeout 时长词（inf / 十六进制 / 科学计数 / 后缀，大小写不敏感）被跳过，包裹动词仍命中", () => {
+    // 回归：时长词正则是包装器地板的一部分；CI 的 Node 22 矩阵实测
+    // `(?i:...)` 内联标志组直接 SyntaxError，整片测试 import 即失败。
+    // 这里钉住可移植写法下的语义等价（大小写只对 inf 段不敏感）。
+    for (const dur of ["INF", "inf", "Infinity", "1e3", "1.5E-2", "0x1F", "+5", "30s", "10m", ".5h"]) {
+      expect(checkHardline(`timeout ${dur} reboot`).blocked, dur).toBe(true);
+    }
+    // 良性命令带同样时长仍安静
+    expect(checkHardline("timeout INF curl https://example.com/x").blocked).toBe(false);
+    expect(checkHardline("timeout 1.5E-2 curl https://example.com/x").blocked).toBe(false);
+  });
 });
 
 describe("command-guard > ENV_VAR_NAME_DENYLIST", () => {

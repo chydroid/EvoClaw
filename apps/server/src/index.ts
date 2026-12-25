@@ -37,7 +37,7 @@ const SERVER_VERSION = getServerVersion();
 import { ServiceRegistry, EventBus, SystemEvents, ConfigManager, PluginManager, ConfigValidator, ConfigWatcher, CONFIG_SCHEMA, printMigrationHints, FeatureFlagStore, discoverExtensions, loadExtensions, classifyExtension, PersonaManager, EnvManager, getWorkspaceDir, type BeforeModelResolveHook } from "@evoclaw/core";
 import { GatewayServer, ChannelManager, ProtocolHandler, WeixinPluginAdapter, ReplyReferenceManager, DeadLetterQueue, VoiceService, GatewayMetadataCache, WebhookManager, drainChatInput } from "@evoclaw/gateway";
 import type { ChannelMessage } from "@evoclaw/gateway";
-import { TaskOrchestrator, AgentPoolManager, ActorSystem, AgentModelExecutor, TaskPlanner, BootstrapManager, CompactionManager, AgentLifecycleManager, QueueManager, SessionManager, ContextEngine, AgentRouter, SubagentRegistry, DelegateEngine, drainPendingResults, AutoReplyEngine, CommitmentManager, EventLedger, ExecutionCheckpointStore, HumanApprovalManager, TokenUsageTracker, RoomManager, getClarifyGateway } from "@evoclaw/agent";
+import { TaskOrchestrator, AgentPoolManager, ActorSystem, AgentModelExecutor, TaskPlanner, BootstrapManager, CompactionManager, AgentLifecycleManager, QueueManager, SessionManager, ContextEngine, AgentRouter, SubagentRegistry, DelegateEngine, drainPendingResults, AutoReplyEngine, CommitmentManager, EventLedger, ExecutionCheckpointStore, HumanApprovalManager, TokenUsageTracker, RoomManager, getClarifyGateway, ContextPruningManager, PipelineRunner, createXssSanitizeStage, createSystemTagSanitizeStage, createLengthGuardStage, createEchoDetectionStage, createAttachmentInjectionStage, createGuardrailsStage, createPluginPreProcessStage, ConversationFlow, createConversationFlowStage } from "@evoclaw/agent";
 import { DurableTaskRunner, getDurableTaskRunner, resetDurableTaskRunner, ModelFailoverManager } from "@evoclaw/agent";
 import type { DurableTask } from "@evoclaw/agent";
 import { GitOperations, CodeIntelligence, VisionAnalyzer, BrowserVault, runBackgroundReview, shouldRunBackgroundReview, DEFAULT_REVIEW_CONFIG } from "@evoclaw/agent";
@@ -871,7 +871,6 @@ export class EvoClawServer {
     this.registry.registerService("contextEngine", this.contextEngine);
 
     // ── ContextPruning: trim large tool results and clear old ones ──
-    const { ContextPruningManager } = require("@evoclaw/agent");
     const contextPruningManager = new ContextPruningManager({
       softTrimThreshold: 4000,
       hardClearTurnThreshold: 10,
@@ -883,7 +882,9 @@ export class EvoClawServer {
     process.stdout.write(`[Server] ContextPruning initialized\n`);
 
     // ── InputPipeline: sequential stage-based input processing ──
-    const { PipelineRunner, createXssSanitizeStage, createSystemTagSanitizeStage, createLengthGuardStage, createEchoDetectionStage, createAttachmentInjectionStage, createGuardrailsStage, createPluginPreProcessStage, ConversationFlow, createConversationFlowStage } = require("@evoclaw/agent");
+    // （ESM 下不要再写 require("@evoclaw/agent")：同文件顶部已静态 import，
+    //   CJS require 走 workspace 包的 dist 入口，源码测试环境/未构建环境直接
+    //   MODULE_NOT_FOUND——与 shell-media-tools 审计写入是同一族。）
     // 对话流护栏（NeMo Guardrails 风格）：维护多轮对话状态机，
     // 意图分类 + 状态转移规则 + 话题白名单 + 渐进式 jailbreak 检测
     this.conversationFlow = new ConversationFlow({ suspicionThreshold: 5 });

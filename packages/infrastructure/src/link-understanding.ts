@@ -256,24 +256,27 @@ export class LinkPreviewer {
           };
 
           res.on("data", (chunk: Buffer) => {
-            if (totalBytes < this.config.maxFetchBytes) {
-              chunks.push(chunk);
-              totalBytes += chunk.length;
-            } else {
-              // ★ I2（2026-12-21 审计）：超限只 destroy 会让 Promise 永久悬挂——
-              //   destroy 触发 close 而非 end，res.on("end") 永不触发。
-              //   必须在 destroy 的同时 resolve 一个带错误的预览。
-              res.destroy();
-              settle({
-                url,
-                title: "",
-                description: "",
-                contentType: "",
-                statusCode: res.statusCode || 0,
-                fetchDurationMs: Date.now() - start,
-                error: `Response exceeds max fetch size (${this.config.maxFetchBytes} bytes)`,
-              });
-            }
+            if (settled) return;
+            chunks.push(chunk);
+            totalBytes += chunk.length;
+            // ★ CI 实证（Node 24 矩阵）：旧写法「先看累计是否已满、满了才在**下一块**
+            //   超限」，把「恰好推过上限的那一块」当作合法内容——若它正好是最后一块，
+            //   end 先到，响应被当正常内容解析，error 永远不设（本机 4000B 上限 +
+            //   3×1460B 分块可稳定复现）。改为每块入账后立即判定，与分块时序无关。
+            if (totalBytes <= this.config.maxFetchBytes) return;
+            // ★ I2（2026-12-21 审计）：超限只 destroy 会让 Promise 永久悬挂——
+            //   destroy 触发 close 而非 end，res.on("end") 永不触发。
+            //   必须在 destroy 的同时 resolve 一个带错误的预览。
+            res.destroy();
+            settle({
+              url,
+              title: "",
+              description: "",
+              contentType: "",
+              statusCode: res.statusCode || 0,
+              fetchDurationMs: Date.now() - start,
+              error: `Response exceeds max fetch size (${this.config.maxFetchBytes} bytes)`,
+            });
           });
 
           res.on("end", () => {

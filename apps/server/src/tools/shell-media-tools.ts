@@ -4,7 +4,7 @@ import * as crypto from "crypto";
 import { StringDecoder } from "string_decoder";
 import { spawn, spawnSync } from "child_process";
 import { getCurrentToolCallContext, type AgentModelExecutor } from "@evoclaw/agent";
-import { getWorkspaceDir, resolvePosixShell } from "@evoclaw/core";
+import { atomicWriteFileSync, getWorkspaceDir, resolvePosixShell } from "@evoclaw/core";
 import type { ServiceRegistry } from "@evoclaw/core";
 import { LocalSandboxBackend, generateVideoDownloadScript, generateMusicDownloadScript, killChildProcessTree, processRegistry } from "@evoclaw/infrastructure";
 import type { KernelCellResult, KernelExecuteOptions } from "@evoclaw/infrastructure";
@@ -1620,7 +1620,9 @@ export function registerShellMediaTools(
   /** 写一条程序化调用审计记录（原子写约定：JSONL 全文重写 + temp/fsync/rename） */
   const writeProgrammaticAudit = (entry: Record<string, unknown>): void => {
     try {
-      const { atomicWriteFileSync } = require("@evoclaw/core") as { atomicWriteFileSync: (p: string, d: string) => void };
+      // 静态 import：CJS require 在纯 ESM 宿主（vitest / tsx）下直接抛
+      // ERR_REQUIRE_ESM，被下面 catch 吞成「best-effort 失败」——审计记录
+      // 静默全丢。CI 上该文件的审计断言失败就是这么来的。
       fs.mkdirSync(programmaticLogDir, { recursive: true });
       const line = JSON.stringify({ ...entry, ts: new Date().toISOString() }) + "\n";
       const existing = fs.existsSync(programmaticLogPath) ? fs.readFileSync(programmaticLogPath, "utf-8") : "";

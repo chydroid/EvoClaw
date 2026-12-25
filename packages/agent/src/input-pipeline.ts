@@ -230,7 +230,7 @@ export function createPluginPreProcessStage(pluginManager: PluginHookDispatcher 
             peerId: ctx.peerId,
           },
           message: ctx.effectiveMessage,
-          attachments: ctx.attachments,
+          attachments: ctx.attachments as Array<{ name: string; type: string; url?: string; data?: Buffer }> | undefined,
         });
 
         // 拦截语义与 executor 内联路径一致：blocked/cancelled 都短路整轮。
@@ -285,7 +285,10 @@ export interface PluginHookDispatcher {
       peerId?: string;
     };
     message: string;
-    attachments?: Array<{ name: string; type: string; size: number; data?: string | null }>;
+    /** 与 core `BeforeAgentStartHook` 同形：调用点按此形态断言转换
+     *  （见 agent-model-executor 内联路径）；写成 agent 侧 `data?: string|null`
+     *  会让真实 PluginManager 结构不兼容，类型检查在这里报 TS2345。 */
+    attachments?: Array<{ name: string; type: string; url?: string; data?: Buffer }>;
   }): Promise<{
     blocked: boolean;
     cancelled: boolean;

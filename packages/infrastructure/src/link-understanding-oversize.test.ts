@@ -104,6 +104,22 @@ describe("LinkPreviewer — I2 超限响应", () => {
     expect(b.error).toMatch(/too large|exceed/i);
   });
 
+  it("恰好推过上限的最后一块也必须判超限（分块时序无关）", async () => {
+    // ★ CI Node 24 实证：旧实现「累计未满才收块，满了在**下一块**判超限」，
+    //   当越过上限的那块正好是最后一块时 end 先到 → 超限响应被当正常内容解析。
+    //   形态：4000B 上限 + 3×1460B（末块把累计从 2920 推到 4380）。
+    const srv = await startServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      for (let i = 0; i < 3; i++) res.write(Buffer.alloc(1460, "q"));
+      res.end();
+    });
+    servers.push(srv);
+
+    const previewer = new LinkPreviewer({ maxFetchBytes: 4000, timeoutMs: 5000 });
+    const preview = await previewer.fetch(`http://127.0.0.1:${srv.port}/edge`);
+    expect(preview.error).toMatch(/too large|exceed/i);
+  });
+
   it("未超限的正常响应仍正常解析（回归不受影响）", async () => {
     const srv = await startServer((req, res) => {
       res.writeHead(200, { "Content-Type": "text/html" });
