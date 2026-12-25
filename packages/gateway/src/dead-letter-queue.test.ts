@@ -360,4 +360,10 @@ describe("classifySendFailure", () => {
     expect(classifySendFailure("message too long")).toBe("invalid_content");
     expect(classifySendFailure("something odd happened")).toBe("unknown");
   });
+
+  it("Error 对象入参同样归类（插件适配器运行期会塞 Error 而非 string）", () => {
+    expect(classifySendFailure(new Error("request timed out"))).toBe("timeout");
+    expect(classifySendFailure(Object.assign(new Error("fetch failed"), { name: "TypeError" }))).toBe("network");
+    expect(classifySendFailure(undefined)).toBe("unknown");
+  });
 });

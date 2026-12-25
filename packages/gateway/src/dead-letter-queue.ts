@@ -80,8 +80,11 @@ export type DeadLetterFailureType = DeadLetter["failureType"];
  * delivered / suppressed / failed / unknown）：错误文本 → 封闭联合的确定性映射。
  * 无匹配 → "unknown"（不猜）。
  */
-export function classifySendFailure(error: string): DeadLetterFailureType {
-  const e = (error ?? "").toLowerCase();
+export function classifySendFailure(error: unknown): DeadLetterFailureType {
+  // ★ R42 实测修正：调用方类型标注 string，但插件适配器运行期会把 Error 对象
+  //   塞进 result.error（`String(err)` 漏网的站点）。入站先归一，避免分类器本身
+  //   在 onSendFailure 回调里抛出——那会让死信记录静默丢失（enqueue 被跳过）。
+  const e = (error instanceof Error ? `${error.name} ${error.message}` : String(error ?? "")).toLowerCase();
   if (/rate[_ -]?limit|429|too many requests|限流|频率/.test(e)) return "rate_limit";
   if (/timeout|timed out|etimedout|超时/.test(e)) return "timeout";
   if (/401|403|unauthori[sz]ed|forbidden|invalid token|auth|凭证|令牌/.test(e)) return "auth";

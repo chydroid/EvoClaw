@@ -10,11 +10,6 @@ import { resolveToolSessionId } from "./tool-session";
 // IPv4 优先：避免 IPv6 DNS 解析延迟（借鉴 hermes-agent apply_ipv4_preference）
 dns.setDefaultResultOrder("ipv4first");
 
-// ★ R41（hermes 9dd4f051ee）：stdout/stderr 管道断开（EPIPE）不是服务崩溃。
-//   server 有多处 process.stdout.write + uncaughtException→exit(1)，不加监听
-//   时日志管道关闭会打掉整个服务。只吞 EPIPE/流已销毁族。
-installSafeIOHandlers();
-
 dotenv.config({ path: path.resolve(__dirname, "..", "..", "..", ".env") });
 
 function getServerVersion(): string {
@@ -98,6 +93,14 @@ import { computerUseDoctor, ensureClosedCodeFences, type ComputerUseDoctorReport
 import { NativeComputerBackend, RobotJsComputerBackend, NutJsComputerBackend, registerComputerUseTools } from "./tools";
 import type { ComputerBackend } from "./tools";
 import { loadAndRegisterToolExtensions } from "./tools";
+
+// ★ R41（hermes 9dd4f051ee）：stdout/stderr 管道断开（EPIPE）不是服务崩溃。
+//   server 有多处 process.stdout.write + uncaughtException→exit(1)，不加监听
+//   时日志管道关闭会打掉整个服务。只吞 EPIPE/流已销毁族。
+//   ★ R42：必须放在**全部 import 之后**——TS 把 import 提升为 CJS require，
+//   写在 import 之前的调用在 CJS 下是 TDZ（Cannot access 'infrastructure_1' before
+//   initialization），服务直接启动崩溃。
+installSafeIOHandlers();
 
 export class EvoClawServer {
   /** 启动看门狗的阶段上报钩子（由 main() 注入；无看门狗时为 null）。 */
