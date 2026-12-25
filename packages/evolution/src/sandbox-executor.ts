@@ -16,6 +16,7 @@
  */
 
 import { ServiceRegistry, EventBus } from "@evoclaw/core";
+import { stableEqual } from "@evoclaw/agent";
 import { randomUUID } from "crypto";
 import type { EvolutionCandidate } from "@evoclaw/core";
 import type { ExecutionTrace } from "./external-reflector";
@@ -428,8 +429,10 @@ export class SandboxExecutor {
                 timeout: this.config.timeoutMs,
               });
 
+              // 语义深比较（键序无关）：JSON 字节相等会把 {a:1,b:2} 与
+              // {b:2,a:1} 判为不同 → 正确实现被误判测试失败（v47 实测复现）。
               const passed = testCase.expectedOutput !== undefined
-                ? JSON.stringify(result) === JSON.stringify(testCase.expectedOutput)
+                ? stableEqual(result, testCase.expectedOutput)
                 : true;
 
               steps.push({

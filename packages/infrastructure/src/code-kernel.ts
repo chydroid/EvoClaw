@@ -42,6 +42,8 @@ export const STALE_DIR_AGE_MS = 7 * 86400_000;
 /** 默认池大小 / 空闲回收阈值（对齐 Hermes DEFAULT_MAX_SESSION_KERNELS / DEFAULT_KERNEL_IDLE_TIMEOUT） */
 export const DEFAULT_MAX_SESSION_KERNELS = 4;
 export const DEFAULT_KERNEL_IDLE_TIMEOUT_MS = 1800_000;
+/** 解释器候选探测超时（`-V` 是常量级输出；进程活到此刻即视为可执行） */
+export const INTERPRETER_PROBE_TIMEOUT_MS = 2000;
 
 const REPLY_PREFIX = "__EVOCLAW_KERNEL_RESULT:";
 const TMPDIR_PREFIX = "evoclaw-kernel-";
@@ -255,14 +257,28 @@ class SessionKernel {
     }
   }
 
-  /** 解释器 candidate 探测（spawnSync 版本探针，仅新 kernel 一次） */
+  /** 解释器 candidate 探测（spawnSync 版本探针，仅新 kernel 一次）
+   *
+   *  只在 spawn 失败（ENOENT）或进程自行以非零码退出时判不可用；被超时
+   * 杀掉说明候选能拉起、只是没秒退（个别解释器带 sitecustomize/启动 hook），
+   * 这正是"能执行代码"——不能再把超时当不可用（旧实现会让不存在的候选
+   *  在 HTTP 工具路径上每次空等满超时）。 */
   private resolveInterpreter(): string | null {
     if (this.resolvedInterpreter) return this.resolvedInterpreter;
     const candidates = Array.from(new Set([this.interpreter === "python" || this.interpreter === "python3" ? "python3" : this.interpreter, "python3", "python"]));
     for (const cmd of candidates) {
       try {
-        const probe = spawnSync(cmd, ["-V"], { encoding: "utf-8", timeout: 10_000 });
-        if (probe.status === 0) {
+        const probe = spawnSync(cmd, ["-V"], {
+          encoding: "utf-8",
+          timeout: INTERPRETER_PROBE_TIMEOUT_MS,
+          stdio: "ignore",
+        });
+        // 实测语义：ENOENT → status=null, error.code="ENOENT"；超时 → status=null,
+        // error.code="ETIMEDOUT"；能自行退出 → status 为退出码。只有「拉不起来」
+        // （error 且非超时）或「起来但以非零码退出」才判不可用。
+        const errCode = (probe.error as NodeJS.ErrnoException | undefined)?.code;
+        if (errCode && errCode !== "ETIMEDOUT") continue;
+        if (errCode === "ETIMEDOUT" || probe.status === 0) {
           this.resolvedInterpreter = cmd;
           return cmd;
         }

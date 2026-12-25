@@ -58,6 +58,36 @@ describeIfPython("CodeKernelRegistry（会话持久 Python kernel）", () => {
     expect(good.status).toBe("success");
   });
 
+  it("请求的解释器不存在时回退到 python3（不因首候选 ENOENT 整体失败）", async () => {
+    reg = new CodeKernelRegistry({ maxSessionKernels: 2, enableReaper: false });
+    const r = await reg.executeCell({
+      owner: "a", interpreter: "definitely-not-a-python-xyz", cwd: CWD, code: "print('fallback ok')", timeoutMs: 15_000,
+    });
+    expect(r.status).toBe("success");
+    expect(r.stdout).toContain("fallback ok");
+  });
+
+  it("解释器进程存活但不秒退（探测被超时杀掉）判可用，不判不可用（v47 回归）", async () => {
+    // /bin/sh 是真实可执行文件，但不会识别 -V 而快速退出；用一个忽略参数、
+    // 长时间不返回的脚本来模拟「能拉起、不秒退」的解释器。
+    const slowScript = path.join(CWD, `v47-slow-interp-${process.pid}.sh`);
+    fs.writeFileSync(slowScript, "#!/bin/sh\nsleep 30\n", { mode: 0o755 });
+    try {
+      reg = new CodeKernelRegistry({ maxSessionKernels: 2, enableReaper: false });
+      const t0 = Date.now();
+      const r = await reg.executeCell({
+        owner: "a", interpreter: slowScript, cwd: CWD, code: "print('x')", timeoutMs: 1_000,
+      });
+      const probeMs = Date.now() - t0;
+      // 探测阶段接受该候选（进程存活），因此不会落到「No Python interpreter found」
+      expect(r.error ?? "").not.toContain("No Python interpreter found");
+      // 探测预算生效：旧实现仅探测就要空等 10s，总耗时必然 ≥10s。
+      expect(probeMs).toBeLessThan(10_000);
+    } finally {
+      fs.rmSync(slowScript, { force: true });
+    }
+  }, 20_000);
+
   it("超时：kill kernel、丢弃注册、状态丢失（下一次调用重启新 kernel，reused=false）", async () => {
     reg = new CodeKernelRegistry({ maxSessionKernels: 2, enableReaper: false });
     const t0 = Date.now();

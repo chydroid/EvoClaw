@@ -50,7 +50,7 @@ export { SandboxManager } from "./sandbox-manager";
 export type { SandboxBackendType, UnifiedSandboxConfig, SandboxSession } from "./sandbox-manager";
 export { LocalSandboxBackend } from "./sandbox-backend";
 export type { ISandboxBackend, SandboxExecuteOptions, SandboxScriptOptions } from "./sandbox-backend";
-export { SingularitySandbox, ModalSandboxBackend, DaytonaSandboxBackend, VercelSandboxBackend } from "./cloud-sandboxes";
+export { SingularitySandbox, ModalSandboxBackend, DaytonaSandboxBackend, VercelSandboxBackend, joinApiUrl } from "./cloud-sandboxes";
 export type { CloudSandboxConfig } from "./cloud-sandboxes";
 export { CodeKernelRegistry, kernelRegistry } from "./code-kernel";
 export type { KernelCellResult, KernelExecuteOptions, KernelRegistryConfig } from "./code-kernel";
