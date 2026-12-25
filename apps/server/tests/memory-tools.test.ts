@@ -82,6 +82,11 @@ function createHarness(initial: MemoryEntry[]) {
       entries.set(id, updated);
       return updated;
     },
+    async remember(entry: Omit<MemoryEntry, "id" | "createdAt" | "accessedAt">): Promise<MemoryEntry> {
+      const stored = { ...entry, id: `new-${entries.size + 1}`, createdAt: new Date(), accessedAt: new Date() };
+      entries.set(stored.id, stored);
+      return stored;
+    },
   };
 
   const registered: Registered[] = [];
@@ -248,5 +253,38 @@ describe("action=search 保持原行为", () => {
     const res = await h.call({ action: "search", query: "登录页" });
     expect(res.success).toBe(true);
     expect(res).toMatchObject({ query: "登录页", count: 1 });
+  });
+});
+
+describe("action=add — 幂等去重（Hermes \"Entry already exists\" 对齐）", () => {
+  it("同内容（忽略首尾空白）不重复入库，返回既有 id 且 unchanged=true", async () => {
+    const h = createHarness([makeEntry("m1", "用户偏好：中文回复")]);
+    const res = (await h.call({ action: "add", content: "  用户偏好：中文回复 " })) as ToolResult & {
+      unchanged?: boolean;
+    };
+    expect(res.success).toBe(true);
+    expect(res.unchanged).toBe(true);
+    expect(res.id).toBe("m1");
+    expect(h.entries.size).toBe(1);
+  });
+
+  it("新内容正常入库", async () => {
+    const h = createHarness([]);
+    const res = await h.call({ action: "add", content: "新事实" });
+    expect(res.success).toBe(true);
+    expect(h.entries.size).toBe(1);
+  });
+});
+
+describe("action=patch — 排版折叠命中但精确片段不存在时如实告知", () => {
+  it("返回 current_content 供模型逐字复制", async () => {
+    const h = createHarness([makeEntry("m1", "必须\u201c严格\u201d" + "\u2014 不能省略")]);
+    const res = (await h.call({ action: "patch", old_string: '"严格"- 不能省略', new_string: "x" })) as ToolResult & {
+      current_content?: string;
+    };
+    expect(res.success).toBe(false);
+    expect(res.error).toContain("typography-folded");
+    expect(res.current_content).toContain("严格");
+    expect(h.entries.get("m1")?.content).toContain("不能省略");
   });
 });

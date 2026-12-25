@@ -228,6 +228,68 @@ describe("原生对话框队列", () => {
   });
 });
 
+describe("R42 对话框死锁/留痕与截图路径约束", () => {
+  function registerAndOpenDialog(browser: PlaywrightBrowser, fake: ReturnType<typeof makeFakePage>) {
+    (browser as unknown as { registerDialogHooks(p: unknown): void }).registerDialogHooks(fake.page);
+    const dialog: FakeDialog = {
+      type: () => "confirm",
+      message: () => "Are you sure?",
+      accept: vi.fn(async () => undefined),
+      dismiss: vi.fn(async () => undefined),
+    };
+    fake.dialogListeners[0](dialog);
+    return dialog;
+  }
+
+  it("对话框打开期间 extractDom/evaluateJS/screenshot 快速失败（不再卡满工具超时）", async () => {
+    const { browser } = makeBrowser();
+    const fake = makeFakePage();
+    injectBrowser(browser, fake.page);
+    registerAndOpenDialog(browser, fake);
+    await expect(browser.extractDom()).rejects.toThrow(/pending JavaScript dialog.*browser_dialog/);
+    await expect(browser.evaluateJS("1+1")).rejects.toThrow(/pending JavaScript dialog/);
+    await expect(browser.screenshot()).rejects.toThrow(/pending JavaScript dialog/);
+    expect(fake.pageRaw.evaluate).not.toHaveBeenCalled();
+  });
+
+  it("agent 响应后记录 closedBy=agent；超时看门狗 dismiss 留痕 closedBy=watchdog", async () => {
+    vi.useFakeTimers();
+    const { browser } = makeBrowser({ dialogTimeoutMs: 30 });
+    const fake = makeFakePage();
+    injectBrowser(browser, fake.page);
+    const dialog = registerAndOpenDialog(browser, fake);
+    const [info] = browser.listDialogs();
+    expect((await browser.respondToDialog("accept", undefined, info.id)).ok).toBe(true);
+    expect(browser.listRecentDialogs()[0]).toMatchObject({ id: info.id, closedBy: "agent" });
+    expect(dialog.accept).toHaveBeenCalled();
+
+    fake.dialogListeners[0]({ type: () => "alert", message: () => "m2", accept: vi.fn(async () => undefined), dismiss: vi.fn(async () => undefined) } as FakeDialog);
+    await vi.advanceTimersByTimeAsync(31);
+    expect(browser.listDialogs()).toHaveLength(0);
+    expect(browser.listRecentDialogs()[0]).toMatchObject({ autoDismissed: true, closedBy: "watchdog" });
+  });
+
+  it("页面关闭/崩溃时清理该页挂起对话框", async () => {
+    const { browser } = makeBrowser();
+    const fake = makeFakePage();
+    injectBrowser(browser, fake.page);
+    registerAndOpenDialog(browser, fake);
+    expect(browser.listDialogs()).toHaveLength(1);
+    const closeHandlers = fake.pageRaw.on.mock.calls.filter((c) => c[0] === "close").map((c) => c[1]);
+    expect(closeHandlers.length).toBeGreaterThan(0);
+    closeHandlers.forEach((fn) => (fn as unknown as () => void)());
+    expect(browser.listDialogs()).toHaveLength(0);
+  });
+
+  it("saveScreenshotToFile 拒绝越界文件名", async () => {
+    const { browser } = makeBrowser();
+    const fake = makeFakePage();
+    injectBrowser(browser, fake.page);
+    await expect(browser.saveScreenshotToFile(dir, "../escape.png")).rejects.toThrow(/Invalid screenshot filename/);
+    await expect(browser.saveScreenshotToFile(dir, "/etc/passwd.png")).rejects.toThrow(/Invalid screenshot filename/);
+  });
+});
+
 describe("cdpSend", () => {
   it("懒建 CDPSession 并复用（WeakMap），结果透传", async () => {
     const { browser } = makeBrowser();

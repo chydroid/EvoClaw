@@ -71,6 +71,25 @@ export interface DLQStats {
   byFailureType: Record<string, number>;
 }
 
+export type DeadLetterFailureType = DeadLetter["failureType"];
+
+/**
+ * ★ R42：投递失败归类（单点真相）。此前唯一生产写入点（server onSendFailure）
+ * 恒写 failureType: "unknown"——DLQ 面板「失败类型」列永远 unknown，按类型
+ * 筛选/统计形同虚设。对齐 hermes 投递终态分类（cron/delivery_outcome.py：
+ * delivered / suppressed / failed / unknown）：错误文本 → 封闭联合的确定性映射。
+ * 无匹配 → "unknown"（不猜）。
+ */
+export function classifySendFailure(error: string): DeadLetterFailureType {
+  const e = (error ?? "").toLowerCase();
+  if (/rate[_ -]?limit|429|too many requests|限流|频率/.test(e)) return "rate_limit";
+  if (/timeout|timed out|etimedout|超时/.test(e)) return "timeout";
+  if (/401|403|unauthori[sz]ed|forbidden|invalid token|auth|凭证|令牌/.test(e)) return "auth";
+  if (/econnrefused|econnreset|enotfound|eai_again|network|socket|fetch failed|网络/.test(e)) return "network";
+  if (/too long|invalid content|content|empty|unsupported|payload|media|格式|内容/.test(e)) return "invalid_content";
+  return "unknown";
+}
+
 export interface DLQConfig {
   /** Directory to store dead letter files */
   storageDir: string;
@@ -184,9 +203,9 @@ export class DeadLetterQueue {
       dl.replayed = true;
       dl.replayedAt = new Date().toISOString();
     } else {
-      // Increment retry count and update error timestamp
+      // 只递增重试次数、单独记 lastRetryAt；不刷新 deadLetteredAt（原实现每次失败重投都重置 7 天保留时钟）
       dl.retryCount++;
-      dl.deadLetteredAt = new Date().toISOString();
+      dl.metadata = { ...(dl.metadata ?? {}), lastRetryAt: new Date().toISOString() };
     }
 
     // 原子写入更新后的消息

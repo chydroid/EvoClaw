@@ -39,6 +39,26 @@ export function zoneOffsetMs(tz: string, probeUtc: number): number {
  *
  * @throws RangeError（时区名不可识别）
  */
+const DAY_MS = 86_400_000;
+
 export function resolveZonedWallClockMs(naiveAsUtc: number, tz: string): number {
-  return naiveAsUtc - zoneOffsetMs(tz, naiveAsUtc);
+  // ★ R42（DST 切换日缺陷）：旧实现只取一次偏移——探针 naiveAsUtc 当 UTC 落在切换前
+  //   那一段时，真实瞬间（naive − offset）其实已在切换后，结果整整差 1 小时。
+  //   修法：在 naive ±24h 两侧各取一次偏移（DST 切换至多一天一次，两侧必然分居前后段），
+  //   得到两个候选瞬间，再回代读各自时区墙上钟：
+  //   - 唯一精确匹配 → 就是它（常规日期两侧偏移相同，候选重合）；
+  //   - gap（墙上钟不存在，2026-03-08 02:30 NY）→ 无匹配，按切换前偏移平移
+  //     （02:30 → 07:30Z = 03:30 EDT，Java/Python ZonedDateTime gap-shift）；
+  //   - fold（墙上钟出现两次，2026-11-01 01:30 NY）→ 两个都匹配，取较早一次（fold=0）。
+  //   （「回代→再取样→回代」的迭代写法在 gap 里两段偏移间来回震荡，不收敛——不用它。）
+  const preOffset = zoneOffsetMs(tz, naiveAsUtc - DAY_MS);
+  const postOffset = zoneOffsetMs(tz, naiveAsUtc + DAY_MS);
+  if (preOffset === postOffset) return naiveAsUtc - preOffset;
+  // 回代读回：该候选瞬间在时区里的墙上钟（= 候选 + 该瞬间偏移）必须等于 naive。
+  const matches = [naiveAsUtc - preOffset, naiveAsUtc - postOffset].filter(
+    (candidate) => candidate + zoneOffsetMs(tz, candidate) === naiveAsUtc,
+  );
+  if (matches.length > 0) return Math.min(...matches); // fold → 较早一次；正常 → 唯一候选
+  // gap：按切换**前**的偏移平移（02:30 EST 语义 → 03:30 EDT = naive − preOffset）。
+  return naiveAsUtc - preOffset;
 }

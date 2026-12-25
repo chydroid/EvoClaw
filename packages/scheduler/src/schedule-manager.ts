@@ -24,6 +24,7 @@ import {
   isTransientRunError,
   exprFingerprint,
   MIN_GRACE_MS,
+  nextOccurrenceMs,
 } from "./missed-window";
 
 export interface ScheduledTask {
@@ -120,6 +121,9 @@ export interface ScheduledTask {
 }
 
 /** P7：pendingSlot 超过该时长即视为过期（owner 可能假活/停滞） */
+/** ★ R42：一次性时刻宽限 120s（对齐 hermes ONESHOT_GRACE_SECONDS=120）。 */
+const ONESHOT_GRACE_MS = 120_000;
+
 const PENDING_SLOT_TTL_MS = 300_000;
 
 // ─── R23A（对齐 hermes 480722fe98d jobs_time.zone_for_job）─────────────────
@@ -217,6 +221,8 @@ export class ScheduleManager {
   private recoveredTaskIds = new Set<string>();
   /** ③：reconcileMissedOccurrences 新排入的 catch-up 补跑任务（与 P7 recoveredTaskIds 区分，防双跑） */
   private catchUpTaskIds = new Set<string>();
+  /** ★ R42：运行期每 60s 扫描一次被睡眠/事件循环阻塞吞掉的迟到槽位（D1）。 */
+  private reconcileTimer: ReturnType<typeof setInterval> | undefined;
   /**
    * 投递闭环：SQLite 执行台账。注入后 recordResult 把每次运行终态落盘，
    * getExecutionHistory 优先走台账（跨重启可审计）；未注入则行为与历史一致。
@@ -334,7 +340,12 @@ export class ScheduleManager {
       if (!Number.isFinite(runAtMs)) {
         throw new Error(`Invalid runAt: "${options.runAt}"（需 ISO 时间戳，如 2026-12-04T18:30:00Z；无偏移时刻按任务时区读）`);
       }
-      // 允许过去时刻（创建后立即触发补跑），但拒绝过远的未来（防挂死定时器）
+      // ★ R42：一次性时刻宽限 120s（hermes ONESHOT_GRACE_SECONDS）——超过 2 分钟前的一次性时刻
+      // 不再无条件下发（休眠数小时后补发过时的「20 秒后开会」提醒毫无意义）；宽限内允许补跑。
+      if (Date.now() - runAtMs > ONESHOT_GRACE_MS) {
+        throw new Error(`runAt 已过去超过 120 秒（一次性宽限）：${options.runAt}；如需定时请给未来时刻`);
+      }
+      // 宽限内过去时刻允许创建后立即补跑，但拒绝过远的未来（防挂死定时器）
       if (runAtMs - Date.now() > 30 * 24 * 60 * 60_000) {
         throw new Error(`runAt 距现在超过 30 天：${options.runAt}（一次性任务上限）`);
       }
@@ -453,6 +464,19 @@ export class ScheduleManager {
           armWithCap();
           return;
         }
+        // ★ R42：休眠/停机导致超 120s 宽限才唤醒的一次性任务：停用 + 记 missed（不补发过时的提醒），
+        // 对齐 hermes retire_expired_oneshot（catchUp=true 显式开启的例外）。
+        if (task.runAt && resolveOneShotRunAtMs(task.runAt, task.timezone) + ONESHOT_GRACE_MS < Date.now()
+            && !resolveCatchUp(task.catchUp, task.graceMinutes, this.defaultCatchUp)) {
+          task.lastError = `One-shot scheduled time missed by more than 120s grace; retired without firing`;
+          this.completeOneShot(task);
+          this.recordExecution(task.id, {
+            taskId: task.id, runAt: new Date(), success: false, duration: 0,
+            error: "missed: one-shot past 120s grace (catch-up off)",
+          }, "missed");
+          this.saveTasksSync();
+          return;
+        }
         // firedRunAt 必须在触发时捕获（task 是活对象；in-flight 期间用户可能已改 runAt）
         const firedRunAt = task.runAt;
         void this.runTask(task, "manual").then(() => this.completeOneShot(task, firedRunAt));
@@ -551,6 +575,9 @@ export class ScheduleManager {
         const ms = resolveOneShotRunAtMs(raw, updates.timezone ?? task.timezone);
         if (!Number.isFinite(ms)) {
           throw new Error(`Invalid runAt: "${raw}"（需 ISO 时间戳；无偏移时刻按任务时区读）`);
+        }
+        if (Date.now() - ms > ONESHOT_GRACE_MS) {
+          throw new Error(`runAt 已过去超过 120 秒（一次性宽限）：${raw}；如需定时请给未来时刻`);
         }
         if (ms - Date.now() > 30 * 24 * 60 * 60_000) {
           throw new Error(`runAt 距现在超过 30 天：${raw}（一次性任务上限）`);
@@ -854,13 +881,7 @@ export class ScheduleManager {
     // ③：停机窗口错过账本（必须在 startTask 重算 nextRun 之前——锚点是磁盘 nextRun）。
     // 错过账本 + 可选 catch-up；P7 已重锚 nextRun 的任务（elapsed≈0）在此自动跳过，无双跑。
     this.reconcileMissedOccurrences();
-    const catchup = [...this.catchUpTaskIds];
-    this.catchUpTaskIds.clear();
-    for (const taskId of catchup) {
-      const task = this.tasks.get(taskId);
-      if (!task || !task.enabled) continue;
-      void this.runTask(task, "scheduled");
-    }
+    this.drainCatchUps();
 
     // 挂 cron（重算 nextRun 到下个未来发生时刻，阻止重复触发已错过的槽位）；
     // 一次性任务（runAt）走定时器，过去时刻立即触发（错过的「20 秒后」补跑一次）。
@@ -870,6 +891,17 @@ export class ScheduleManager {
       else this.startTask(task);
     }
 
+    // ★ R42（D1）：node-cron 只匹配整分钟整秒，进程睡眠/事件循环阻塞跨过整分时刻后该槽位永久丢失。
+    // 每 60s 轻量核对一次：启动后 `startTask` 已把 nextRun 推到下一个未来时刻，
+    // 若发现 nextRun 落在过去且未超宽限（刚跨过应触发时刻），reconcile 会补派一次。
+    if (this.reconcileTimer) clearInterval(this.reconcileTimer);
+    this.reconcileTimer = setInterval(() => {
+      if (!this.started) return;
+      this.reconcileMissedOccurrences();
+      this.drainCatchUps();
+    }, 60_000);
+    this.reconcileTimer.unref?.();
+
     // ③：排程到期的阶梯重试（停机前留下的瞬态失败 5/15/30min 阶梯）。
     this.scheduleUnreachableRetries();
 
@@ -878,6 +910,16 @@ export class ScheduleManager {
       { activeTaskCount: [...this.tasks.values()].filter((t) => t.enabled).length },
       "schedule-manager"
     );
+  }
+
+  /** 派发 reconcile 新排入的 catch-up 补跑（start() 与 60s reconcile 定时器共用）。 */
+  private drainCatchUps(): void {
+    const ids = [...this.catchUpTaskIds];
+    this.catchUpTaskIds.clear();
+    for (const id of ids) {
+      const task = this.tasks.get(id);
+      if (task && task.enabled && !this.runningTasks.has(id)) void this.runTask(task, "scheduled");
+    }
   }
 
   /**
@@ -915,7 +957,21 @@ export class ScheduleManager {
         }
         continue;
       }
-      if (elapsedMs <= graceMs) continue; // 宽限窗口内（正常 tick 容差），不记账
+      if (elapsedMs <= graceMs) {
+        // ★ R42（hermes cron/missed_runs.py `fast_forward_missed_recurring`）：
+        //   迟到在宽限内 → **照常执行**（hermes: elapsed<=grace 返回 False = 不跳过）。
+        //   旧实现 `continue`（不记账也不补跑）→ 被睡眠/事件循环长阻塞吞掉的整分 tick
+        //   永久丢失：node-cron 只匹配当秒（recoverMissedExecutions=false），错过就再无机会。
+        //   宽限内迟到（含重启后 2 分钟内到期）补跑一次；超过宽限的才走下方 catch-up 折叠账本。
+        //   仅当任务没在跑、且本进程没有未过期 pendingSlot 时派发（防与正常 cron tick 双跑）。
+        const slot = task.pendingSlot;
+        if (this.started && !this.runningTasks.has(task.id) && !(slot && slot.owner === process.pid)) {
+          task.nextRun = this.calculateNextRun(task.cronExpression, effectiveSchedulerTimezone(task.timezone));
+          changed = true;
+          this.catchUpTaskIds.add(task.id);
+        }
+        continue;
+      }
 
       const catchUp = resolveCatchUp(task.catchUp, task.graceMinutes, this.defaultCatchUp);
       const missed = countMissedSlots(task.cronExpression, anchorMs, now, effectiveSchedulerTimezone(task.timezone));
@@ -1054,24 +1110,43 @@ export class ScheduleManager {
   private async runUnreachableRetry(taskId: string, remaining: number): Promise<void> {
     const task = this.tasks.get(taskId);
     if (!task || !task.enabled) return;
-    const result = await this.runTask(task, "manual");
-    if (!result.success && isTransientRunError(result.error)) {
-      const newRemaining = remaining - 1;
-      // 步序：第 k 步用 OFFSETS[k-1]。执行完第 (total-remaining+1) 步后，下一步是第
-      // (total-newRemaining+1) 步 → idx = total - newRemaining。
-      if (newRemaining >= 1) {
-        const total = UNREACHABLE_RETRY_OFFSETS_MS.length;
-        const idx = total - newRemaining;
-        const offset = UNREACHABLE_RETRY_OFFSETS_MS[idx] ?? UNREACHABLE_RETRY_OFFSETS_MS[total - 1];
+    const result = await this.runTask(task, "ladder");
+    const newRemaining = result.success ? 0 : remaining - 1;
+    // ★ R42（hermes unreachable_retry.py:167-187）：任一次运行离开瞬态失败门（成功或非瞬态失败）即清阶梯；
+    // 只有仍为瞬态失败且剩余步数>0、且自然下一槽位在重试时刻之后才排下一步（不越过自然槽位）。
+    if (!result.success && isTransientRunError(result.error) && newRemaining >= 1) {
+      const total = UNREACHABLE_RETRY_OFFSETS_MS.length;
+      const idx = total - newRemaining;
+      const offset = UNREACHABLE_RETRY_OFFSETS_MS[idx] ?? UNREACHABLE_RETRY_OFFSETS_MS[total - 1];
+      const retryAtMs = this.nextLadderAfterNatural(task, Date.now() + offset);
+      if (retryAtMs !== null) {
         task.unreachableRetry = {
-          nextRetryAt: new Date(Date.now() + offset).toISOString(),
+          nextRetryAt: new Date(retryAtMs).toISOString(),
           attemptsLeft: newRemaining,
           exprFingerprint: exprFingerprint(task.cronExpression),
         };
         this.armRetryTimer(task);
-        this.saveTasksSync();
+      } else {
+        task.unreachableRetry = undefined;
+        this.clearRetryTimer(task.id);
       }
+    } else {
+      task.unreachableRetry = undefined;
+      this.clearRetryTimer(task.id);
     }
+    this.saveTasksSync();
+  }
+
+  /** 若自然下一次触发早于或等于重试时刻，则该次自然运行本身就是重试 → 返回 null（不另挂定时器）。 */
+  private nextLadderAfterNatural(task: ScheduledTask, retryAtMs: number): number | null {
+    if (!task.cronExpression) return retryAtMs;
+    try {
+      // ★ R42 修正：calculateNextRun 在表达式无效时返回 undefined——旧写法直接 .getTime()
+      // 会抛 TypeError，把「表达式无效」变成 arm 阶段崩溃；按保留重试时刻处理。
+      const natural = this.calculateNextRun(task.cronExpression, effectiveSchedulerTimezone(task.timezone));
+      if (natural && natural.getTime() <= retryAtMs) return null;
+    } catch { /* 表达式无效时保留原重试时刻 */ }
+    return retryAtMs;
   }
 
   /**
@@ -1087,8 +1162,15 @@ export class ScheduleManager {
       return;
     }
     const [first] = UNREACHABLE_RETRY_OFFSETS_MS;
+    const firstRetryMs = this.nextLadderAfterNatural(task, Date.now() + first);
+    if (firstRetryMs === null) {
+      task.unreachableRetry = undefined;
+      this.clearRetryTimer(task.id);
+      this.saveTasksSync();
+      return;
+    }
     task.unreachableRetry = {
-      nextRetryAt: new Date(Date.now() + first).toISOString(),
+      nextRetryAt: new Date(firstRetryMs).toISOString(),
       attemptsLeft: UNREACHABLE_RETRY_OFFSETS_MS.length, // 5/15/30min 共三步
       exprFingerprint: exprFingerprint(task.cronExpression),
     };
@@ -1101,6 +1183,7 @@ export class ScheduleManager {
 
   async stop(): Promise<void> {
     this.started = false;
+    if (this.reconcileTimer) { clearInterval(this.reconcileTimer); this.reconcileTimer = undefined; }
     // 停止所有 cron job 与一次性定时器，阻止新任务触发
     for (const [id, timer] of this.oneShotTimers) {
       clearTimeout(timer);
@@ -1272,6 +1355,11 @@ export class ScheduleManager {
     const terminalFailure = /^\[CRON_FAILURE\]/m.test(result.error ?? "");
     if (trigger === "scheduled" && !result.success && !cancel && !terminalFailure && isTransientRunError(result.error)) {
       this.armUnreachableRetry(task, result.error);
+    } else if (trigger === "scheduled" && task.unreachableRetry) {
+      // ★ R42（D6）：自然槽位跑过了瞬态门（成功或非瞬态失败）→ 旧阶梯作废，防止阶梯定时器稍后重复执行。
+      task.unreachableRetry = undefined;
+      this.clearRetryTimer(task.id);
+      this.saveTasksSync();
     }
 
     return result;
@@ -1501,25 +1589,15 @@ export class ScheduleManager {
   }
 
   private calculateNextRun(cronExpression: string, timezone?: string): Date | undefined {
-    // BUG 10.2 fix: 原代码若 nextDate() 抛错，interval.stop() 不会执行，
-    // 导致 cron interval 定时器泄漏。改用 try/finally 确保释放。
-    let interval: { nextDate(): { toJSDate(): Date }; stop(): void } | null = null;
-    try {
-      interval = cron.schedule(cronExpression, () => {}, {
-        scheduled: false,
-        // ★ R29（A11）：nextRun 预览必须与实际任务使用同一时区，
-        // 否则 recoverPendingSlots / missed 窗口拿错误时刻做锚点。
-        timezone: effectiveSchedulerTimezone(timezone),
-      }) as unknown as { nextDate(): { toJSDate(): Date }; stop(): void };
-      const next = interval.nextDate();
-      return next.toJSDate();
-    } catch {
-      return undefined;
-    } finally {
-      if (interval) {
-        try { interval.stop(); } catch { /* ignore stop errors */ }
-      }
-    }
+    // ★ R42（致命缺陷）：旧实现调 node-cron 的 `interval.nextDate()` —— node-cron 3.0.3
+    //   根本没有这个方法（@types/node-cron 声明了它，类型撒谎），调用抛 TypeError 被
+    //   catch 吞掉 → **所有周期任务的 nextRun 恒为 undefined**：reconcile 的错过账本、
+    //   catch-up 补跑、dispatch 去重锚点、Web UI「下次执行」自上线起全部失效。
+    //   改用本仓 cron-scheduler 解析器逐分钟游走（与 countMissedSlots 同一套判定）。
+    //   ★ R29（A11）语义保留：预览与实际任务使用同一时区，否则 recoverPendingSlots /
+    //   missed 窗口拿错误时刻做锚点。
+    const ms = nextOccurrenceMs(cronExpression, Date.now(), effectiveSchedulerTimezone(timezone));
+    return ms === null ? undefined : new Date(ms);
   }
 
   private sleep(ms: number): Promise<void> {
@@ -1570,8 +1648,9 @@ export class ScheduleManager {
 
       const stampedAt = Date.parse(slot.stampedAt);
       const fresh = Number.isFinite(stampedAt) && now - stampedAt < PENDING_SLOT_TTL_MS;
-      if (isPidAlive(slot.owner) && fresh) {
-        // 活着的 owner 正在执行（或刚认领），不抢
+      // ★ R42：本进程在 loadTasks 阶段 runningTasks 必为空——若戳记 owner 恰等于 process.pid
+      // （容器重启后 PID=1 复用），那属于上一个进程留下的孤儿戳，不能当成「本进程正在跑」。
+      if (slot.owner !== process.pid && isPidAlive(slot.owner) && fresh) {
         continue;
       }
 

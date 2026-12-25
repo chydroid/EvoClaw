@@ -127,7 +127,11 @@ export function registerBrowserTools(
   fileSystemManager: FileSystemManager
 ): () => void {
   const browser = browserController;
-  let pwBrowser = playwrightBrowser;
+  // ★ R42：browser_launch 会 registry.replaceService("playwrightBrowser") 换实例；
+  // 各工具调用时一律从注册表取活实例，避免闭包持有已 shutdown 的旧浏览器。
+  let pwBrowserFallback = playwrightBrowser;
+  const liveBrowser = (): PlaywrightBrowser =>
+    registry.resolveService<PlaywrightBrowser>("playwrightBrowser") ?? pwBrowserFallback;
 
   // ── 统一审批闸门 ──
   // permission-manager 已为 browser_navigate / browser_submit_form 配置了
@@ -240,16 +244,21 @@ export function registerBrowserTools(
       // 模型「navigate 后 js_eval」会得到 Playwright 侧的 "No active page"。
       // 这里把只读导航也镜像到 Playwright 活动标签（首次调用会懒启动浏览器；
       // 启动/镜像失败不阻断只读结果返回）。
-      if (navResult.success && pwBrowser) {
+      let pendingDialogs: unknown[] = [];
+      if (navResult.success) {
         try {
-          await pwBrowser.navigate(url);
+          await liveBrowser().navigate(url);
+          pendingDialogs = liveBrowser().listDialogs();
         } catch (err) {
-          console.warn(`[browser-tools] mirror navigate to playwright failed:`, err instanceof Error ? err.message : String(err));
+          const msg = err instanceof Error ? err.message : String(err);
+          // 若因待处理对话框而中止，仍把对话框信息回传给模型
+          pendingDialogs = liveBrowser().listDialogs();
+          console.warn(`[browser-tools] mirror navigate to playwright failed:`, msg);
         }
       }
       // rawHtml 仅供内部 findElements/getText 匹配，不进工具结果（避免 200KB 灌进 LLM 上下文）
       const { rawHtml: _raw, ...publicResult } = navResult;
-      return publicResult;
+      return pendingDialogs.length > 0 ? { ...publicResult, pending_dialogs: pendingDialogs } : publicResult;
     }
   );
 
@@ -270,7 +279,7 @@ export function registerBrowserTools(
 
   /** 原 browser_get_html */
   const handleBrowserGetHtml = async () => {
-    const html = await pwBrowser.getHTML();
+    const html = await liveBrowser().getHTML();
     return { success: true, length: html.length, html: html.substring(0, 10000) + (html.length > 10000 ? "... [truncated]" : "") };
   };
 
@@ -337,7 +346,7 @@ export function registerBrowserTools(
       // navigate quotes → navigate example，list 只返回 1 个旧 tab）。
       if (action === "list") {
         try {
-          const tabs = (await pwBrowser.listTabs()).map((t) => ({ ...t, title: t.title || t.url }));
+          const tabs = (await liveBrowser().listTabs()).map((t) => ({ ...t, title: t.title || t.url }));
           return { tabs, activeTab: tabs.find((t) => t.active)?.url || "" };
         } catch {
           // 浏览器未启动：退回只读控制器记录（兼容旧会话）
@@ -352,18 +361,18 @@ export function registerBrowserTools(
         // ★ 修复：newTab(url?) 形参是 URL，旧实现误把 tabId（`tab-uuid`）当 URL 传入，
         //   assertSafeUrl 必然拒绝且 schema 根本没有 url 参数 → 新标签只能开 about:blank。
         const newTabUrl = String(params.url || "");
-        const newTabId = await pwBrowser.newTab(newTabUrl || undefined);
+        const newTabId = await liveBrowser().newTab(newTabUrl || undefined);
         if (sessionInfo) sessionInfo.tabCount++;
         return { success: true, action: "new", tabId: newTabId, url: newTabUrl || "about:blank" };
       }
       if (action === "switch") {
         if (!tabId) return { success: false, error: "tabId is required for switch" };
-        await pwBrowser.switchTab(tabId);
+        await liveBrowser().switchTab(tabId);
         return { success: true, action: "switch", tabId };
       }
       if (action === "close") {
         if (!tabId) return { success: false, error: "tabId is required for close" };
-        await pwBrowser.closeTab(tabId);
+        await liveBrowser().closeTab(tabId);
         const sessionInfo = browserSessions.get("default");
         if (sessionInfo) sessionInfo.tabCount = Math.max(0, sessionInfo.tabCount - 1);
         return { success: true, action: "close", tabId };
@@ -385,7 +394,7 @@ export function registerBrowserTools(
     },
     async (params: Record<string, unknown>) => {
       const headless = String(params.headless || "true") !== "false";
-      const oldBrowser = pwBrowser;
+      const oldBrowser = liveBrowser();
       try {
         await oldBrowser.shutdown();
       } catch { /* old browser may already be closed */ }
@@ -396,8 +405,7 @@ export function registerBrowserTools(
           cookieStorageDir: path.resolve(__dirname, "..", "..", "..", ".."),
         });
         await newBrowser.launch();
-        pwBrowser = newBrowser;
-        registry.replaceService("playwrightBrowser", pwBrowser);
+        registry.replaceService("playwrightBrowser", newBrowser);
         // Track browser session for health management
         browserSessions.set("default", {
           launchedAt: Date.now(),
@@ -407,7 +415,7 @@ export function registerBrowserTools(
         return { success: true, headless, message: "Playwright browser launched" };
       } catch (err) {
         // Try to restore old browser
-        try { await oldBrowser.launch(); pwBrowser = oldBrowser; registry.replaceService("playwrightBrowser", oldBrowser); } catch { /* give up recovery */ }
+        try { await oldBrowser.launch(); registry.replaceService("playwrightBrowser", oldBrowser); } catch { /* give up recovery */ }
         return { success: false, error: err instanceof Error ? err.message : String(err) };
       }
     }
@@ -429,7 +437,7 @@ export function registerBrowserTools(
       const selector = String(params.selector || "");
       const fullPage = String(params.fullPage || "true") !== "false";
       const filename = String(params.filename || "");
-      const buf = await pwBrowser.screenshot({
+      const buf = await liveBrowser().screenshot({
         fullPage,
         selector: selector || undefined,
         type: "png",
@@ -484,7 +492,7 @@ export function registerBrowserTools(
       if (!ssrfCheck.ok) {
         return { success: false, error: ssrfCheck.error, url };
       }
-      const result = await pwBrowser.login(
+      const result = await liveBrowser().login(
         url, usernameSelector, passwordSelector, username, password, submitSelector,
         successUrl ? { urlContains: successUrl } : undefined
       );
@@ -506,7 +514,7 @@ export function registerBrowserTools(
     },
     async (params: Record<string, unknown>) => {
       const expression = String(params.expression || "");
-      const result = await pwBrowser.evaluateJS(expression);
+      const result = await liveBrowser().evaluateJS(expression);
       return { success: true, result };
     }
   );
@@ -525,10 +533,10 @@ export function registerBrowserTools(
     touchBrowserSession();
     const selector = String(params.selector || "");
     // 与 hover/check/select 兄弟 handler 一致：缺 selector 必须结构化报错，
-    // 否则 pwBrowser.click("") 的异常以 unhandled rejection 逸出。
+    // 否则 liveBrowser().click("") 的异常以 unhandled rejection 逸出。
     if (!selector) return { success: false, error: "CSS selector is required" };
     try {
-      await pwBrowser.click(selector);
+      await liveBrowser().click(selector);
       return { success: true, selector };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -544,7 +552,7 @@ export function registerBrowserTools(
       return { success: false, error: "Invalid index. Provide a non-negative integer." };
     }
     try {
-      const result = await pwBrowser.clickByIndex(index);
+      const result = await liveBrowser().clickByIndex(index);
       return result;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -583,7 +591,7 @@ export function registerBrowserTools(
       });
       if (gate) return gate.result;
     }
-    await pwBrowser.fillForm(fields);
+    await liveBrowser().fillForm(fields);
     return { success: true, fieldCount: fields.length };
   };
 
@@ -598,7 +606,7 @@ export function registerBrowserTools(
     const clearFirst = String(params.clear_first || "true").toLowerCase() !== "false";
     const delay = parseInt(String(params.delay || "0"), 10) || 0;
     try {
-      const result = await pwBrowser.inputByIndex(index, text, { clearFirst, delay });
+      const result = await liveBrowser().inputByIndex(index, text, { clearFirst, delay });
       return result;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -612,7 +620,7 @@ export function registerBrowserTools(
     const selector = String(params.selector || "");
     if (!selector) return { success: false, error: "CSS selector is required" };
     try {
-      await pwBrowser.hover(selector);
+      await liveBrowser().hover(selector);
       return { success: true, selector };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -627,7 +635,7 @@ export function registerBrowserTools(
     const checked = String(params.checked || "true") !== "false";
     if (!selector) return { success: false, error: "CSS selector is required" };
     try {
-      await pwBrowser.checkCheckbox(selector, checked);
+      await liveBrowser().checkCheckbox(selector, checked);
       return { success: true, selector, checked };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -643,7 +651,7 @@ export function registerBrowserTools(
     if (!selector) return { success: false, error: "CSS selector is required" };
     if (!value) return { success: false, error: "Option value is required" };
     try {
-      const selected = await pwBrowser.selectOption(selector, value);
+      const selected = await liveBrowser().selectOption(selector, value);
       return { success: true, selector, value, selectedValues: selected };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -756,7 +764,7 @@ export function registerBrowserTools(
       const timeout = Number.isFinite(timeoutRaw) ? timeoutRaw : 30000;
       if (!selector) return { success: false, error: "CSS selector is required" };
       try {
-        const found = await pwBrowser.waitForElement(selector, timeout, state);
+        const found = await liveBrowser().waitForElement(selector, timeout, state);
         return { success: found, selector, state, timeout, found };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -777,7 +785,7 @@ export function registerBrowserTools(
     const amountRaw = parseInt(String(params.amount ?? "300"), 10);
     const amount = Number.isFinite(amountRaw) ? amountRaw : 300;
     try {
-      await pwBrowser.scroll(selector, direction, amount);
+      await liveBrowser().scroll(selector, direction, amount);
       return { success: true, selector: selector || "page", direction, amount };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -796,7 +804,7 @@ export function registerBrowserTools(
     const amountRaw = parseInt(String(params.amount ?? "300"), 10);
     const amount = Number.isFinite(amountRaw) ? amountRaw : 300;
     try {
-      const result = await pwBrowser.scrollByIndex(index, direction, amount);
+      const result = await liveBrowser().scrollByIndex(index, direction, amount);
       return result;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -849,7 +857,20 @@ export function registerBrowserTools(
     touchBrowserSession();
     const maxElements = Math.max(0, parseInt(String(params.max_elements ?? "200"), 10) || 200);
     try {
-      const result = await pwBrowser.extractDom({ maxElements });
+      // ★ R42：原生对话框打开期间页面 evaluate 会无限挂起（旧逻辑先卡满工具超时，
+      // 模型永远拿不到「pending_dialogs」提示而死锁）。有对话框时立即返回。
+      const openDialogs = liveBrowser().listDialogs();
+      if (openDialogs.length > 0) {
+        return {
+          success: true,
+          count: 0,
+          flatTree: "",
+          selectorMap: {},
+          pending_dialogs: openDialogs,
+          hint: "Page is blocked by a native JS dialog (DOM/script operations would hang). Respond with browser_dialog (action=accept/dismiss) FIRST, then re-run browser_extract_dom.",
+        };
+      }
+      const result = await liveBrowser().extractDom({ maxElements });
       return {
         success: true,
         url: result.url,
@@ -857,7 +878,8 @@ export function registerBrowserTools(
         count: result.count,
         flatTree: result.flatTree,
         selectorMap: result.selectorMap,
-        pending_dialogs: pwBrowser.listDialogs(),
+        pending_dialogs: liveBrowser().listDialogs(),
+        recent_dialogs: typeof liveBrowser().listRecentDialogs === 'function' ? liveBrowser().listRecentDialogs().slice(0, 5) : [],
         hint: "Use browser_act with action=click (or action=fill) and the [index] numbers above; browser_scroll also accepts an index. If pending_dialogs is non-empty, respond with browser_dialog (action=accept/dismiss) first — a native JS dialog blocks all page operations.",
       };
     } catch (err) {
@@ -869,7 +891,7 @@ export function registerBrowserTools(
   /** 原 browser_clear_dom_indexes */
   const handleBrowserClearDomIndexes = async () => {
     try {
-      await pwBrowser.clearDomIndexes();
+      await liveBrowser().clearDomIndexes();
       return { success: true };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

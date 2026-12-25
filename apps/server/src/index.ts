@@ -40,7 +40,7 @@ const SERVER_VERSION = getServerVersion();
 (globalThis as Record<string, unknown>).__EVOCLAW_VERSION__ = SERVER_VERSION;
 
 import { ServiceRegistry, EventBus, SystemEvents, ConfigManager, PluginManager, ConfigValidator, ConfigWatcher, CONFIG_SCHEMA, printMigrationHints, FeatureFlagStore, discoverExtensions, loadExtensions, classifyExtension, PersonaManager, EnvManager, getWorkspaceDir, type BeforeModelResolveHook } from "@evoclaw/core";
-import { GatewayServer, ChannelManager, ProtocolHandler, WeixinPluginAdapter, ReplyReferenceManager, DeadLetterQueue, VoiceService, GatewayMetadataCache, WebhookManager, drainChatInput } from "@evoclaw/gateway";
+import { GatewayServer, ChannelManager, ProtocolHandler, WeixinPluginAdapter, ReplyReferenceManager, DeadLetterQueue, VoiceService, GatewayMetadataCache, WebhookManager, drainChatInput, retryDeadLetter, classifySendFailure } from "@evoclaw/gateway";
 import type { ChannelMessage } from "@evoclaw/gateway";
 import { TaskOrchestrator, AgentPoolManager, ActorSystem, AgentModelExecutor, TaskPlanner, BootstrapManager, CompactionManager, AgentLifecycleManager, QueueManager, SessionManager, ContextEngine, AgentRouter, SubagentRegistry, DelegateEngine, drainPendingResults, AutoReplyEngine, CommitmentManager, EventLedger, ExecutionCheckpointStore, HumanApprovalManager, TokenUsageTracker, RoomManager, getClarifyGateway, ContextPruningManager, PipelineRunner, createXssSanitizeStage, createSystemTagSanitizeStage, createLengthGuardStage, createEchoDetectionStage, createAttachmentInjectionStage, createGuardrailsStage, createPluginPreProcessStage, ConversationFlow, createConversationFlowStage } from "@evoclaw/agent";
 import { DurableTaskRunner, getDurableTaskRunner, resetDurableTaskRunner, ModelFailoverManager } from "@evoclaw/agent";
@@ -949,7 +949,14 @@ export class EvoClawServer {
     // ── Dead Letter Queue ──
     const dlq = new DeadLetterQueue({ storageDir: path.resolve(__dirname, "..", "..", "..", "data", "dlq") });
     this.registry.registerService("deadLetterQueue", dlq);
-    this.channelManager.onSendFailure((channel, target, text, error) => {
+    this.channelManager.onSendFailure((channel, target, text, error, options) => {
+      // ★ R42：被 message_sending 钩子主动拦截的消息不进 DLQ——不是投递故障，重投只会被
+      //   再次拦截（hermes 投递终态 suppressed 与 failed 分开记）。失败按错误文本归类，
+      //   此前恒写 "unknown" 使 DLQ 面板的类型列/筛选/统计全部失效。
+      if (options?.blockedByPolicy) {
+        process.stdout.write(`[Server] Outbound send suppressed by message_sending hook (${channel}/${target}): ${error}\n`);
+        return;
+      }
       try {
         dlq.enqueue({
           channel,
@@ -959,7 +966,7 @@ export class EvoClawServer {
           error,
           retryCount: 0,
           originalSentAt: new Date().toISOString(),
-          failureType: "unknown",
+          failureType: classifySendFailure(error),
         });
       } catch { /* non-critical */ }
     });
@@ -1000,10 +1007,11 @@ export class EvoClawServer {
     a2aServer.setTaskHandler(async (task) => {
       const input = typeof task.input === "string" ? task.input : JSON.stringify(task.input);
       const sessionId = `a2a-${task.id}`;
-      const chatInput = this.prependPendingResults(sessionId, input);
+      const drain = this.prependPendingResults(sessionId, input);
       const result = await this.delegateEngine.withSession(sessionId, () =>
-        this.agentModelExecutor.chat(chatInput, { sessionId }),
+        this.agentModelExecutor.chat(drain.input, { sessionId }),
       );
+      drain.ackPendingResults();
       return result;
     });
     a2aServer.buildCapabilitiesFromTools(this.agentModelExecutor.getRegisteredTools());
@@ -1019,11 +1027,28 @@ export class EvoClawServer {
     this.protocolHandler.setEventBus(this.eventBus);
     this.registry.registerService("protocolHandler", this.protocolHandler);
     // 后台超长任务完成/失败/取消时，通过 WebSocket 广播通知前端
-    this.durableRunner.setDeliver((_sessionId: string, event: string, payload: Record<string, unknown>) => {
+    this.durableRunner.setDeliver((sessionId: string, event: string, payload: Record<string, unknown>) => {
       try {
         this.protocolHandler.broadcast(event, payload);
       } catch (err) {
         process.stderr.write(`[Server] durable deliver broadcast failed: ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+      // R42：Weixin 会话此前只拿到「后台继续，完成后自动通知你」的占位回复，完成结果只走 WS 广播（微信端收不到）。
+      // 按 sessionId（weixin-<userId>）回投到微信：完成发 finalReply，失败/取消如实告知原因。
+      if (sessionId.startsWith("weixin-")) {
+        const toUserId = sessionId.slice("weixin-".length);
+        const text = event === "durable_task_completed"
+          ? `✅ 后台任务已完成：\n\n${String(payload.reply ?? "")}`
+          : event === "durable_task_failed"
+            ? `⚠️ 后台任务未能完成：${String(payload.error ?? "未知错误")}`
+            : event === "durable_task_cancelled" ? "⏹️ 后台任务已取消。" : "";
+        if (text && toUserId) {
+          this.weixinPluginAdapter.sendProactiveToUser(toUserId, text).then((ok) => {
+            if (!ok) process.stderr.write(`[Server] durable weixin delivery failed for ${toUserId}\n`);
+          }).catch((err: unknown) => {
+            process.stderr.write(`[Server] durable weixin delivery error: ${err instanceof Error ? err.message : String(err)}\n`);
+          });
+        }
       }
     });
     this.securityGovernor = new SecurityGovernor(this.registry, this.eventBus);
@@ -1180,6 +1205,7 @@ export class EvoClawServer {
 
     // Initialize Weixin plugin adapter
     this.weixinPluginAdapter = new WeixinPluginAdapter(this.eventBus, this.agentModelExecutor, (sessionId, message) => drainChatInput(this.registry, sessionId, message));
+    this.registry.registerService("weixinPluginAdapter", this.weixinPluginAdapter);
   }
 
   /**
@@ -1349,11 +1375,11 @@ export class EvoClawServer {
         // ── 后台 delegate_task / 后台 shell 进程结果回投（Hermes between-turns 语义）：
         //    结果暂存；此处在下一个消息边界取走并 prepend 为新消息，
         //    让父代理在回复用户前先看到完成结果。──
-        const chatInput = this.prependPendingResults(sessionId, msg.text ?? "");
+        const drain = this.prependPendingResults(sessionId, msg.text ?? "");
 
         const result = await Promise.race([
           this.delegateEngine.withSession(sessionId, () =>
-            this.agentModelExecutor.chat(chatInput, {
+            this.agentModelExecutor.chat(drain.input, {
               sessionId,
               channel: msg.channel,
               peerId: msg.from,
@@ -1369,6 +1395,7 @@ export class EvoClawServer {
           }),
         ]);
         if (timeoutHandle) clearTimeout(timeoutHandle);
+        drain.ackPendingResults(); // ★ R42：chat 成功才出队回投结果
 
         if (result?.reply && msg.isDirect) {
           let replyText = result.reply;
@@ -2022,10 +2049,10 @@ export class EvoClawServer {
     const CHANNEL_TIMEOUT = 5 * 60 * 1000;
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     try {
-      const chatInput = this.prependPendingResults(sessionId, msg.text ?? "");
+      const drain = this.prependPendingResults(sessionId, msg.text ?? "");
       const result = await Promise.race([
         this.delegateEngine.withSession(sessionId, () =>
-          this.agentModelExecutor.chat(chatInput, {
+          this.agentModelExecutor.chat(drain.input, {
             sessionId,
             channel: msg.channel,
             peerId: msg.from,
@@ -2042,6 +2069,7 @@ export class EvoClawServer {
         }),
       ]);
       if (timeoutHandle) clearTimeout(timeoutHandle);
+      drain.ackPendingResults(); // ★ R42：chat 成功才出队回投结果
 
       const reply = result?.reply;
       if (reply) {
@@ -2686,12 +2714,14 @@ export class EvoClawServer {
    * gateway protocol-adapter 走同一实现——此前 web/SSE 入口整条缺失（后台
    * 子代理结果对 web 会话永不回投 + 队列键位停在 "web-ui" 兜底串）。
    */
-  private prependPendingResults(sessionId: string, input: string): string {
+  private prependPendingResults(sessionId: string, input: string): import("@evoclaw/agent").PendingDrainResult {
+    // ★ R42：peek/ack 两段式——调用方在 chat 成功后调 ackPendingResults() 出队；
+    //   chat 抛错（超时/Stop/provider 全挂）时结果保留，下条消息重投。
     return drainPendingResults(
       {
         delegateEngine: this.delegateEngine,
-        takeProcessEvents: (sid) =>
-          processRegistry.takeNotificationsForSession(sid).map((e) => ({
+        peekProcessEvents: (sid) =>
+          processRegistry.peekNotificationsForSession(sid).map((e) => ({
             sessionId: e.sessionId,
             type: e.type,
             exitCode: e.exitCode,
@@ -2699,6 +2729,7 @@ export class EvoClawServer {
             output: e.output,
             command: (processRegistry.get(e.sessionId)?.command ?? "").slice(0, 120) || undefined,
           })),
+        ackProcessEvents: (sid) => { processRegistry.takeNotificationsForSession(sid); },
       },
       sessionId,
       input,
@@ -3316,17 +3347,20 @@ export class EvoClawServer {
    */
   private createDlqHandler(): DLQRetryHandler | undefined {
     return async (entry) => {
-      // 通过 registry 获取 DeadLetterQueue 服务
+      // R42：旧实现只 markReplayed(id,false) 从不真投递，却让工具回报 success:true/recovered——
+      // 模型据此告诉用户「死信已重发」而一条也没发出去。现在走 retryDeadLetter 真发送；
+      // 未送达（发送失败 / 被安全钩子拦截 / 无适配器）一律抛错，让批量重试如实计入 stillFailed。
       const dlq = this.registry.resolveService("deadLetterQueue") as DeadLetterQueue | null;
       if (!dlq) {
         throw new Error("DeadLetterQueue service not available in registry");
       }
-      // DeadLetterQueue 未暴露 requeue/retry 方法。
-      // 使用 markReplayed(id, false) 标记条目为未重放（递增 retryCount 并更新时间戳），
-      // 让 DLQ 的重试机制处理后续投递。
-      const ok = dlq.markReplayed(entry.id, false);
-      if (!ok) {
-        throw new Error(`Failed to mark DLQ entry ${entry.id} for retry (not found or concurrent operation in progress)`);
+      if (!dlq.get(entry.id)) {
+        throw new Error(`DLQ entry ${entry.id} not found`);
+      }
+      const result = await retryDeadLetter(this.registry, entry.id);
+      if (!result) throw new Error(`DLQ entry ${entry.id} not found`);
+      if (!result.success) {
+        throw new Error(result.error ?? "Dead letter replay failed");
       }
     };
   }

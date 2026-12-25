@@ -138,6 +138,21 @@ export class SteerManager {
   }
 
   /**
+   * ★ R42：会话指令列表（含已消费）。GET /api/steer/instructions?sessionId=… 调用的是
+   * 这个方法名（gateway-server.ts:1027 `getInstructions?.(sessionId) || []`），但本类此前
+   * 只有 getHistory/getPendingInstructions——可选链静默返回 undefined，WebUI 引导页历史
+   * 面板永远为空。语义对齐 getHistory(includeConsumed=true)（注入后 fetchHistory 要能看到自己）。
+   */
+  getInstructions(sessionId: string): SteerInstruction[] {
+    return this.getHistory(sessionId, true);
+  }
+
+  /** ★ R42：全量指令列表（含已消费），供无 sessionId 的 GET /api/steer/instructions。 */
+  getAllInstructions(): SteerInstruction[] {
+    return Array.from(this.instructions.values());
+  }
+
+  /**
    * Clear all instructions for a session
    */
   clearSession(sessionId: string): void {

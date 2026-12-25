@@ -127,9 +127,16 @@ export class CrossProcessLock {
     while (Date.now() < deadline) {
       try {
         const token = randomUUID();
-        fsSync.writeFileSync(this.lockPath, JSON.stringify({ pid, token, acquiredAt: Date.now() }), {
-          flag: "wx",
-        });
+        // wx 创建与内容写入拆在两个 syscall 时存在「文件已存在但为空」窗口：
+        // 并发进程读到空文件会判 stale 删锁 → 双持临界区。显式 open+writeSync+ftruncate 尽量缩短窗口，
+        // 配合下方读侧「空/损坏只等待、绝不盲删」彻底消除双持。
+        const buf = Buffer.from(JSON.stringify({ pid, token, acquiredAt: Date.now() }), "utf-8");
+        const fd = fsSync.openSync(this.lockPath, "wx");
+        try {
+          fsSync.writeSync(fd, buf, 0, buf.length, 0);
+        } finally {
+          fsSync.closeSync(fd);
+        }
         this.heldToken = token;
         return;
       } catch (err: unknown) {
@@ -159,7 +166,9 @@ export class CrossProcessLock {
               // 1) O_EXCL 认领：只有一个抢占者进入；认领超龄（抢占者中途死亡）清理重认
               while (true) {
                 try {
-                  fsSync.writeFileSync(claimPath, claimData, { flag: "wx" });
+                  const cfd = fsSync.openSync(claimPath, "wx");
+                  try { fsSync.writeSync(cfd, Buffer.from(claimData, "utf-8"), 0, Buffer.byteLength(claimData), 0); }
+                  finally { fsSync.closeSync(cfd); }
                   claimHeld = true;
                   break;
                 } catch (claimErr: unknown) {
@@ -171,7 +180,13 @@ export class CrossProcessLock {
                       continue;
                     }
                   } catch {
-                    // 认领文件损坏/不可读 → 清理后重认
+                    // 认领文件可能刚被其他抢占者创建、尚在写入（wx 创建与写入之间的毫秒级窗口）：
+                    // 短暂等待后复查。窗口只给 2s——真正的互斥由后续 fd-CAS 保证，认领只是
+                    // 串行化优化，无需为损坏认领等待到 MAX_LOCK_HOLD_MS（那会让 acquire 超时）。
+                    try {
+                      const cst = fsSync.statSync(claimPath);
+                      if (Date.now() - cst.mtimeMs <= 2_000) { await this.pollWait(); continue; }
+                    } catch { continue; }
                   }
                   try { fsSync.unlinkSync(claimPath); } catch { /* ignore */ }
                 }
@@ -212,14 +227,20 @@ export class CrossProcessLock {
             }
             continue;
           }
-        } catch {
-          // 锁文件损坏或无法解析，清理后重试
+        } catch (readErr: unknown) {
+          // R42：空文件/半截 JSON 极可能是另一个进程刚 wx 创建、尚在写入内容的**活锁**——
+          // 旧实现直接 unlink，导致原持有者 fd 仍在持锁却与后来者同时进入临界区（实测 16 进程×25 丢更新）。
+          // 正确语义：不删锁，等待重试；仅当文件长时间（>60s，远超任何写入耗时）仍是损坏态
+          // （说明创建者已死在写入中途）才清理，且清理前按 mtime 再核一次未被替换。
+          if ((readErr as NodeJS.ErrnoException)?.code === "ENOENT") continue;
           try {
-            fsSync.unlinkSync(this.lockPath);
+            const st = fsSync.statSync(this.lockPath);
+            if (Date.now() - st.mtimeMs > 60_000) {
+              fsSync.unlinkSync(this.lockPath);
+            }
           } catch {
-            // 忽略
+            // 已不存在则下一轮 wx
           }
-          continue;
         }
         await this.pollWait();
       }
@@ -683,6 +704,10 @@ async modifyFile(relativePath: string, content: string): Promise<{ path: string;
             const existing = fsSync.readFileSync(logFile, "utf-8");
             entries = JSON.parse(existing);
           } catch {
+            // R42：损坏审计文件绝不静默清空——隔离到 .corrupt 备份保留历史证据，再续写新日志
+            try {
+              fsSync.copyFileSync(logFile, `${logFile}.corrupt-${Date.now()}`);
+            } catch { /* ignore */ }
             entries = [];
           }
         }

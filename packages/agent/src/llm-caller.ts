@@ -175,7 +175,7 @@ import { dumpFailedApiRequest } from "./request-dump";
 import { normalizeUsage } from "./usage-pricing";
 import { applyReasoningToggle } from "./reasoning-toggle";
 import { getReasoningStaleTimeoutFloor } from "./reasoning-timeouts";
-import { retryAsync, jitteredBackoff } from "./retry-utils";
+import { retryAsync, jitteredBackoff, sleepWithAbort } from "./retry-utils";
 import { getStreamingRecoveryManager } from "./streaming-recovery";
 import {
   getVerificationEvidenceStore,
@@ -5974,7 +5974,12 @@ export async function tryCallLLM(
             const { TrajectoryCompressor } = await import("./trajectory-compressor.js");
             const compressor = new TrajectoryCompressor({
               targetMaxTokens: trajectoryBudget,
-              summaryTargetTokens: Math.floor(deps.config.maxTokens * 0.02),
+              // ★ R42（hermes turn_context_compaction.py:202 / context_compressor.py:1995）：
+              //   摘要目标按**上下文窗口**缩放（threshold × ratio），不是按输出上限。
+              //   旧写法 `maxTokens × 0.02` 在 4k 输出上限下 = 81 tokens——摘要替换掉整段
+              //   被压缩的轨迹，81 tokens 承载不了（文件路径/决策/待办全丢），下一轮又超额
+              //   再压缩 → 反复劣化。这里取窗口预算的 6%，并保留 750 硬下限（= hermes 默认）。
+              summaryTargetTokens: Math.max(750, Math.floor(trajectoryBudget * 0.06)),
             });
             const currentHistory = deps.conversationHistory.get(sessionId) || [];
             const { trajectory: compressedHistory, metrics } = await compressor.compress(
@@ -7479,18 +7484,15 @@ if (deps.contextPruningManager && !prunerNoop) {
                 progress: 30,
                 round: round + 1,
               });
-              await new Promise((resolve) => {
-                const t = setTimeout(resolve, waitMs);
-                t.unref?.();
-              });
+              await sleepWithAbort(waitMs, deps.abortSignal).catch(() => { /* abort 提前唤醒 */ });
+              // ★ R42：Stop 期间退避不再睡满——循环头会立刻看到 abort 并收尾。
+              if (deps.abortSignal?.aborted) continue;
               // 原地重试同 provider：重置连续错误计数，避免 3 连败后误 failover
               consecutiveErrors = 0;
               continue;
             }
-            await new Promise((resolve) => {
-              const t = setTimeout(resolve, classified.backoffMs);
-              t.unref?.();
-            });
+            await sleepWithAbort(classified.backoffMs, deps.abortSignal).catch(() => { /* abort 提前唤醒 */ });
+            if (deps.abortSignal?.aborted) continue;
           }
 
           // ── v36: 换人但不熔断（hermes `_ABORT_FALLBACK` 等价） ──
@@ -9270,6 +9272,20 @@ if (deps.contextPruningManager && !prunerNoop) {
                   let timer: ReturnType<typeof setTimeout> | undefined;
                   // 为工具执行创建 AbortController，超时时 cancel 底层操作
                   const toolAbortController = new AbortController();
+                  // ★ R42（hermes `_interrupt_worker_tids` 对齐）：Stop（deps.abortSignal）必须
+                  //   中断**正在执行**的工具，不只是拒绝下一次 LLM 调用。此前 toolAbortController
+                  //   只接超时定时器——Stop 后 300s 的 shell_exec 继续跑满，取消要等整条命令结束。
+                  //   handler 经 args._signal 收到信号即可（bash 的 killChildProcessTree 等已消费）。
+                  const externalToolAbort = deps.abortSignal;
+                  const onExternalToolAbort = (): void => {
+                    if (!toolAbortController.signal.aborted) {
+                      toolAbortController.abort(externalToolAbort?.reason ?? new Error("aborted by caller"));
+                    }
+                  };
+                  if (externalToolAbort) {
+                    if (externalToolAbort.aborted) onExternalToolAbort();
+                    else externalToolAbort.addEventListener("abort", onExternalToolAbort, { once: true });
+                  }
                   // 将 AbortSignal 注入 args，让支持取消的 handler 可以响应
                   const argsWithSignal = { ...args, _signal: toolAbortController.signal };
                   try {
@@ -9307,6 +9323,10 @@ if (deps.contextPruningManager && !prunerNoop) {
                     ]);
                   } finally {
                     if (timer) clearTimeout(timer);
+                    // ★ R42：监听器必须在每次尝试结束时摘除——网络工具会重试 3 次，
+                    //   { once: true } 只在 abort 时自动摘除，成功路径会泄漏监听器
+                    //   （长会话里 deps.abortSignal 上堆积数千个 listener）。
+                    externalToolAbort?.removeEventListener("abort", onExternalToolAbort);
                   }
                 });
               };
@@ -9318,6 +9338,8 @@ if (deps.contextPruningManager && !prunerNoop) {
                   maxDelayMs: 5000,
                   jitter: 0.3,
                   label: `tool:${toolName}`,
+                  // ★ R42：Stop 后不再继续退避重试（retryAsync 在 abortSignal 上检查 + sleepWithAbort）。
+                  abortSignal: deps.abortSignal,
                   onRetry: (info) => {
                     process.stderr.write(`[AgentModelExecutor] Tool "${toolName}" retry ${info.attempt}/${info.maxAttempts} after ${info.delayMs}ms: ${info.err instanceof Error ? info.err.message : String(info.err)}\n`);
                   },
@@ -9770,36 +9792,50 @@ if (deps.contextPruningManager && !prunerNoop) {
               onProgress?.({ type: "tool_result", phase: "tool_calling", detail: doneSummary, progress: 55 + Math.floor((toolCalls.indexOf(tc) / toolCalls.length) * 20), toolName, toolResult: toolResult.slice(0, 200), toolError: false, round: round + 1, thinkingSteps: traceSnapshot(trace) });
             } catch (err: unknown) {
               const errMsg = err instanceof Error ? err.message : String(err);
-              const isTimeout = errMsg.includes("timed out");
-              const isNotFound = errMsg.includes("not found") || errMsg.includes("404");
-              const isAuth = errMsg.includes("401") || errMsg.includes("403") || errMsg.includes("auth");
-              const isNetwork = errMsg.includes("ECONNREFUSED") || errMsg.includes("ENOTFOUND") || errMsg.includes("fetch failed");
+              // ★ R42（hermes `_ToolCallRef.emit_cancelled`）：用户 Stop 打断的工具调用
+              //   是「已取消」而非「失败」——不能计入 recordToolFailure / failedTools /
+              //   失败质量统计，否则收尾会报「任务未完成」并触发失败提示门控。
+              //   工具结果显式标注 cancelled，主循环随后的 abort 检查会立刻结束回合。
+              if (deps.abortSignal?.aborted) {
+                toolResult = JSON.stringify({ status: "cancelled", error: "Tool execution cancelled by user", toolName });
+                toolErrored = false;
+                toolError = undefined;
+                trace.addToolResult(toolName, toolResult, { round: round + 1, ok: true });
+                anyToolExecuted = true;
+                process.stderr.write(`[AgentModelExecutor] Tool "${toolName}" cancelled by user abort\n`);
+                onProgress?.({ type: "tool_result", phase: "tool_calling", detail: `工具 ${toolName} 已取消`, progress: 55, toolName, toolResult: "cancelled", toolError: false, round: round + 1, thinkingSteps: traceSnapshot(trace) });
+              } else {
+                const isTimeout = errMsg.includes("timed out");
+                const isNotFound = errMsg.includes("not found") || errMsg.includes("404");
+                const isAuth = errMsg.includes("401") || errMsg.includes("403") || errMsg.includes("auth");
+                const isNetwork = errMsg.includes("ECONNREFUSED") || errMsg.includes("ENOTFOUND") || errMsg.includes("fetch failed");
 
-              let suggestion = "";
-              if (isTimeout) suggestion = "Suggestion: The operation timed out. Try a simpler query or use a different tool.";
-              else if (isNotFound) suggestion = "Suggestion: The resource was not found. Verify the URL/path is correct.";
-              else if (isAuth) suggestion = "Suggestion: Authentication failed. Try a public alternative.";
-              else if (isNetwork) suggestion = "Suggestion: Network error. Try again later or use a different source.";
-              else suggestion = "Suggestion: Try different parameters or use an alternative tool.";
+                let suggestion = "";
+                if (isTimeout) suggestion = "Suggestion: The operation timed out. Try a simpler query or use a different tool.";
+                else if (isNotFound) suggestion = "Suggestion: The resource was not found. Verify the URL/path is correct.";
+                else if (isAuth) suggestion = "Suggestion: Authentication failed. Try a public alternative.";
+                else if (isNetwork) suggestion = "Suggestion: Network error. Try again later or use a different source.";
+                else suggestion = "Suggestion: Try different parameters or use an alternative tool.";
 
-              toolResult = JSON.stringify({ error: errMsg, suggestion, retried: isNetworkTool, toolName });
-              toolErrored = true;
-              toolError = errMsg;
-              recordToolFailure(toolName);
-              try {
-                toolQualityManager.recordExecution(toolName, toolName, false, Date.now() - toolStartedAt, errMsg);
-              } catch { /* 质量统计失败不影响主流程 */ }
-              // ★ 2026-10-11：硬失败（抛异常）此前**既不进 failedTools 也不进轨迹**，
-              //   导致轨迹里只有「决定调用 X」却没有任何结果（断裂），
-              //   完成声明对账也漏掉这类失败（"失败被当成成功"的另一道缝）。
-              failedTools.push({ name: toolName, error: errMsg, target: extractToolTarget(toolName, args), command: toolName === "shell_exec" || toolName === "bash" ? String(args?.command ?? args?.cmd ?? "") : undefined });
-              trace.addToolResult(toolName, toolResult, { round: round + 1, ok: false });
-              // ★ 失败也是「执行过」：anyToolExecuted 用于兜底回复的静默停止
-              // 显式说明——工具调用被真正发起过（即使失败），就不该用
-              // 「所有模型都未能响应」糊弄用户。
-              anyToolExecuted = true;
-              process.stderr.write(`[AgentModelExecutor] Tool "${toolName}" failed:` + " " + errMsg + "\n");
-              onProgress?.({ type: "tool_result", phase: "tool_calling", detail: `工具 ${toolName} 执行失败: ${toolError}`, progress: 55, toolName, toolResult: toolError, toolError: true, round: round + 1, thinkingSteps: traceSnapshot(trace) });
+                toolResult = JSON.stringify({ error: errMsg, suggestion, retried: isNetworkTool, toolName });
+                toolErrored = true;
+                toolError = errMsg;
+                recordToolFailure(toolName);
+                try {
+                  toolQualityManager.recordExecution(toolName, toolName, false, Date.now() - toolStartedAt, errMsg);
+                } catch { /* 质量统计失败不影响主流程 */ }
+                // ★ 2026-10-11：硬失败（抛异常）此前**既不进 failedTools 也不进轨迹**，
+                //   导致轨迹里只有「决定调用 X」却没有任何结果（断裂），
+                //   完成声明对账也漏掉这类失败（"失败被当成成功"的另一道缝）。
+                failedTools.push({ name: toolName, error: errMsg, target: extractToolTarget(toolName, args), command: toolName === "shell_exec" || toolName === "bash" ? String(args?.command ?? args?.cmd ?? "") : undefined });
+                trace.addToolResult(toolName, toolResult, { round: round + 1, ok: false });
+                // ★ 失败也是「执行过」：anyToolExecuted 用于兜底回复的静默停止
+                // 显式说明——工具调用被真正发起过（即使失败），就不该用
+                // 「所有模型都未能响应」糊弄用户。
+                anyToolExecuted = true;
+                process.stderr.write(`[AgentModelExecutor] Tool "${toolName}" failed:` + " " + errMsg + "\n");
+                onProgress?.({ type: "tool_result", phase: "tool_calling", detail: `工具 ${toolName} 执行失败: ${toolError}`, progress: 55, toolName, toolResult: toolError, toolError: true, round: round + 1, thinkingSteps: traceSnapshot(trace) });
+              }
             }
           }
 

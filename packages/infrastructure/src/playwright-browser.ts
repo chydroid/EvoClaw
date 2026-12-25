@@ -79,6 +79,8 @@ export interface PendingDialogInfo {
   appearedAt: number;
   /** 是否因超时被自动 dismiss（未等 agent 响应）。 */
   autoDismissed?: boolean;
+  /** 关闭来源：agent 主动响应或超时看门狗。 */
+  closedBy?: "agent" | "watchdog";
 }
 
 /** Hermes browser.dialog_timeout_s 默认值（300s）：对话框挂起后若 agent 一直不响应，
@@ -103,8 +105,12 @@ export class PlaywrightBrowser {
       dialog: { accept: (promptText?: string) => Promise<void>; dismiss: () => Promise<void> };
       /** 超时自动 dismiss 的定时器。 */
       timer: ReturnType<typeof setTimeout>;
+      /** 所属页：页面关闭/崩溃时需清理该页挂起记录，避免死页阻塞后续对话框判定。 */
+      page: Page;
     }
   >();
+  /** 最近已关闭对话框小环（对齐 Hermes 自动 dismiss 后留痕，便于模型发现看门狗已代为处理）。 */
+  private recentDialogs: PendingDialogInfo[] = [];
   /** page → 持久 CDPSession（browser_cdp 复用，避免每次调用重建连接）。 */
   private cdpSessions = new WeakMap<Page, CDPSession>();
 
@@ -206,7 +212,23 @@ export class PlaywrightBrowser {
    * dismiss（对齐 Hermes dialog_policy=must_respond + dialog_timeout_s 默认 300s），
    * 由 browser_dialog 工具响应。每个新建 page 必须调用（launch/navigate/login/newTab）。
    */
+  private pushRecentDialog(info: PendingDialogInfo): void {
+    this.recentDialogs.push({ ...info });
+    if (this.recentDialogs.length > 20) this.recentDialogs.splice(0, this.recentDialogs.length - 20);
+  }
+
+  private purgeDialogsForPage(page: Page): void {
+    for (const [id, rec] of this.pendingDialogs) {
+      if (rec.page === page) {
+        clearTimeout(rec.timer);
+        this.pendingDialogs.delete(id);
+      }
+    }
+  }
+
   private registerDialogHooks(page: Page): void {
+    page.on("close", () => this.purgeDialogsForPage(page));
+    page.on("crash", () => this.purgeDialogsForPage(page));
     page.on("dialog", (dialog) => {
       const id = `dialog-${randomUUID()}`;
       const info: PendingDialogInfo = {
@@ -218,12 +240,13 @@ export class PlaywrightBrowser {
       const record = {
         info,
         dialog,
+        page,
         timer: setTimeout(() => {
-          // 超时自动 dismiss：页面不被永久阻塞；标记 autoDismissed 供后续查询。
+          // 超时自动 dismiss：页面不被永久阻塞；移入 recentDialogs 留痕而非无痕消失。
           const cur = this.pendingDialogs.get(id);
           if (cur && cur.info === info) {
-            cur.info.autoDismissed = true;
             this.pendingDialogs.delete(id);
+            this.pushRecentDialog({ ...info, autoDismissed: true, closedBy: "watchdog" });
             dialog.dismiss().catch(() => { /* 页面可能已销毁 */ });
           }
         }, this.dialogTimeoutMs),
@@ -234,29 +257,46 @@ export class PlaywrightBrowser {
   }
 
   /**
-   * ★ 2026-12-22 审计修复：SSRF 逐跳校验（重定向跟随）。page.goto 前的
-   * assertSafeUrl 只覆盖首跳——攻击者页面 302 到内网/元数据端点时，
-   * Chromium 自动跟随，此前无任何拦截。route 事件对重定向的**每一跳**
-   * （每个跳转目标都是一次新的导航请求）都会触发，此处对导航请求逐跳
-   * 校验，越界即 abort，导航失败。仅校验导航请求，子资源不受影响。
+   * SSRF 逐跳校验：CDP Fetch 域在 Request 阶段暂停每个网络请求（含 302 每一跳
+   * 与页面子资源），通过 assertSafeUrl 后才 continue，否则 failRequest。
+   * 旧实现 page.route 通配路由在 Playwright 中不会对重定向后续跳触发（已实测），
+   * 且首跳校验管不到后续跳转目标。CDP 不可用时回退 page.route 保底首跳。
    */
   private registerSsrfRedirectGuard(page: Page): void {
-    page.route("**/*", (route: Route) => {
-      const request = route.request();
-      if (!request.isNavigationRequest()) {
-        void route.continue().catch(() => { /* 页面可能已销毁 */ });
-        return;
+    void (async () => {
+      try {
+        const client = await page.context().newCDPSession(page);
+        await client.send("Fetch.enable", {
+          patterns: [{ urlPattern: "*", requestStage: "Request" }],
+        });
+        client.on("Fetch.requestPaused", (event: { requestId: string; request: { url: string } }) => {
+          void (async () => {
+            const url = event.request?.url ?? "";
+            try {
+              if (!/^(?:data|blob|about|devtools):/i.test(url)) {
+                await this.assertSafeUrl(url);
+              }
+              await client.send("Fetch.continueRequest", { requestId: event.requestId });
+            } catch {
+              await client.send("Fetch.failRequest", { requestId: event.requestId, errorReason: "BlockedByClient" }).catch(() => {});
+            }
+          })();
+        });
+        page.on("close", () => { void client.detach().catch(() => {}); });
+      } catch {
+        page.route("**/*", (route: Route) => {
+          void (async () => {
+            try {
+              const reqUrl = route.request().url();
+              if (!/^(?:data|blob|about|devtools):/i.test(reqUrl)) await this.assertSafeUrl(reqUrl);
+              await route.continue();
+            } catch {
+              await route.abort("blockedurl").catch(() => { /* 页面可能已销毁 */ });
+            }
+          })();
+        }).catch(() => { /* 页面可能已销毁 */ });
       }
-      void (async () => {
-        try {
-          await this.assertSafeUrl(request.url());
-          await route.continue();
-        } catch {
-          // 越界重定向：终止该跳，导航以 ERR_ABORTED 失败
-          await route.abort("blockedurl").catch(() => { /* 页面可能已销毁 */ });
-        }
-      })();
-    });
+    })();
   }
 
   /**
@@ -352,6 +392,10 @@ export class PlaywrightBrowser {
     });
 
     const status = response ? response.status() : 0;
+    await this.assertSafeUrl(page.url());
+    if (this.hasPendingDialogOnPage(page)) {
+      return { url: page.url(), title: "(blocked by JS dialog)", status, content: "" };
+    }
     const title = await page.title();
     const content = await page.content();
 
@@ -383,9 +427,28 @@ export class PlaywrightBrowser {
     return await page.content();
   }
 
+  private hasPendingDialogOnPage(page: Page): boolean {
+    for (const rec of this.pendingDialogs.values()) if (rec.page === page) return true;
+    return false;
+  }
+
+  private assertNoDialogBlocking(page: Page, op: string): void {
+    const pending = this.listDialogs().filter((d) => {
+      for (const rec of this.pendingDialogs.values()) if (rec.page === page && rec.info.id === d.id) return true;
+      return false;
+    });
+    if (pending.length > 0) {
+      throw new Error(
+        `Browser operation ${op} is blocked by a pending JavaScript dialog (${pending[0].type}: "${pending[0].message.slice(0, 80)}"). ` +
+        `Handle it first with browser_dialog (action=accept/dismiss).`
+      );
+    }
+  }
+
   async screenshot(options: ScreenshotOptions = {}): Promise<Buffer> {
     const page = this.activePage;
     if (!page) throw new Error("No active page");
+    this.assertNoDialogBlocking(page, "screenshot");
 
     if (options.selector) {
       const el = await page.$(options.selector);
@@ -403,6 +466,7 @@ export class PlaywrightBrowser {
   async evaluateJS<T = unknown>(expression: string): Promise<T> {
     const page = this.activePage;
     if (!page) throw new Error("No active page");
+    this.assertNoDialogBlocking(page, "evaluateJS");
 
     // 安全：阻止任意 JS 执行中可能逃逸浏览器沙箱的危险全局对象/构造器。
     // 虽然页面上下文本身无 Node.js 的 require/process，但保留校验作为纵深防御，
@@ -531,6 +595,7 @@ export class PlaywrightBrowser {
   async extractDom(options?: { maxElements?: number }): Promise<DomExtractResult> {
     const page = this.activePage;
     if (!page) throw new Error("No active page");
+    this.assertNoDialogBlocking(page, "extractDom");
     const maxElements = options?.maxElements ?? 200;
     const result = await page.evaluate(
       (maxN: number) => {
@@ -982,6 +1047,10 @@ export class PlaywrightBrowser {
     const page = this.activePage;
     if (!page) throw new Error("No active page");
     await page.goBack({ waitUntil: "domcontentloaded", timeout: 30000 });
+    await this.assertSafeUrl(page.url());
+    if (this.hasPendingDialogOnPage(page)) {
+      return { url: page.url(), title: "(blocked by JS dialog)" };
+    }
     const url = page.url();
     const title = await page.title();
     const tab = [...this.tabs.values()].find((t) => t.page === page);
@@ -1055,6 +1124,11 @@ export class PlaywrightBrowser {
     return [...this.pendingDialogs.values()].map((r) => ({ ...r.info }));
   }
 
+  /** 最近已关闭（含超时被看门狗自动 dismiss）的对话框记录，新在前。 */
+  listRecentDialogs(): PendingDialogInfo[] {
+    return [...this.recentDialogs].reverse().map((d) => ({ ...d }));
+  }
+
   /** 响应挂起的对话框。dialogId 缺省时取最早挂起的一个；prompt 型 accept 需带 promptText。 */
   async respondToDialog(
     action: "accept" | "dismiss",
@@ -1072,6 +1146,7 @@ export class PlaywrightBrowser {
     try {
       if (action === "accept") await record.dialog.accept(promptText);
       else await record.dialog.dismiss();
+      this.pushRecentDialog({ ...record.info, closedBy: "agent" });
       return { ok: true, dialog: { ...record.info } };
     } catch (err) {
       return { ok: false, error: `Dialog ${action} failed: ${err instanceof Error ? err.message : String(err)}` };
@@ -1084,7 +1159,11 @@ export class PlaywrightBrowser {
   async saveScreenshotToFile(dir: string, filename: string): Promise<{ path: string; size: number }> {
     const buf = await this.screenshot({ fullPage: true, type: "png" });
     await fs.promises.mkdir(dir, { recursive: true });
-    const resolved = path.resolve(dir, filename);
+    const base = path.resolve(dir);
+    const resolved = path.resolve(base, filename);
+    if (path.basename(filename) !== filename || !filename || filename === "." || filename === ".." || !resolved.startsWith(base + path.sep)) {
+      throw new Error(`Invalid screenshot filename (must be a plain filename inside target dir): ${filename}`);
+    }
     const tmp = `${resolved}.${process.pid}.tmp`;
     await fs.promises.writeFile(tmp, buf);
     await fs.promises.rename(tmp, resolved);

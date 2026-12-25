@@ -90,8 +90,19 @@ export function expandAnsiCQuotes(input: string): string {
 
   let out = "";
   let i = 0;
+  let inDouble = false; // ★ R42：双引号内 `$'` 是字面量（hermes ansi_c.py:48-56），不展开
   while (i < input.length) {
-    if (input.startsWith("$'", i)) {
+    if (inDouble && input[i] === "\\" && i + 1 < input.length) {
+      out += input.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (input[i] === '"') {
+      inDouble = !inDouble;
+      out += input[i++];
+      continue;
+    }
+    if (!inDouble && input.startsWith("$'", i)) {
       // 引号正文：反斜杠转义的字符不结束引号。
       let j = i + 2;
       while (j < input.length) {
@@ -135,6 +146,8 @@ export function normalizeCommand(input: string): string {
 
   // 5. 剥离空字符串字面量：r''m → rm, r""m → rm
   cmd = cmd.replace(/''|""/g, "");
+  // 5b. ★ R42：仅空白/空的引号串（掩码产物 `bash -c "   "`）等价于空串，去掉
+  cmd = cmd.replace(/"\s*"/g, "");
 
   return cmd;
 }
@@ -149,9 +162,11 @@ export function normalizeCommand(input: string): string {
  */
 const _CMDPOS =
   "(?:^|[;&|\\n`]|\\$\\()\\s*" + // 起始位置
+  "(?!sudo[ \\t]+(?:(?:-n|--non-interactive)[ \\t]+)*(?:-n*l[ln]*|--list)(?=[ \\t]))" + // `sudo -l reboot` 只列权限，不执行 reboot
   "(?:sudo\\s+(?:-[^\\s]+\\s+)*)?" + // 可选 sudo + flags
   "(?:env\\s+(?:\\w+=\\S*\\s+)*)?" + // 可选 env VAR=VAL
   "(?:(?:exec|nohup|setsid|time)\\s+)*" + // 可选包装命令
+  "(?:\\S*/)?" + // ★ R42：程序路径拼写（/sbin/reboot、./rm、/usr/bin/shutdown）仍是同一动词
   "\\s*";
 
 export interface HardlinePattern {
@@ -202,21 +217,34 @@ const _RM_TAIL = String.raw`(?:\s|$|[)\`;|&"'><])`;
  */
 export const HARDLINE_PATTERNS: HardlinePattern[] = [
   // rm 递归删除根文件系统或受保护根目录
-  // 注意：alternation 必须包含 /\*（匹配 /*），不能只匹配 / 和 *
-  // 否则 rm -rf /* 会因 / 后跟 * 不匹配 \s|$ 而漏检
+  // ★ R42（hermes patterns.py:158-200 对齐）：
+  //   - 根路径塌缩拼写：`//`、`/.`、`/./`、`/..` 都塌缩为 `/`；
+  //   - `\$\{?HOME\}?` 同时认 `$HOME` 与 `${HOME}`；引号包裹的 `"/"`、`"$HOME"`、`"~"` 仍是真实目标；
+  //   - 选项被引号包裹（`rm "-rf" /`）——`[-"']*` 前缀对齐 hermes unquoted_word_variant；
+  //   - 引号包裹的路径若后面紧跟子路径（`"$HOME"/build`）是子目录，不匹配（tail 不含 `/`）。
   {
-    pattern: new RegExp(String.raw`\brm\s+(-[^\s]*\s+)*(\/|\/\*|\/ \*|"\/"|'\/'|"\$HOME"|'\$HOME'|"~"|'~')${_RM_TAIL}`, "i"),
+    pattern: new RegExp(
+      String.raw`\brm\s+([-"']*[^\s]+\s+)*` +
+        String.raw`(?:\/(?:(?:\.\.?)?\/)*(?:\.\.?)?\**|\/ \*|` +
+        String.raw`["']\/(?:(?:\.\.?)?\/)*(?:\.\.?)?\**["'])${_RM_TAIL}`,
+      "i"
+    ),
     reason: "recursive delete of root filesystem",
   },
   {
     pattern: new RegExp(
-      String.raw`\brm\s+(-[^\s]*\s+)*["']?(?:\/(?:home|root|etc|usr|var|bin|sbin|boot|lib)(?:\/\*)?)\/?["']?${_RM_TAIL}`,
+      String.raw`\brm\s+([-"']*[^\s]+\s+)*["']?(?:\/(?:home|root|etc|usr|var|bin|sbin|boot|lib)(?:\/\*)?)\/?["']?${_RM_TAIL}`,
       "i"
     ),
     reason: "recursive delete of system directory",
   },
   {
-    pattern: new RegExp(String.raw`\brm\s+(-[^\s]*\s+)*(~|\$HOME|"\$HOME"|'~')(\/?|\/\*)?${_RM_TAIL}`, "i"),
+    // ★ R42：只拦家目录本身（`~`、`$HOME`、`${HOME}`、`~/`、`~/*`）。家目录**子目录**
+    // （`rm -rf ~/Downloads`）与 hermes 一致属可审批层，不再三档硬拒（hermes patterns.py:200）。
+    pattern: new RegExp(
+      String.raw`\brm\s+([-"']*[^\s]+\s+)*["']?(?:~|\$\{?HOME\}?)["']?(?:\/?|\/\*)?${_RM_TAIL}`,
+      "i"
+    ),
     reason: "recursive delete of home directory",
   },
   // 文件系统格式化
@@ -810,7 +838,68 @@ function* _iterShellCommandStarts(command: string): Generator<number> {
  * 只对「整词引号包裹、内容不含空白与 shell 操作符」的片段去引号，
  * 所以 `echo "rm -rf / is bad"`（含空格）仍是数据。 */
 function _dequoteQuotedWords(command: string): string {
-  return command.replace(/(["'])((?:\/|~|\$HOME|[A-Za-z]:)[^"'\s;&|<>`)]*)\1/g, (_m, _q: string, body: string) => body);
+  return command.replace(
+    /(["'])((?:\/|~|\$\{?[A-Za-z_]\w*\}?|-[A-Za-z][A-Za-z-]*|[A-Za-z]:)[^"'\s;&|<>`)]*)\1/g,
+    (_m, _q: string, body: string) => body
+  );
+}
+
+/**
+ * 只把**未引用**的命令分隔符改写为换行并屏蔽引号正文（除 shell -c 载荷单独抽离外）：
+ * 让 `_CMDPOS`（认行首）不消费引号/heredoc/注释里的 `;`/换行锚点。
+ * 对齐 hermes `_mark_command_starts` + `_mask_quoted_newlines`（patterns.py:1610, wrappers.py:351）。
+ */
+export function maskQuotedSeparatorsAndNewlines(command: string): string {
+  const src = command.replace(/<<['"](\w+)['"][\r\n]([\s\S]*?)[\r\n]\1/g, " <<HEREDOC>");
+  const chars = src.split("");
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < chars.length; i++) {
+    const c = chars[i];
+    if (inSingle) {
+      if (c === "'") { inSingle = false; chars[i] = "'"; } else if (c !== "\n") chars[i] = " ";
+      continue;
+    }
+    if (inDouble) {
+      if (c === '"') { inDouble = false; chars[i] = '"'; continue; }
+      if (c === "\\" && i + 1 < chars.length) { chars[i] = " "; chars[i + 1] = " "; i++; continue; }
+      if (c !== "\n") chars[i] = " ";
+      continue;
+    }
+    if (c === "'") { inSingle = true; chars[i] = " "; continue; }
+    if (c === '"') { inDouble = true; chars[i] = " "; continue; }
+    if (c === "#" && (i === 0 || /\s/.test(src[i - 1]))) {
+      while (i < chars.length && chars[i] !== "\n") chars[i++] = " ";
+      continue;
+    }
+    if (c === ";" || c === "&" || c === "|") chars[i] = "\n";
+  }
+  return chars.join("");
+}
+
+/** 命令位置 brace 展开变体（`bash -c "{rm,-rf,/}"` → `bash -c "rm -rf /"`；仅展开元素无空白的简单 brace）。 */
+export function expandBraceWords(command: string): string[] {
+  const out = new Set<string>();
+  const re = /\{([^{},]{1,60},[^{}]*)\}/g;
+  const cur = [command];
+  let budget = 32;
+  while (cur.length > 0 && budget-- > 0) {
+    const s = cur.shift()!;
+    for (const m of s.matchAll(re)) {
+      const parts = m[1].split(",");
+      if (parts.some((p) => /[\s;&|<>`$]/.test(p))) continue;
+      // bash 对被重解析的命令词做 brace 展开：`{rm,-rf,/}` → 三个词 `rm -rf /`
+      const joined = s.slice(0, m.index) + parts.join(" ") + s.slice(m.index! + m[0].length);
+      if (!out.has(joined)) { out.add(joined); cur.push(joined); }
+      for (const part of parts) {
+        const next = s.slice(0, m.index) + part + s.slice(m.index! + m[0].length);
+        if (!out.has(next)) { out.add(next); cur.push(next); }
+        if (out.size >= 32) break;
+      }
+      break;
+    }
+  }
+  return [...out];
 }
 
 /**
@@ -857,6 +946,16 @@ export function hardlineFloorVariants(command: string): string[] {
     }
     if (next.length === 0) break;
     frontier = next;
+  }
+
+  // 5. ★ R42：对载体/包装剥离后的变体再做「引号分隔符/换行掩码」——
+  // 保留真引号让引号载体（sh -c "reboot"）载荷可见，而引号内 `;`/`\n` 不再充当命令锚点。
+  // 注：原始 `original` 直接调用方传入的 normalizedForFloor 已是掩码后文本。
+  const extra = [...out].map(maskQuotedSeparatorsAndNewlines);
+  for (const v of extra) add(v);
+  // 6. 简单 brace 展开变体（`{rm,-rf,/}` → `rm -rf /`）——仅对载体抽离后的命令词投影跑。
+  for (const b of expandBraceWords(command)) {
+    add(maskQuotedSeparatorsAndNewlines(b));
   }
 
   return out;
@@ -932,61 +1031,56 @@ export function parseRmInvocations(command: string): RmInvocation[] {
 }
 
 function parseRmOptionsFrom(command: string, start: number): { flags: RmOptionFlags; target?: string; targets: string[] } {
+  // ★ R42：shell 去引号后执行——`rm "-rf" /` 的选项 token 带外层引号，
+  // 判选项时用剥引号的副本；目标列表保留原 token（向后兼容既有测试），由目标判定侧 normalize。
+  const stripQ = (t: string): string => {
+    const m = /^(["'])(.*)\1$/.exec(t);
+    return m ? m[2] : t;
+  };
   const flags: RmOptionFlags = { recursive: false, force: false };
   let i = start;
   const targets: string[] = [];
-  // ★ 2026-12-22 审计修复：GNU 选项终止符 `--` 后全是操作数，不再解析选项。
-  //   此前 `--` 落入"未识别长选项→目标起点"分支，后续 `-rf` 被当选项簇，
-  //   `rm -- -rf file`（只删名为 `-rf` 的文件）被误判为递归强制删除。
   let optionsEnded = false;
   while (i < command.length) {
     const ws = /^\s+/.exec(command.slice(i));
     if (ws) {
       i += ws[0].length;
-      if (/\n/.test(ws[0])) break; // 换行界定一次调用
+      if (/\n/.test(ws[0])) break;
       if (i >= command.length) break;
     }
-    const rest = command.slice(i);
-    if (/^[;|&]/.test(rest)) break; // 命令分隔符 → 本次调用结束
+    const rawTok = /^[^\s;|&]+/.exec(command.slice(i))?.[0] ?? "";
+    if (!rawTok) break;
+    const tok = stripQ(rawTok);
+    if (/^[;|&]/.test(tok)) break;
     if (optionsEnded) {
-      // `--` 之后：只记录目标，不再解析选项
-      const tm = /^[^\s;|&]+/.exec(rest);
-      if (!tm) break;
-      targets.push(tm[0]);
-      i += tm[0].length;
+      targets.push(rawTok);
+      i += rawTok.length;
       continue;
     }
-    if (rest[0] === "-" && rest[1] === "-") {
-      // 独立 `--`：选项终止符
-      if (rest === "--" || /^--(\s|$)/.test(rest)) {
-        i += 2;
-        optionsEnded = true;
-        continue;
-      }
-      const lm = RM_LONG_OPT_RE.exec(rest);
+    if (tok === "--") {
+      i += rawTok.length;
+      optionsEnded = true;
+      continue;
+    }
+    if (tok.startsWith("--")) {
+      const lm = /^--(recursive|force)/i.exec(tok);
       if (lm) {
         if (/^--recursive/i.test(lm[0])) flags.recursive = true;
         else flags.force = true;
-        i += lm[0].length;
+        i += rawTok.length;
         continue;
       }
-      // 未识别长选项 → 视为目标起点
-    } else if (rest[0] === "-" && rest[1] && /[a-zA-Z]/.test(rest[1])) {
-      const sm = /^-[a-zA-Z]+/.exec(rest);
-      if (sm) {
-        for (const c of sm[0].slice(1)) {
-          if (c === "r" || c === "R") flags.recursive = true;
-          else if (c === "f") flags.force = true;
-        }
-        i += sm[0].length;
-        continue;
+    } else if (/^-[a-zA-Z]/.test(tok)) {
+      const sm = /^-[a-zA-Z]+/.exec(tok)!;
+      for (const c of sm[0].slice(1)) {
+        if (c === "r" || c === "R") flags.recursive = true;
+        else if (c === "f") flags.force = true;
       }
+      i += rawTok.length;
+      continue;
     }
-    // 操作数 / 未识别选项形态：记录目标后继续扫描（选项可在操作数后）
-    const tm = /^[^\s;|&]+/.exec(rest);
-    if (!tm) break;
-    targets.push(tm[0]);
-    i += tm[0].length;
+    targets.push(rawTok);
+    i += rawTok.length;
   }
   return { flags, target: targets[0], targets };
 }
@@ -1136,13 +1230,41 @@ export function checkHardline(command: string): HardlineCheckResult {
  * 只有原文里才看得见 shell 真正会执行的字符串。各投影变体仍各自走一遍
  * 混淆剥离（ANSI/null/NFKC/反斜杠/空字面量）再匹配。
  */
+function stripQuotedHeredocForFloor(text: string): string {
+  return text.replace(/<<['"](\w+)['"][\r\n]([\s\S]*?)[\r\n]\1/g, " <<HEREDOC>");
+}
+
+function carrierPayloadTexts(text: string): string[] {
+  const out = new Set<string>();
+  let frontier = [text];
+  for (let depth = 0; depth < _MAX_CARRIER_DEPTH && frontier.length; depth++) {
+    const next: string[] = [];
+    for (const src of frontier) {
+      for (const p of _carrierPayloads(src)) {
+        if (!out.has(p)) { out.add(p); next.push(p); }
+      }
+    }
+    frontier = next;
+  }
+  return [...out];
+}
+
 export function checkHardlineCore(command: string, original: string): HardlineCheckResult {
   const normalized = normalizeCommand(command).toLowerCase();
+  const originalMasked = normalizeCommand(maskQuotedSeparatorsAndNewlines(stripQuotedHeredocForFloor(original))).toLowerCase();
 
-  // 原文先全量匹配（非锚定 + 锚定规则都在原文上成立）
+  // 掩码文本全量匹配（非锚定 + 锚定规则都在已掩码 shell 可见面上判定）。
   for (const entry of HARDLINE_PATTERNS) {
     if (entry.pattern.test(normalized)) {
       return { blocked: true, reason: entry.reason, normalizedCommand: normalized };
+    }
+  }
+  // 若调用方直接以原文调 checkHardlineCore（original === 原文）——如 checkHardline(original)——
+  // 用引号分隔符掩码后的 originalMasked 匹配非锚定规则，避免 `echo "rm -rf /"` 误判硬线；
+  // 同时保留对原文 `sh -c "rm -rf /"` 的可见性：载体载荷变体（已去引号）在下方锚定与非锚定一起匹配。
+  for (const entry of HARDLINE_PATTERNS) {
+    if (entry.pattern.test(originalMasked)) {
+      return { blocked: true, reason: entry.reason, normalizedCommand: originalMasked };
     }
   }
 
@@ -1151,13 +1273,30 @@ export function checkHardlineCore(command: string, original: string): HardlineCh
   // 落回 `_CMDPOS` 锚点。投影是命令位置的检测投影（hermes 同款定位），
   // 不是安全边界；非锚定规则不参与变体匹配（它们在任何前缀后都会命中，
   // 只对变体跑锚定规则避免把散文误投影成命中）。
-  const anchored = HARDLINE_PATTERNS.filter((p) => p.anchored);
-  for (const variant of hardlineFloorVariants(original)) {
+  // 载体载荷必须从**原文**抽取（去引号后才能看见 `bash -c "{rm,-rf,/}"` 的载荷），
+  // 引号掩码只用于整条命令的判定面。
+  const carrierTexts = carrierPayloadTexts(original);
+  for (const variant of hardlineFloorVariants(originalMasked)) {
     const variantNormalized = normalizeCommand(variant).toLowerCase();
     if (variantNormalized === normalized) continue; // 原文已在上面全量匹配过
-    for (const entry of anchored) {
+    for (const entry of HARDLINE_PATTERNS) {
       if (entry.pattern.test(variantNormalized)) {
         return { blocked: true, reason: entry.reason, normalizedCommand: variantNormalized };
+      }
+    }
+  }
+  // 载体载荷（sh -c "…"、eval …）本身就是被执行的命令文本：去引号后可匹配全部硬线规则，
+  // 但散文里的引号句子不是载体，不会被误放进来。
+  const carrierVariants: string[] = [...carrierTexts];
+  for (const payload of carrierTexts) {
+    // brace 展开（`bash -c "{rm,-rf,/}"` → `rm -rf /`）作用在已抽离的载体命令词上
+    carrierVariants.push(...expandBraceWords(payload));
+  }
+  for (const payload of carrierVariants) {
+    const v = normalizeCommand(maskQuotedSeparatorsAndNewlines(payload)).toLowerCase();
+    for (const entry of HARDLINE_PATTERNS) {
+      if (entry.pattern.test(v)) {
+        return { blocked: true, reason: entry.reason, normalizedCommand: v };
       }
     }
   }

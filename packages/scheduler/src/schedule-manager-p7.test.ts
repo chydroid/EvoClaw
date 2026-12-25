@@ -6,6 +6,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { spawn, type ChildProcess } from "child_process";
 import { ServiceRegistry, EventBus } from "@evoclaw/core";
 import { ScheduleManager, type ScheduledTask } from "./schedule-manager";
 import type { SchedulerExecutionStore, SchedulerExecutionRecord, SchedulerExecutionStats } from "./execution-log-store";
@@ -104,8 +105,33 @@ describe("ScheduleManager P7（pendingSlot/配额/恢复）", () => {
   });
 
   it("owner 存活且窗口新鲜时不恢复（不抢占）", async () => {
+    // ★ R42：owner 必须是**另一个真实存活**的进程——旧夹具用 process.pid 兼作「活 owner」
+    //   和「死 owner」，而 process.pid 恰是 PID 复用场景（见下一条），不能代表外部存活 owner。
+    const live: ChildProcess = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+    try {
+      writeTask({
+        id: "live-1",
+        pendingSlot: { scheduledAt: iso(-10_000), stampedAt: iso(-1_000), owner: live.pid! },
+      });
+
+      const m = await makeManager();
+      const handler = vi.fn(async () => {});
+      m.registerHandler("custom", handler);
+      m.start();
+
+      await new Promise((r) => setTimeout(r, 150));
+      expect(handler).not.toHaveBeenCalled();
+      expect(readTasks()[0].pendingSlot).toMatchObject({ owner: live.pid, stampedAt: expect.any(String) });
+    } finally {
+      live.kill("SIGKILL");
+    }
+  });
+
+  it("★ R42（PID 复用）：戳记 owner === 本进程 pid 且窗口新鲜 → 仍恢复一次", async () => {
+    // 容器重启后新进程常复用旧 PID（PID 1/低号段）；loadTasks 阶段 runningTasks 必为空，
+    // 这种戳属于上一个进程的孤儿，不是「本进程正在跑」。
     writeTask({
-      id: "live-1",
+      id: "reused-1",
       pendingSlot: { scheduledAt: iso(-10_000), stampedAt: iso(-1_000), owner: process.pid },
     });
 
@@ -114,12 +140,10 @@ describe("ScheduleManager P7（pendingSlot/配额/恢复）", () => {
     m.registerHandler("custom", handler);
     m.start();
 
-    await new Promise((r) => setTimeout(r, 150));
-    expect(handler).not.toHaveBeenCalled();
-    expect(readTasks()[0].pendingSlot).toMatchObject({ owner: process.pid, stampedAt: expect.any(String) });
+    await vi.waitFor(() => expect(handler).toHaveBeenCalledTimes(1));
   });
 
-  it("owner 存活但超过 TTL 时恢复一次", async () => {
+  it("owner 不存活且超过 TTL 时恢复一次", async () => {
     writeTask({
       id: "stale-1",
       pendingSlot: { scheduledAt: iso(-600_000), stampedAt: iso(-400_000), owner: process.pid },

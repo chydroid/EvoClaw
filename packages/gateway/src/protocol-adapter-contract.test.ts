@@ -145,6 +145,19 @@ describe("drainChatInput — 消息边界回投契约（R27 D1）", () => {
     expect(drain.withSession).toBeUndefined();
   });
 
+  it("★ R42 peek/ack：drain 不出队，chat 成功后的 ack 才出队", () => {
+    let queue = [{ id: "sub-1", goal: "调研", status: "completed", summary: "结论X" }];
+    const engine = {
+      peekPendingResults: () => queue.slice(),
+      ackPendingResults: () => { const t = queue; queue = []; return t; },
+    };
+    const drain = drainChatInput(makeRegistry(engine), "s-peek", "原消息");
+    expect(drain.input).toContain("结论X");
+    expect(queue.length).toBe(1); // chat 之前未出队
+    drain.ackPendingResults();
+    expect(queue.length).toBe(0);
+  });
+
   it("withSession 被 bind 到引擎实例（ALS 键位落到真实会话）", () => {
     let sawSession = "";
     const engine = {

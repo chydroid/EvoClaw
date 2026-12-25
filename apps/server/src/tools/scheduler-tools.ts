@@ -1,5 +1,5 @@
 import type { AgentModelExecutor, DLQEntry, DLQRetryHandler } from "@evoclaw/agent";
-import { DLQBatchRetry as DLQClass } from "@evoclaw/agent";
+import { DLQBatchRetry as DLQClass, getDurableTaskRunner } from "@evoclaw/agent";
 import { getWorkspaceDir, type EventBus, type ServiceRegistry } from "@evoclaw/core";
 import type { EmailClient } from "@evoclaw/email";
 import type { ParsedEmail } from "@evoclaw/email";
@@ -24,7 +24,8 @@ import {
 } from "./cron-agent-verdict";
 import { runMonitorSource } from "./cron-monitor-source";
 import { isSchedulerCommandBlocked } from "./scheduler-shell-safety";
-import { isExecTimeout, describeExecFailure, type ExecFailureLike } from "./exec-outcome";
+import { runScriptWithTreeKill } from "./scheduler-script-runner";
+import { armCronInactivityWatchdog, cronInactivityFailureMessage, resolveCronInactivitySeconds } from "./scheduler-inactivity";
 
 /**
  * 只在引号外剥掉 `data/workspace/` 前缀（WS-DUP）。
@@ -157,8 +158,44 @@ export function registerSchedulerTools(
   //   只 publish 事件、全仓无消费者，「定时跑一个 prompt/开发任务」类意图落不了地。
   //   起一个独立 agent 会话执行（session 名带任务 id+时间戳，天然「新建会话」），
   //   结果截断落台账 + publish（用户可经 /api/sessions、durable 端点追溯）。
+  /**
+   * durable 交接后的终态等待（hermes `_wait_for_external_cron_worker_body`：worker 在
+   * 自己提交终态行之后退出，waiter 等的是**台账终态**而非进程退出）。
+   *
+   * - paused → 后台续跑中（DurableTaskRunner 会自行续跑），继续等。
+   * - completed → 成功，带上最终回复。
+   * - failed / cancelled → 失败（cancelled 不是成功，cron 台账不能记绿）。
+   * - 台账里查不到（id 不匹配）→ 1 秒宽限后再查一次，仍查不到按失败处理（fail-closed）。
+   * - 上限 = 不活跃上限 × 12（hermes claim TTL 同比例余量），超时按失败处理。
+   */
+  const awaitDurableTaskOutcome = async (durableTaskId: string): Promise<{ failed: boolean; reply?: string; error?: string }> => {
+    const runner = getDurableTaskRunner();
+    const deadline = Date.now() + Math.max(resolveCronInactivitySeconds(undefined), 60) * 12 * 1000;
+    let missingSince: number | undefined;
+    while (Date.now() < deadline) {
+      const dt = runner.get(durableTaskId);
+      if (!dt) {
+        missingSince ??= Date.now();
+        if (Date.now() - missingSince > 1000) {
+          return { failed: true, error: `durable task ${durableTaskId} not found in durable ledger (handoff without record)` };
+        }
+      } else if (dt.status === "completed") {
+        return { failed: false, reply: String(dt.finalReply ?? "") };
+      } else if (dt.status === "failed") {
+        return { failed: true, error: `background continuation failed: ${dt.error ?? "unknown error"}` };
+      } else if (dt.status === "cancelled") {
+        return { failed: true, error: "background continuation was cancelled before completion" };
+      }
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 1000);
+        t.unref?.();
+      });
+    }
+    return { failed: true, error: `background continuation did not reach a terminal state within the ledger wait (task ${durableTaskId})` };
+  };
+
   const runPromptTask = async (task: ScheduledTask): Promise<unknown> => {
-    const config = task.handlerConfig as { prompt?: string; model?: string; provider?: string; noAgent?: boolean };
+    const config = task.handlerConfig as { prompt?: string; model?: string; provider?: string; noAgent?: boolean; inactivitySeconds?: number };
     const prompt = typeof config.prompt === "string" ? config.prompt.trim() : "";
     if (!prompt || config.noAgent === true) {
       // 无 prompt / noAgent：维持旧事件行为（存量任务零变化）
@@ -207,6 +244,19 @@ export function registerSchedulerTools(
     }
 
     let result: { reply: string; durableTaskId?: string; toolCallsAttempted?: number; toolCallsRefused?: number; toolCallsRefusedNames?: string[] };
+    // ★ R42（hermes cron/scheduler_liveness.py）：不活跃看门狗。旧实现 chat() 无时间
+    //   上界——provider 流式调用无声卡死时这次 run 永久在飞，后续 tick 全部跳过该任务。
+    //   onProgress 续命；静默超过 inactivitySeconds（任务级 > EVOCLAW_CRON_TIMEOUT >
+    //   600s；0 = 不限）→ abortSession 硬中断 + [CRON_FAILURE] 终局失败。
+    const inactivityLimit = resolveCronInactivitySeconds(config.inactivitySeconds);
+    const inactivity = armCronInactivityWatchdog({
+      taskName: task.name,
+      limitSeconds: inactivityLimit,
+      onTrip: () => {
+        const execWithAbort = executor as unknown as { abortSession?: (sid: string) => boolean };
+        execWithAbort.abortSession?.(runSessionId);
+      },
+    });
     try {
       // R19C：注入 cron 判定指令（递归门禁/失败标记/静默 token，字节稳定不破坏缓存）
       // R20A：monitor 变化/首跑时 context block 前置（与用户 prompt 分界，hermes
@@ -218,14 +268,28 @@ export function registerSchedulerTools(
         sessionId: runSessionId,
         agentId: "default",
         channel: "scheduler",
-      });
+      }, () => { inactivity.touch(); });
     } catch (err) {
+      if (inactivity.tripped()) {
+        // 看门狗已中断：如实报不活跃超时（hermes raise_inactivity_timeout 同文案语义），
+        // 不把中断噪音当根因。
+        publish("scheduler.agent_prompt_result", { taskId: task.id, sessionId: runSessionId, failed: true, inactivityTimeout: inactivityLimit });
+        throw new Error(cronInactivityFailureMessage(task.name, inactivityLimit));
+      }
       // 失败必须抛出——ScheduleManager 的 retry/失败台账/failed 事件才能记账
       publish("scheduler.agent_prompt_result", {
         taskId: task.id, sessionId: runSessionId,
         error: err instanceof Error ? err.message : String(err),
       });
       throw err;
+    } finally {
+      inactivity.disarm();
+    }
+    if (inactivity.tripped()) {
+      // abort 不保证 reject（部分 provider 不响应 abort，chat 会「正常」返回），
+      // 此时结果不可信 → 同样判终局失败。
+      publish("scheduler.agent_prompt_result", { taskId: task.id, sessionId: runSessionId, failed: true, inactivityTimeout: inactivityLimit });
+      throw new Error(cronInactivityFailureMessage(task.name, inactivityLimit));
     }
     const reply = String(result.reply ?? "").slice(0, 2000);
     // R19C：[CRON_FAILURE] 判定——agent 明示失败时不得走成功路径（假成功会
@@ -266,8 +330,21 @@ export function registerSchedulerTools(
       throw new Error(`[CRON_FAILURE] ${emptyEvidence}`);
     }
     if (result.durableTaskId) {
+      // ★ R42（hermes `_wait_for_external_cron_worker_body`）：durable 交接不等于运行
+      //   成功。旧实现把 durableTaskId 原样返回 → ScheduleManager 记 success:true，
+      //   而后台任务可能随后 failed（或自述未完成），cron 台账却已绿；tick 也在后台
+      //   任务还在跑时就结束，下一个 tick 可与它并发。hermes 的契约是「后台执行，
+      //   前台等台账终态再返回」——这里按 durable 台账轮询到终态，再如实回报。
+      const durableReply = await awaitDurableTaskOutcome(result.durableTaskId);
+      if (durableReply.failed) {
+        publish("scheduler.agent_prompt_result", {
+          taskId: task.id, sessionId: runSessionId, durableTaskId: result.durableTaskId, failed: true,
+          evidence: durableReply.error,
+        });
+        throw new Error(`[CRON_FAILURE] ${durableReply.error}`);
+      }
       // 后台续跑：会话转入 durable runner，终态经 /api/durable-tasks 可查
-      return { durableTaskId: result.durableTaskId };
+      return { durableTaskId: result.durableTaskId, reply: durableReply.reply };
     }
     // R19C：silent 透传到 task_completed 事件（学习闭环据此跳过静默 tick）。
     // 只在判定为真时带标记——正常回复保持旧返回形态（零字段漂移）。
@@ -304,8 +381,6 @@ export function registerSchedulerTools(
       });
       throw new Error("Command blocked by safety filter: matched dangerous pattern");
     }
-    const { execFile } = await import("child_process");
-    const shell = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
     // 安全：cwd 默认为 workspace 目录且必须校验 cwd 在 workspace 内，防止路径逃逸
     // 与 shell_exec（shell-media-tools）对齐：通过 @evoclaw/core/workspace-path 单点
     // 解析 —— EvoClaw_WORKSPACE env / POST /api/workspace runtime override 优先
@@ -321,9 +396,12 @@ export function registerSchedulerTools(
     // 均为 NaN，NaN 原样传给 execFile 的 timeout 同步抛 ERR_OUT_OF_RANGE，
     // 钳制承诺的 [1s,5min] 对非数字/NaN 值完全不生效。先校验有限正数，
     // 非法值回落 60000（与 delayMs/repeatCount 校验口径一致）。
+    // ★ R42（hermes cron/scheduler_script.py `_get_script_timeout`）：上限从 5 分钟
+    //   放宽到 1 小时——真实定时任务（备份、构建、数据同步）经常超过 5 分钟，旧上限
+    //   把它们一律腰斩成「超时失败」。下限/默认值不变。
     const timeoutRaw = Number(config.timeout);
     const timeout = Number.isFinite(timeoutRaw) && timeoutRaw > 0
-      ? Math.min(Math.max(timeoutRaw, 1000), 300000) // 1s~5min
+      ? Math.min(Math.max(timeoutRaw, 1000), 3_600_000) // 1s~1h
       : 60000;
     // SCHED-WSDUP 修复（2026-10-17 eval10-t06）：shell handler 的 cwd 是
     // data/workspace 本身，但任务命令常写成 "date +%s > data/workspace/x"
@@ -345,31 +423,15 @@ export function registerSchedulerTools(
       }
     }
     try {
-      const { stdout, stderr, timedOut, failed, error } = await new Promise<{ stdout: string; stderr: string; timedOut: boolean; failed: boolean; error?: string }>((resolve) => {
-        execFile(shell, [process.platform === "win32" ? "/c" : "-c", command], { cwd, timeout, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
-          // 超时时 Node 仍会回传已收集的 stdout/stderr，不丢弃。
-          // ★ 2026-12-19 审计：判超时**只能**看 `timedOut===true || killed===true`。
-          //   Node 24 实测：真超时 → timedOut=undefined, killed=true, signal=SIGTERM；
-          //   命令自杀 SIGTERM → timedOut=undefined, killed=false, signal=SIGTERM。
-          //   `signal==="SIGTERM"` 两种场景全中，无法区分——旧判据把后者误报成超时
-          //   （shell_timeout 事件 +「timed out after 60000ms」误导）。
-          //   外部 .kill() 与超时都置 killed=true（Node 字段限制，不可再细分）；
-          //   判据单点真相见 exec-outcome.ts。
-          const execErr = err as ExecFailureLike | null;
-          const isTimeout = isExecTimeout(execErr);
-          if (err && !isTimeout) {
-            resolve({
-              stdout: String(stdout),
-              stderr: describeExecFailure(stderr, execErr),
-              timedOut: false,
-              failed: true,
-              error: execErr?.message ?? "Shell command failed",
-            });
-          } else {
-            resolve({ stdout: String(stdout), stderr: String(stderr), timedOut: isTimeout, failed: false });
-          }
-        });
-      });
+      // ★ R42（hermes `_terminate_cron_script_tree`）：改为 detached spawn + 进程树击杀。
+      //   旧 execFile 超时只杀顶层 sh，孙进程（后台 `&`、node 子进程、setsid 逃逸者）
+      //   全部遗留成孤儿，每次超时累加一批 → 后续 tick 锁竞争再失败。
+      const outcome = await runScriptWithTreeKill(command, { cwd, timeoutMs: timeout });
+      const stdout = outcome.stdout;
+      const stderr = outcome.stderr;
+      const timedOut = outcome.timedOut;
+      const failed = !timedOut && !outcome.exitedZero;
+      const error = outcome.error;
       publish(timedOut ? "scheduler.shell_timeout" : failed ? "scheduler.shell_error" : "scheduler.shell_completed", {
         taskId: task.id, stdout: stdout.slice(0, 4096), stderr: stderr.slice(0, 1024), timedOut,
         ...(failed ? { error: error ?? "Shell command failed" } : {}),
@@ -501,11 +563,13 @@ export function registerSchedulerTools(
     if (monitorScript && isSchedulerCommandBlocked(monitorScript)) {
       return { success: false, error: "monitorScript blocked by safety filter: matched dangerous pattern" };
     }
+    const timezone = typeof params.timezone === "string" && params.timezone.trim() ? params.timezone.trim() : undefined;
     try {
       const task = sched.createTask({
         name,
         ...(effectiveRunAt ? { runAt: effectiveRunAt } : { cronExpression }),
         description, handlerType, handlerConfig,
+        ...(timezone !== undefined ? { timezone } : {}),
         ...(catchUp !== undefined ? { catchUp } : {}),
         ...(graceMinutes !== undefined ? { graceMinutes } : {}),
         // R25（对标 hermes repeat）：周期任务最大调度运行次数，到点自动停用；缺省 = 不限
@@ -584,6 +648,9 @@ export function registerSchedulerTools(
     if (params.graceMinutes !== undefined && params.graceMinutes !== "") {
       const n = Number(params.graceMinutes);
       if (Number.isFinite(n)) updates.graceMinutes = n;
+    }
+    if (typeof params.timezone === "string" && params.timezone.trim()) {
+      updates.timezone = params.timezone.trim();
     }
     if (params.handlerConfig) {
       try {
@@ -683,8 +750,34 @@ export function registerSchedulerTools(
       if (!dlqHandler) {
         return { success: false, error: "DLQ retry handler not configured on server" };
       }
-      const entries = Array.isArray(params.entries) ? (params.entries as DLQEntry[]) : [];
-      if (entries.length === 0) return { success: false, error: "entries array is required" };
+      // R42：真实死信以队列落盘记录为准，不接受模型捏造的 payload/failedAt（字段名也不匹配真实 DLQ）。
+      // entries 未提供或传空时默认取当前未重投队列（可用 entryIds 或 entries:[{id}] 指定子集）。
+      const dlq = registry.resolveService("deadLetterQueue") as { get(id: string): { id: string; error?: string; retryCount?: number; channel?: string } | null; getUnreplayed(): Array<{ id: string; error?: string; retryCount?: number; channel?: string }> } | null;
+      if (!dlq) return { success: false, error: "DeadLetterQueue service not available" };
+      const realRecords: Array<{ id: string; error?: string; retryCount?: number; channel?: string }> = [];
+      const reqEntries = Array.isArray(params.entries) ? params.entries as Array<Record<string, unknown>> : [];
+      if (reqEntries.length > 0) {
+        for (const req of reqEntries) {
+          const rec = dlq.get(String(req.id ?? ""));
+          if (rec) realRecords.push(rec);
+        }
+      } else if (Array.isArray(params.entryIds)) {
+        for (const id of params.entryIds as unknown[]) {
+          const rec = dlq.get(String(id));
+          if (rec) realRecords.push(rec);
+        }
+      } else {
+        realRecords.push(...dlq.getUnreplayed().slice(0, 100));
+      }
+      if (realRecords.length === 0) return { success: false, error: "No matching dead letters found in queue (all may already be replayed)" };
+      const entries = realRecords.map((r) => ({
+        id: r.id,
+        topic: r.channel ?? "unknown",
+        payload: undefined,
+        originalError: r.error,
+        failedAt: 0,
+        retryCount: r.retryCount ?? 0,
+      })) as unknown as DLQEntry[];
       const dlqRetry = new DLQClass(dlqHandler, {
         maxConcurrency: (() => {
           if (!params.maxConcurrency) return undefined;
@@ -720,7 +813,7 @@ export function registerSchedulerTools(
         "cancel（取消指定任务当前在飞的一次执行，协作式：不杀进程、不动排程/nextRun；无在飞执行时幂等 no-op）； " +
         "history（查看执行历史，可按 taskId 过滤，limit 默认 20）； " +
         "recall_runs（召回指定 job 的最近 N 次运行结果，用于运行间学习继承经验）； " +
-        "retry_dlq（死信队列批量重试：并发上限、指数退避、失败隔离，返回统计）。",
+        "retry_dlq（死信队列真实重投：默认从死信队列读取全部未重投项并实际发送，可用 entries:[{id}] 指定子集；仅实发成功计入 recovered）。",
       parameters: {
         action: {
           type: "string",
@@ -750,6 +843,11 @@ export function registerSchedulerTools(
           description: "★ 一次性任务触发时刻（create / update 用）：ISO 时间戳。带 Z/±HH:MM 为绝对时刻（如 2026-12-04T12:00:00Z）；无偏移墙上钟按任务时区读（create 未给 timezone 时回落 EVOCLAW_TIMEZONE / Asia-Shanghai）。到点触发一次后自动停用。给了 runAt/delayMs 即无需 cronExpression。",
           required: false,
         },
+        timezone: {
+          type: "string",
+          description: "IANA 时区名（create / update 用，如 Asia/Shanghai、America/New_York）：周期 cron 按此时区触发，naive runAt 墙上钟也按此时区解释。非法时区会被拒绝。缺省回落 EVOCLAW_TIMEZONE / Asia/Shanghai。",
+          required: false,
+        },
         description: { type: "string", description: "Task description（create 用）", required: false },
         handlerType: { type: "string", description: "Handler type: email_check, report_generate, browser_action, system_cleanup, custom, shell, agent_prompt. shell={\"command\":...}; agent_prompt={\"prompt\":\"自然语言指令\"} 到点起独立 agent 会话执行（新建会话+跑任务的正路）（create 用）", required: false },
         handlerConfig: { type: "string", description: "JSON config for handler（create / update 用）", required: false },
@@ -769,7 +867,7 @@ export function registerSchedulerTools(
           required: false,
         },
         limit: { type: "number", description: "Max results (default 20)（history 用）", required: false },
-        entries: { type: "array", description: "Array of DLQ entries to retry（retry_dlq 用）", required: false },
+        entries: { type: "array", description: "可选：要重投的死信 id 列表 [{id}]（retry_dlq 用；缺省重投队列中全部未重投死信）", required: false },
         maxConcurrency: { type: "number", description: "Max concurrent retries (default: 10)（retry_dlq 用）", required: false },
         maxRetries: { type: "number", description: "Max retries per entry (default: 3)（retry_dlq 用）", required: false },
         failFast: { type: "boolean", description: "Stop on first failure (default: false)（retry_dlq 用）", required: false },

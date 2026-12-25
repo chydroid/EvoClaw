@@ -20,12 +20,17 @@ function procEvent(p: Partial<PendingProcessEvent> & { sessionId: string; type: 
   return p as PendingProcessEvent;
 }
 
+/** R42：drainPendingResults 返回 { input, ackPendingResults }——只取回投文本。 */
+function drainText(deps: Parameters<typeof drainPendingResults>[0], sid: string, input: string): string {
+  return drainPendingResults(deps, sid, input).input;
+}
+
 describe("drainPendingResults", () => {
   it("无待回投内容时原样返回 input（缓存安全）", () => {
     const input = "用户原始消息";
-    const out = drainPendingResults({}, "s1", input);
+    const out = drainText({}, "s1", input);
     expect(out).toBe(input);
-    const out2 = drainPendingResults(
+    const out2 = drainText(
       {
         delegateEngine: { takePendingResults: () => [] } as DelegateResultsDrainer,
         takeProcessEvents: () => [],
@@ -37,7 +42,7 @@ describe("drainPendingResults", () => {
   });
 
   it("completion 与 watch_match 都回投（A1）", () => {
-    const out = drainPendingResults(
+    const out = drainText(
       {
         takeProcessEvents: () => [
           procEvent({ sessionId: "s1", type: "watch_match", match: "READY", output: "matched", command: "npm run dev" }),
@@ -56,7 +61,7 @@ describe("drainPendingResults", () => {
   });
 
   it("子代理结果块 + 进程块同时存在：进程在前，子代理在后", () => {
-    const out = drainPendingResults(
+    const out = drainText(
       {
         delegateEngine: {
           takePendingResults: () => [{ id: "sub-1", goal: "调研", status: "completed", summary: "结论X" }],
@@ -76,12 +81,12 @@ describe("drainPendingResults", () => {
   });
 
   it("delegateEngine 取走方法缺失（结构化服务引用）时降级跳过", () => {
-    const out = drainPendingResults({ delegateEngine: {} as DelegateResultsDrainer }, "s1", "plain");
+    const out = drainText({ delegateEngine: {} as DelegateResultsDrainer }, "s1", "plain");
     expect(out).toBe("plain");
   });
 
   it("exitCode 缺失显示 unknown；command 摘要入头行", () => {
-    const out = drainPendingResults(
+    const out = drainText(
       {
         takeProcessEvents: () => [
           procEvent({ sessionId: "s9", type: "completion", output: "o1", command: "node build.js" }),
@@ -104,5 +109,92 @@ describe("formatDelegateResults / formatProcessCompletions", () => {
     ]);
     expect(out).toContain("错误: 超时");
     expect(out.startsWith("【后台子代理结果】")).toBe(true);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ★ R42（peek/ack 两段式）：回投结果只在 chat 成功后出队。
+// 旧 take 语义在 chat 之前就把子代理结果/进程事件取走——chat 抛错即永久丢失。
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("drainPendingResults — peek/ack（R42）", () => {
+  it("peek 模式：drain 只查看不出队；ack 之后才出队", () => {
+    let queue = [
+      { id: "sub-1", goal: "调研", status: "completed", summary: "结论X" },
+    ];
+    let processQueue = [procEvent({ sessionId: "s1", type: "completion", exitCode: 0, output: "done" })];
+    const acks: string[] = [];
+    const deps = {
+      delegateEngine: {
+        peekPendingResults: () => queue.slice(),
+        ackPendingResults: () => {
+          acks.push("delegate");
+          const taken = queue;
+          queue = [];
+          return taken;
+        },
+      },
+      peekProcessEvents: () => processQueue.slice(),
+      ackProcessEvents: () => {
+        acks.push("process");
+        processQueue = [];
+      },
+    };
+
+    const drain = drainPendingResults(deps, "s1", "hi");
+    expect(drain.input).toContain("结论X");
+    expect(drain.input).toContain("done");
+    // chat 之前：队列未动
+    expect(queue.length).toBe(1);
+    expect(processQueue.length).toBe(1);
+    expect(acks).toEqual([]);
+
+    drain.ackPendingResults();
+    expect(acks).toEqual(["delegate", "process"]);
+    expect(queue.length).toBe(0);
+    expect(processQueue.length).toBe(0);
+  });
+
+  it("peek 模式但 chat 失败（未 ack）：下条消息仍能重投同一结果", () => {
+    const queue = [{ id: "sub-9", goal: "g", status: "completed", summary: "重投结论" }];
+    const deps = {
+      delegateEngine: {
+        peekPendingResults: () => queue.slice(),
+        ackPendingResults: () => [],
+      },
+    };
+    const first = drainPendingResults(deps, "s1", "m1"); // chat 抛错 → 不 ack
+    expect(first.input).toContain("重投结论");
+    const second = drainPendingResults(deps, "s1", "m2");
+    expect(second.input).toContain("重投结论");
+    expect(second.input.endsWith("m2")).toBe(true);
+  });
+
+  it("兼容旧 take 语义：只提供 take* 时 ack 为 no-op，input 不变", () => {
+    const out = drainPendingResults(
+      {
+        delegateEngine: {
+          takePendingResults: () => [{ id: "sub-1", goal: "g", status: "completed", summary: "S" }],
+        } as DelegateResultsDrainer,
+      },
+      "s1",
+      "x",
+    );
+    expect(out.input).toContain("S");
+    expect(() => out.ackPendingResults()).not.toThrow();
+  });
+
+  it("无待回投内容时 ack 也是 no-op（不得误出队后续新到结果）", () => {
+    let ackCalled = false;
+    const out = drainPendingResults(
+      {
+        delegateEngine: { peekPendingResults: () => [], ackPendingResults: () => { ackCalled = true; return []; } },
+      },
+      "s1",
+      "plain",
+    );
+    expect(out.input).toBe("plain");
+    out.ackPendingResults();
+    expect(ackCalled).toBe(false);
   });
 });

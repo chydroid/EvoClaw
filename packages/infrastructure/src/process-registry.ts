@@ -669,6 +669,19 @@ export class ProcessRegistry {
   }
 
   /**
+   * ★ R42：查看（不出队）指定会话的完成通知——与 takeNotificationsForSession
+   * 过滤条件逐字一致。消息边界回投改为「peek → chat → ack」：chat 失败时
+   * 事件仍在队列，下条消息重投；旧 take 语义下 chat 抛错即永久丢失。
+   */
+  peekNotificationsForSession(sessionKey: string): WatchEvent[] {
+    if (!sessionKey) return [];
+    return this.completionQueue.filter((event) => {
+      const session = this.running.get(event.sessionId) ?? this.finished.get(event.sessionId);
+      return session?.sessionKey === sessionKey;
+    });
+  }
+
+  /**
    * 按网关会话 key 取走完成通知（其余会话的通知保留）。
    * 背景进程登记时写入 sessionKey；服务器在消息边界按会话回投。
    */

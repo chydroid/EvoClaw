@@ -142,7 +142,7 @@ export class ChannelManager {
   private approvedPeers = new Map<ChannelType, Set<string>>();
   private blocklistedPeers = new Map<ChannelType, Set<string>>();
   private eventBus: EventBus | null = null;
-  private sendFailureHandler: ((channel: ChannelType, target: string, text: string, error: string) => void) | null = null;
+  private sendFailureHandler: ((channel: ChannelType, target: string, text: string, error: string, options?: { blockedByPolicy?: boolean }) => void) | null = null;
   // ── R11 P0 死码接线 ──
   /** 入站分发去重（channel+messageId 键；成功才记账，失败允许重投）。 */
   private dedupeStore: DispatchDedupeStore | null = null;
@@ -281,8 +281,12 @@ export class ChannelManager {
     this.dedupeStore = null;
   }
 
-  /** Set a callback for when message delivery fails (for DLQ integration) */
-  onSendFailure(handler: (channel: ChannelType, target: string, text: string, error: string) => void): void {
+  /**
+   * Set a callback for when message delivery fails (for DLQ integration).
+   * ★ R42：blockedByPolicy=true 表示 message_sending 插件钩子**主动拦截**——不是投递
+   * 故障，重投只会被再次拦截（hermes 投递终态 `suppressed` 与 `failed` 分开记）。
+   */
+  onSendFailure(handler: (channel: ChannelType, target: string, text: string, error: string, options?: { blockedByPolicy?: boolean }) => void): void {
     this.sendFailureHandler = handler;
   }
 
@@ -527,7 +531,7 @@ export class ChannelManager {
     // blocked → 取消发送；text 改写 → 用 sanitize 后的内容发送。
     const sendingHook = await this.dispatchMessageSending(channel, target, text);
     if (sendingHook.blocked) {
-      this.sendFailureHandler?.(channel, target, text, `message_sending hook blocked: ${sendingHook.reason}`);
+      this.sendFailureHandler?.(channel, target, text, `message_sending hook blocked: ${sendingHook.reason}`, { blockedByPolicy: true });
       process.stdout.write(`[ChannelManager] message_sending hook blocked send to ${channel}/${target}: ${sendingHook.reason}\n`);
       return { success: false, error: `Blocked by message_sending hook: ${sendingHook.reason}`, channel };
     }

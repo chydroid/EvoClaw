@@ -22,6 +22,20 @@ import {
   MIN_GRACE_MS,
   MAX_GRACE_MS,
 } from "./missed-window";
+import type { SchedulerExecutionStore, SchedulerExecutionRecord, SchedulerExecutionStats } from "./execution-log-store";
+
+/** 台账测试桩：只记录 status 行（免 SQLite 依赖）。 */
+class FakeExecStore {
+  rows: Array<{ taskId: string; status: "completed" | "failed" | "missed"; error?: string }> = [];
+  init(): void {}
+  recordExecution(opts: { taskId: string; status: "completed" | "failed" | "missed"; error?: string }): boolean {
+    this.rows.push({ taskId: opts.taskId, status: opts.status, error: opts.error });
+    return true;
+  }
+  query(): SchedulerExecutionRecord[] { return []; }
+  stats(): SchedulerExecutionStats { return { total: 0, completed: 0, failed: 0, missed: 0, failureRate: 0 }; }
+  prune(): number { return 0; }
+}
 
 const iso = (offsetMs = 0): string => new Date(Date.now() + offsetMs).toISOString();
 
@@ -131,10 +145,11 @@ describe("③ 停机错过账本（ScheduleManager.start）", () => {
     fs.writeFileSync(tasksFile(), JSON.stringify([base], null, 2));
   };
 
-  const makeManager = async (): Promise<ScheduleManager> => {
+  const makeManager = async (execStore?: FakeExecStore): Promise<ScheduleManager> => {
     manager = new ScheduleManager(registry, eventBus, {
       dataDir: tmpDir,
       failureNudgeThreshold: 0,
+      ...(execStore ? { executionStore: execStore as unknown as SchedulerExecutionStore } : {}),
     });
     await manager.initialize();
     return manager;
@@ -209,21 +224,24 @@ describe("③ 停机错过账本（ScheduleManager.start）", () => {
     await m.stop();
   });
 
-  it("宽限窗口内（正常 tick 容差）：不记账不补跑", async () => {
-    // nextRun 只落后 1 分钟（< 120s 下限），视为正常 tick 未跑，不触发 ③ 处置
+  it("★ R42 宽限内迟到：补跑一次、不记 missed（hermes fast_forward elapsed<=grace → 继续派发）", async () => {
+    // 锚点 = 上一分钟整分槽（elapsed < 120s 宽限下限）。旧实现「宽限内 continue」
+    // 把它静默清零——node-cron 只匹配当秒，被事件循环阻塞吞掉的 tick 永久丢失。
+    const minuteAgo = Math.floor(Date.now() / 60_000) * 60_000 - 60_000;
     writeTask({
       id: "within-grace",
-      cronExpression: "*/30 * * * *",
-      nextRun: new Date(Date.now() - 60_000),
+      cronExpression: "* * * * *",
+      nextRun: new Date(minuteAgo),
       catchUp: true,
     });
-    const m = await makeManager();
+    const execStore = new FakeExecStore();
+    const m = await makeManager(execStore);
     const handler = vi.fn(async () => {});
     m.registerHandler("custom", handler);
     m.start();
-    await new Promise((r) => setTimeout(r, 150));
-    // 宽限窗口内 + 无 pendingSlot → 不补跑
-    expect(handler).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(handler).toHaveBeenCalledTimes(1));
+    // 补跑不是「错过」：missed 台账必须为空
+    expect(execStore.rows.filter((r) => r.status === "missed")).toHaveLength(0);
     await m.stop();
   });
 
@@ -277,7 +295,10 @@ describe("③ 阶梯重试（unreachable_retry）", () => {
           {
             id: "retry-1",
             name: "flaky",
-            cronExpression: "* * * * *",
+            // ★ R42：用「下一次自然槽位远在阶梯首步（5min）之后」的表达式——hermes
+            //   unreachable_retry：自然下一槽 ≤ 重试时刻时不另挂阶梯（那次自然运行本身就是
+            //   重试）。旧夹具用 * * * * *（1 分钟后自然重跑）在新语义下正确地不 arm。
+            cronExpression: "0 9 * * *",
             description: "",
             handlerType: "custom",
             handlerConfig: {},
@@ -307,10 +328,10 @@ describe("③ 阶梯重试（unreachable_retry）", () => {
     const armed = readTasks()[0].unreachableRetry;
     expect(armed).toBeDefined();
     expect(armed!.attemptsLeft).toBeGreaterThan(0);
-    expect(armed!.exprFingerprint).toBe(exprFingerprint("* * * * *"));
+    expect(armed!.exprFingerprint).toBe(exprFingerprint("0 9 * * *"));
 
     // 改 cron 表达式 → 指纹变化 → 下次 start() 阶梯失效清除
-    m.updateTask("retry-1", { cronExpression: "*/2 * * * *" });
+    m.updateTask("retry-1", { cronExpression: "30 9 * * *" });
     m.start(); // 触发 scheduleUnreachableRetries 的指纹检查
     const invalidated = readTasks()[0].unreachableRetry;
     expect(invalidated).toBeUndefined();

@@ -37,6 +37,7 @@ import {
   isRecursiveRm,
   normalizeCommand,
   parseRmInvocations,
+  expandBraceWords,
 } from "./command-guard";
 
 export type ShellRiskLevel = "safe" | "caution" | "critical" | "blocked";
@@ -68,6 +69,51 @@ export interface ShellRiskAssessment {
  */
 const INJECTION_RULES: Array<{ id: string; re: RegExp; reason: string }> = [];
 
+/** ★ R42：命令位置锚点（行首/分隔符后/子 shell）+ 可选程序路径 + 可选包装命令。 */
+const CMD_POS = String.raw`(?:^|[;&|\n\x60]|\$\()\s*(?:(?:sudo|env|exec|nohup|setsid|time|nice|command|stdbuf)\s+(?:-\S+\s+)*(?:\w+=\S*\s+)*)*\S*/?`;
+const POWER_STATE_RE = new RegExp(CMD_POS + String.raw`(?:shutdown|reboot|halt|poweroff|Stop-Computer)(?![\w.-])`, "i");
+/** netcat 执行族：`nc -e`/`ncat --exec`/`netcat -c`（跳过 `-u`/`-v` 等前置短选项）。 */
+const NC_EXEC_RE = new RegExp(String.raw`(?:^|[;&|\n\x60])\s*(?:\S*/)?(?:nc|ncat|netcat)(?:\.\w+)?\s+(?:-(?!e|c)[a-zA-Z]+\s+)*(?:-e|--exec|-c)\s`, "i");
+/** find -delete / -exec rm。 */
+const FIND_DELETE_RE = /\bfind\b[^\n]*\s-(?:delete|exec\s+(?:\S*\/)?rm)\b/i;
+/** git push 强制语法：`--force`/`--force-with-lease`、`-f` 短簇（`-qf`）、`+refspec`。 */
+const GIT_FORCE_PUSH_RE = new RegExp(
+  String.raw`\bgit\s+(?:-C\s+\S+\s+|-c\s+\S+\s+)*push\b[^\n]*(?:--force(?:-with-lease)?\b|(?:^|\s)-[a-zA-Z]*f[a-zA-Z]*\b|\s\+[^\s]+)`,
+  "i"
+);
+/** 选项/带值选项感知的 sudo `-S`/`--stdin`/`sudoedit -S` 检测（hermes sudo_stdin.py 最小集）。 */
+function hasSudoStdin(command: string): boolean {
+  for (const m of command.matchAll(/(?:^|[;&|\n\x60])\s*(sudo(?:edit)?)\b([^\n;&|]*)/gi)) {
+    const prog = m[1].toLowerCase();
+    const args = m[2].trim();
+    if (!args) continue;
+    const tokens = args.split(/\s+/);
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (t === "--") break;
+      if (t.startsWith("--")) {
+        if (t === "--stdin") return true;
+        if (t.startsWith("--") && /^--(?:user|group|host|prompt|close-from|chdir|role|type)=/.test(t)) continue;
+        if (/^--(?:user|group|host|prompt|close-from|chdir|role|type)$/.test(t)) { i++; continue; }
+        continue;
+      }
+      if (!t.startsWith("-")) break; // 到达命令词
+      // 短选项簇：`-ES`、`-uS`；带值选项 `-u/-g/-h/-p/-C/-R/-T/-r/-t/-U`
+      const body = t.slice(1);
+      for (let j = 0; j < body.length; j++) {
+        const c = body[j];
+        if ("S".includes(c)) return true;
+        if ("ughpCRTrtU".includes(c)) {
+          if (j === body.length - 1) i++; // 值在下一 token
+          break;
+        }
+      }
+    }
+    void prog;
+  }
+  return false;
+}
+
 /**
  * rm 删除目标判定（★ 2026-12-21 审计修复 G2：选项解析复用 command-guard 的
  * parseRmInvocations 单点真相，短/长选项等价；旧正则只认短选项簇，
@@ -89,10 +135,13 @@ function hasRmDeleteTarget(command: string, kind: "/" | "home" | "system"): bool
     for (const raw of inv.targets) {
       const bare = normalizeRmTarget(raw);
       if (kind === "/") {
-        if (bare === "/" || bare === "/*") return true;
+        // ★ R42：根路径塌缩拼写（`//`、`/.`、`/./`、`/..`）也是根；家目录本体归 rm_rf_home。
+        if (bare === "/" || isCollapsedRoot(bare)) return true;
       } else if (kind === "system") {
         if (PROTECTED_SYSTEM_DIRS.test(bare)) return true;
-      } else if (bare === "~" || bare === "$HOME" || bare.startsWith("~/") || bare.startsWith("$HOME/")) {
+      } else if (bare === "~" || bare === "$HOME" || bare === "~/" || bare === "$HOME/" || bare === "~/*" || bare === "$HOME/*") {
+        // ★ R42：只认家目录**本体**及其 `/*` 形态（hermes patterns.py:200 `(?:~|\$\{?HOME\}?)(?:/?|/\*)?`）；
+        //   `rm -rf ~/Downloads` 是子目录，属可审批层。
         return true;
       }
     }
@@ -104,6 +153,24 @@ function hasRmDeleteTarget(command: string, kind: "/" | "home" | "system"): bool
 function normalizeRmTarget(raw: string): string {
   const bare = raw.replace(/^["']|["']$/g, "");
   return bare.replace(/^\$\{HOME\}/, "$HOME");
+}
+
+/** 塌缩后恰为 `/` 的拼写（`//`、`/.`、`/./`、`/..`、`/tmp/..`、`/*`、`/**`）。 */
+function isCollapsedRoot(bare: string): boolean {
+  // 只对绝对路径判定；相对路径（`build`、`dist`）不是根。
+  if (!bare.startsWith("/")) return false;
+  const m = /^\/+(?:\*+)?$/.test(bare);
+  if (m) return true;
+  const trimmed = bare.replace(/\*+$/, "");
+  const segs = trimmed.split("/").slice(1);
+  if (segs.length === 0) return true;
+  const parts: string[] = [];
+  for (const seg of segs) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") { if (parts.length > 0) parts.pop(); else return true; continue; }
+    parts.push(seg);
+  }
+  return parts.length === 0;
 }
 
 /**
@@ -133,7 +200,9 @@ const CRITICAL_RULES: Array<{ id: string; re: RegExp | ((command: string) => boo
   { id: "rm_rf_no_preserve", re: /--no-preserve-root/, reason: "使用 --no-preserve-root 删除受保护目录" },
   { id: "powershell_recursive_delete", re: /\b(Remove-Item|rd)\b[^\n]*-[rR][^\n]*-[fF]/, reason: "PowerShell 递归强制删除" },
   // ── 关机 / 重启 / 进程与服务强杀 ──
-  { id: "power_state", re: /\b(shutdown|reboot|halt|poweroff)\b|\bStop-Computer\b/i, reason: "关机或重启系统" },
+  // ★ R42：命令位置锚定 + 程序路径拼写（/sbin/reboot）+ 排除文件名后缀（reboot.txt），
+  //   对齐 hermes `_POWER_CMDPOS` + `(?!-|\.(?!exe\b))`；`sudo -l reboot` 只列权限不执行。
+  { id: "power_state", re: POWER_STATE_RE, reason: "关机或重启系统" },
   { id: "kill_service", re: /\b(Stop-Process|Stop-Service|taskkill|killall|pkill)\b/i, reason: "强杀进程或服务" },
   // ── 权限体系与注册表 ──
   { id: "chmod_root", re: /\bchmod\s+(777|-R\s+777)\s+\//i, reason: "修改根目录权限位" },
@@ -141,7 +210,17 @@ const CRITICAL_RULES: Array<{ id: string; re: RegExp | ((command: string) => boo
   { id: "registry_delete", re: /\breg\s+delete\b|\bregedit\b/i, reason: "删除注册表项" },
   { id: "execution_policy", re: /\bSet-ExecutionPolicy\b|\bInvoke-Expression\b|\biex\b/i, reason: "修改执行策略或动态执行代码" },
   // ── 远程脚本直接执行 ──
-  { id: "remote_pipe_exec", re: /\b(curl|wget|iwr|Invoke-WebRequest)\b[^\n]*[|;&]\s*(sudo\s+)?(sh|bash|zsh|python|powershell|cmd|iex)\b/i, reason: "下载并直接执行远程脚本" },
+  // ★ R42：只认管道（`curl … | sh`）。`curl url -o page.html; bash local.sh` 是下载+执行无关脚本，
+  //   此前 `;`/`&` 也算「下载即执行」造成假审批。
+  { id: "remote_pipe_exec", re: /\b(curl|wget|iwr|Invoke-WebRequest)\b[^\n]*\|\s*(sudo\s+)?(sh|bash|zsh|python3?|powershell|cmd|iex)\b/i, reason: "下载并直接执行远程脚本" },
+  // ── ★ R42：hermes DANGEROUS 提示层的高危族（此前完全 safe/allow，normal 档零提示）──
+  { id: "reverse_shell", re: /\/dev\/(?:tcp|udp)\/[\w.\-]+\/\d+/i, reason: "反向 shell（/dev/tcp 或 /dev/udp）" },
+  { id: "netcat_exec", re: NC_EXEC_RE, reason: "netcat 执行命令（nc -e / -c，反弹 shell）" },
+  { id: "decode_pipe_shell", re: /\b(?:base64|base32|xxd|openssl\s+(?:base64|enc))\b[^\n]*?(?:-d|--decode|dec)\b[^\n]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|python3?)\b/i, reason: "解码后管道进 shell" },
+  { id: "imds_access", re: /\b169\.254\.169\.254\b|\b100\.100\.100\.200\b|\bmetadata\.google\.internal\b/i, reason: "访问云元数据端点（实例凭据外泄）" },
+  { id: "find_delete", re: FIND_DELETE_RE, reason: "find -delete 批量删除" },
+  // ── ★ R42：强制推送改写远端历史，normal 档需审批（此前被 git_destructive 顺序遮蔽，零提示）──
+  { id: "git_force_push", re: GIT_FORCE_PUSH_RE, reason: "强制推送（改写远端历史）" },
   // ── 资源耗尽 ──
   { id: "fork_bomb", re: /:\(\)\s*\{.*\|.*&.*\}\s*;\s*:|fork\s*bomb/i, reason: "fork 炸弹（耗尽系统资源）" },
 ];
@@ -155,7 +234,6 @@ const CAUTION_RULES: Array<{ id: string; re: RegExp | ((command: string) => bool
   { id: "recursive_delete_relative", re: (cmd) => isRecursiveRm(cmd) || isForceRm(cmd), reason: "递归删除（相对路径）" },
   { id: "package_install", re: /\b(npm|pnpm|yarn|pip|pip3|gem|composer)\s+(install|add|i)\b/i, reason: "安装依赖包" },
   { id: "git_destructive", re: /\bgit\s+(push|reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--\s)/i, reason: "Git 破坏性或远程操作" },
-  { id: "git_force_push", re: /\bgit\s+push\b[^\n]*(--force|-f)\b/i, reason: "强制推送" },
   { id: "permission_change", re: /\bchmod\b|\bchown\b|\bicacls\b/i, reason: "修改权限" },
   { id: "process_signal", re: /\bkill\s+-\d|\bkillall\b|\btaskkill\b/i, reason: "发送信号终止进程" },
 ];
@@ -290,8 +368,10 @@ function maskQuotedData(command: string): string {
  * 引号内的载荷交给另一个 shell **执行**的命令（sh -c / eval / source …）。
  * 这种引号不是数据边界，掩码会把真正的命令藏起来，因此整条命令按原文检测。
  */
+// ★ R42：只在命令词位置识别 shell 载体。旧裸正则匹配任意位置的 `eval`/`source` 词，
+// `echo "source code; reboot"` 因散文里出现 `source` 就放弃整条引号掩码 → 误硬拦。
 const SHELL_CARRIER_RE =
-  /\b(?:eval|source)\b|\b(?:sh|bash|zsh|ksh|dash)\b[^\n]*?\s-[A-Za-z]*c\b/;
+  /(?:^|[;&|\n\x60]|\$\()\s*(?:(?:eval|source)\b|\S*(?:sh|bash|zsh|ksh|dash)(?:\.exe)?\b[^\n]*?\s-[A-Za-z]*c\b)/i;
 
 /**
  * 去掉「纯路径参数」外层的引号：`rm -rf "/home"` → `rm -rf /home`。
@@ -302,7 +382,7 @@ const SHELL_CARRIER_RE =
  */
 function unquotePathWords(command: string): string {
   return command.replace(
-    /(["'])((?:~|\$HOME|\$[A-Za-z_][A-Za-z0-9_]*|\/|[A-Za-z]:)[^"'\s]*)\1/g,
+    /(["'])((?:~|\$\{?[A-Za-z_]\w*\}?|\/|[A-Za-z]:)[^"'\s]*)\1/g,
     (_m, _q: string, body: string) => body
   );
 }
@@ -351,6 +431,12 @@ function shellExecutedHeredocBodies(command: string): string {
 /** 供规则匹配的「shell 实际执行内容」：ANSI-C 解码 + 去路径引号 + 引号数据掩码 + 引号 heredoc 正文剥离。 */
 export function shellVisibleText(command: string): string {
   const decoded = expandAnsiCQuotes(command);
+  const expanded = expandBraceWords(decoded);
+  if (expanded.length > 0) {
+    // ★ R42：命令词 brace 展开（`{rm,-rf,/}`）是真实执行的命令，拼进检测面供硬线与 rm 目标判定。
+    const extra = expanded.map((v) => maskQuotedData(unquotePathWords(stripQuotedHeredocBodies(v)))).join("\n");
+    return stripGitGlobalOptions(`${maskQuotedData(unquotePathWords(stripQuotedHeredocBodies(decoded)))}\n${extra}`);
+  }
   const heredocStripped = stripQuotedHeredocBodies(decoded);
   if (SHELL_CARRIER_RE.test(heredocStripped)) return stripGitGlobalOptions(heredocStripped);
   return stripGitGlobalOptions(maskQuotedData(unquotePathWords(heredocStripped)));
@@ -385,11 +471,14 @@ export function assessShellCommand(command: string): ShellRiskAssessment {
   const hardline = checkHardlineCore(normalizedForFloor, cmdForFloor);
   // dangerous 地板额外扫原始命令：SQL DROP / `sudo -S` 常出现在 -c 的引号载荷里，
   // 对 shell 是数据、对被调用的解释器却是代码（hermes approval_floors 同样读原文）。
-  const dangerousFloorRaw = checkDangerousHardline(normalizeCommand(cmdForFloor));
+  // ★ R42：dangerous 地板在**引号掩码后**的可见文本上匹配（`echo "sudo -S"` 是数据）；
+  //   `sudo -S` 改由选项感知解析器判定（`sudo -ES id`、`sudo --stdin id`、`sudoedit -S` 不漏）。
+  const dangerousFloorRaw = checkDangerousHardline(normalizedForFloor);
+  const sudoStdin = hasSudoStdin(normalizedForFloor);
   // SQL 解释器 -c 载荷：对 shell 是引号数据，对 SQL 引擎是代码（仅命中真实解释器调用）。
   const sqlInline = /(?:\b(?:psql|mysql|sqlcmd)\b[^\n]*\s-[ce]\s+|\bsqlite3\s+\S+\s+)["']?[^"'\n]*\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b/i.test(cmd);
-  const dangerousFloor = dangerousFloorRaw.needsApproval || sqlInline
-    ? { needsApproval: true, reason: sqlInline ? "SQL DROP/TRUNCATE via interpreter -c" : dangerousFloorRaw.reason }
+  const dangerousFloor = dangerousFloorRaw.needsApproval || sqlInline || sudoStdin
+    ? { needsApproval: true, reason: sudoStdin ? "sudo -S/--stdin (stdin 密码注入)" : sqlInline ? "SQL DROP/TRUNCATE via interpreter -c" : dangerousFloorRaw.reason }
     : dangerousFloorRaw;
   const hardlineReason = hardline.blocked ? hardline.reason : undefined;
   const floor = hardlineReason ? { hardlineReason } : {};
@@ -411,7 +500,9 @@ export function assessShellCommand(command: string): ShellRiskAssessment {
   // 2b. dangerous 地板只升 critical 走审批，绝不写进 hardlineReason——
   //     hardline 语义是「任何档位 block、不可审批」（security-level.ts）。
   if (dangerousFloor.needsApproval) {
-    return { level: "critical", reason: `高危命令：${dangerousFloor.reason}` };
+    // ★ R42：必须保留硬线字段——此前丢弃 hardlineReason 把 `kill -1; sudo -S id` 之类
+    //   从「不可审批硬拦」降级为可审批/放行（hermes gate 先检 hardline 且绝不被 dangerous 覆盖）。
+    return { level: "critical", reason: `高危命令：${dangerousFloor.reason}`, rule: "dangerous_floor", ...floor };
   }
 
   // 3. 有副作用但可恢复 → 放行并标记（归一化后匹配）

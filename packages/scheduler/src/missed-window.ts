@@ -98,17 +98,29 @@ export interface MissedCountResult {
  * 非宿主时区时 missed 窗口计数会整段漂移。Intl 分解出目标时区的年月日时分
  * 再匹配；无效时区回退宿主本地（与 node-cron 校验路径一致）。
  */
-function zonedWallClock(date: Date, timezone?: string): Date {
-  if (!timezone) return date;
-  let parts: Intl.DateTimeFormatPart[];
+const ZONED_DTF_CACHE = new Map<string, Intl.DateTimeFormat | null>();
+function zonedDtf(timezone: string): Intl.DateTimeFormat | null {
+  if (ZONED_DTF_CACHE.has(timezone)) return ZONED_DTF_CACHE.get(timezone)!;
+  let dtf: Intl.DateTimeFormat | null = null;
   try {
-    parts = new Intl.DateTimeFormat("en-US", {
+    dtf = new Intl.DateTimeFormat("en-US", {
       timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
       hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-    }).formatToParts(date);
+    });
   } catch {
-    return date;
+    dtf = null; // 无效时区名：回退宿主本地（与 node-cron 校验路径一致）
   }
+  ZONED_DTF_CACHE.set(timezone, dtf);
+  return dtf;
+}
+
+function zonedWallClock(date: Date, timezone?: string): Date {
+  if (!timezone) return date;
+  const fmt = zonedDtf(timezone);
+  if (!fmt) return date;
+  // ★ R42：复用 Intl 实例——nextOccurrenceMs 逐年逐分钟游走，旧写法每分钟
+  //   重建一个 DateTimeFormat（构造成本远高于 formatToParts 本身）。
+  const parts = fmt.formatToParts(date);
   const value = (type: Intl.DateTimeFormatPartTypes) =>
     Number(parts.find((p) => p.type === type)?.value ?? 0);
   // 本地时间构造器生成「墙上钟投影」——CronExpression.matches 读本地 getters，
@@ -179,4 +191,37 @@ export function exprFingerprint(expr: string): string {
     h = Math.imul(h, 0x01000193) >>> 0;
   }
   return h.toString(16);
+}
+
+/**
+ * ★ R42：expr 在 fromMs **之后**的第一个发生时刻（绝对毫秒）。
+ *
+ * 存在的原因：schedule-manager.calculateNextRun 旧实现依赖
+ * `cron.schedule(...).nextDate()`，而 node-cron 3.0.3 的 ScheduledTask
+ * **没有 nextDate**（@types/node-cron 声明了它——类型撒谎）；调用抛 TypeError
+ * 被 catch 吞成 undefined → 所有周期任务的 nextRun 从未被写入，reconcile
+ * （`!task.nextRun` 直接跳过）、missed 账本、catchUp、Web UI「下次执行」自上线起全灭。
+ * 这里改用本仓自带 cron-scheduler 解析器（与 countMissedSlots 同形态，逐分钟游走 +
+ * 时区墙上钟投影），封顶 1 年。表达式无效或一年内无匹配 → null。
+ */
+export function nextOccurrenceMs(
+  expression: string,
+  fromMs: number,
+  timezone?: string,
+): number | null {
+  let parser: CronExpression;
+  try {
+    parser = CronExpression.parse(expression);
+  } catch {
+    return null;
+  }
+  const MAX_STEPS = 366 * 24 * 60; // 1 年的分钟槽位
+  const candidate = new Date(fromMs);
+  candidate.setSeconds(0, 0);
+  candidate.setMinutes(candidate.getMinutes() + 1); // 严格晚于 fromMs
+  for (let i = 0; i < MAX_STEPS; i++) {
+    if (parser.matches(zonedWallClock(candidate, timezone))) return candidate.getTime();
+    candidate.setMinutes(candidate.getMinutes() + 1);
+  }
+  return null;
 }

@@ -42,7 +42,11 @@ export interface BrowserCompletionToolDeps {
 
 export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps): void {
   const { executor, registry } = deps;
-  let pwBrowser = deps.playwrightBrowser;
+  // ★ R42：与 browser-tools.ts 同口径——每次调用从注册表取活实例，
+  // 否则 browser_launch 换浏览器后这些工具仍指向已 shutdown 的旧实例。
+  let pwBrowserFallback = deps.playwrightBrowser;
+  const liveBrowser = (): PlaywrightBrowser =>
+    registry.resolveService<PlaywrightBrowser>("playwrightBrowser") ?? pwBrowserFallback;
 
   // ── 共享辅助 ───────────────────────────────────────────────────────────────
 
@@ -108,7 +112,7 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
     },
     async () => {
       try {
-        const { url, title } = await pwBrowser.goBack();
+        const { url, title } = await liveBrowser().goBack();
         const ssrf = await validateUrlSsrf(url);
         if (!ssrf.ok) return { success: false, error: ssrf.error, url };
         return { success: true, url, title };
@@ -135,7 +139,7 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
       const key = String(params.key || "");
       if (!key) return { success: false, error: "key is required" };
       try {
-        await pwBrowser.pressKey(key);
+        await liveBrowser().pressKey(key);
         return { success: true, pressed: key };
       } catch (err) {
         return { success: false, error: err instanceof Error ? err.message : String(err) };
@@ -156,7 +160,7 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
     },
     async () => {
       try {
-        const images = await pwBrowser.getImages();
+        const images = await liveBrowser().getImages();
         return { success: true, images, count: images.length };
       } catch (err) {
         return { success: false, error: err instanceof Error ? err.message : String(err) };
@@ -197,7 +201,7 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
       const screenshotsDir = path.join(getWorkspaceDir(), "browser_screenshots");
       const filename = `browser_screenshot_${randomUUID().replace(/-/g, "")}.png`;
       try {
-        const { path: savedPath, size } = await pwBrowser.saveScreenshotToFile(screenshotsDir, filename);
+        const { path: savedPath, size } = await liveBrowser().saveScreenshotToFile(screenshotsDir, filename);
         const result: Record<string, unknown> = { success: true, screenshot_path: savedPath, size };
         // 辅助视觉模型分析（Hermes：无原生视觉时 fallback aux vision model）
         const visionAnalyzer = registry.resolveService<import("@evoclaw/agent").VisionAnalyzer>("visionAnalyzer");
@@ -220,7 +224,7 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
         if (annotate) {
           try {
             // 直接返回数组（Playwright 序列化），不做 JSON string 往返
-            const annotations = await pwBrowser.evaluateJS<Array<Record<string, unknown>>>(
+            const annotations = await liveBrowser().evaluateJS<Array<Record<string, unknown>>>(
               `[...document.querySelectorAll('a,button,input,select,textarea,[role=button],[role=link],[onclick]')]` +
                 `.filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; })` +
                 `.slice(0, 50).map((el, i) => { const r = el.getBoundingClientRect();` +
@@ -274,10 +278,26 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
       if (callParams !== undefined && (typeof callParams !== "object" || callParams === null || Array.isArray(callParams))) {
         return { success: false, error: "'params' must be an object" };
       }
+      // ★ R42：browser_cdp 此前零校验透传 method+params——可直接 Page.navigate 到
+      // 169.254.169.254 或 Runtime.evaluate 用 fetch 打内网绕过 SSRF 门。补 URL/表达式预扫。
+      const ssrfProtection = registry.resolveService<import("@evoclaw/security").SSRFProtection>("ssrfProtection");
+      const navLike = /^(?:Page\.navigate|Target\.createTarget|Target\.createBrowserContext)$/i.test(method)
+        ;
+      if (navLike && typeof callParams?.url === "string" && callParams.url) {
+        const u = callParams.url;
+        if (!/^(?:about|data|blob):/i.test(u)) {
+          const chk = await validateUrlSsrf(u);
+          if (!chk.ok) return { success: false, error: chk.error, method };
+        }
+      }
+      if (ssrfProtection && callParams) {
+        const hit = await prescanCodeUrls(JSON.stringify(callParams), ssrfProtection);
+        if (hit) return { success: false, error: `CDP params blocked by SSRF guard (${hit.blocked}): ${hit.reason}`, method };
+      }
       const timeoutRaw = Number(params.timeout ?? 30);
       const timeoutSec = Number.isFinite(timeoutRaw) ? Math.max(1, Math.min(timeoutRaw, 300)) : 30;
       try {
-        const result = await pwBrowser.cdpSend(method, callParams ?? {}, {
+        const result = await liveBrowser().cdpSend(method, callParams ?? {}, {
           targetId: params.target_id ? String(params.target_id) : undefined,
           timeoutMs: timeoutSec * 1000,
         });
@@ -289,7 +309,7 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
       }
     },
     // checkFn：浏览器启动后才暴露（对齐 Hermes 的 CDP endpoint 可用性门控）
-    () => pwBrowser.isLaunched
+    () => liveBrowser().isLaunched
   );
 
   // ── 6. browser_dialog ────────────────────────────────────────────────────────
@@ -323,15 +343,15 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
       if (action !== "accept" && action !== "dismiss") {
         return { success: false, error: "action must be 'accept' or 'dismiss'" };
       }
-      const result = await pwBrowser.respondToDialog(
+      const result = await liveBrowser().respondToDialog(
         action,
         params.prompt_text !== undefined ? String(params.prompt_text) : undefined,
         params.dialog_id !== undefined ? String(params.dialog_id) : undefined
       );
       if (!result.ok) {
-        return { success: false, error: result.error, pending_dialogs: pwBrowser.listDialogs() };
+        return { success: false, error: result.error, pending_dialogs: liveBrowser().listDialogs() };
       }
-      return { success: true, action, dialog: result.dialog, pending_dialogs: pwBrowser.listDialogs() };
+      return { success: true, action, dialog: result.dialog, pending_dialogs: liveBrowser().listDialogs() };
     }
   );
 
@@ -385,13 +405,13 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
         }
 
         // 页面操作类 action（fill / save_login / enter_code）需要当前页
-        if (!pwBrowser.isLaunched) return noPage("browser_vault " + action);
+        if (!liveBrowser().isLaunched) return noPage("browser_vault " + action);
 
         if (action === "fill") {
           if (!handle) return { success: false, error: "handle is required for fill (get it from action=list)" };
           const meta = vault.getMeta(handle);
           if (!meta) return { success: false, error: `unknown vault handle: ${handle}` };
-          const origin = await pwBrowser.getPageOrigin();
+          const origin = await liveBrowser().getPageOrigin();
           if (!origin) return { success: false, error: "No page loaded. Use browser_navigate first." };
           // origin 精确匹配（无通配/子域推断）——对齐 Hermes 契约
           if (!vault.matchOrigin(handle, origin)) {
@@ -404,7 +424,7 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
           }
           const secret = vault.resolveSecret(handle);
           if (meta.kind === "login") {
-            const filled = await pwBrowser.fillPassword(String(secret.password ?? ""));
+            const filled = await liveBrowser().fillPassword(String(secret.password ?? ""));
             return {
               success: filled,
               filled_fields: filled ? 1 : 0,
@@ -414,14 +434,14 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
             };
           }
           const fields = (secret.fields ?? {}) as Record<string, string>;
-          const res = await pwBrowser.fillAutofillFields(fields);
+          const res = await liveBrowser().fillAutofillFields(fields);
           return { success: res.filled.length > 0, filled_fields: res.filled.length, kind: meta.kind, origin, filled_tokens: res.filled, missing_tokens: res.missing };
         }
 
         if (action === "save_login") {
-          const origin = await pwBrowser.getPageOrigin();
+          const origin = await liveBrowser().getPageOrigin();
           if (!origin) return { success: false, error: "No page loaded. Use browser_navigate first." };
-          const creds = await pwBrowser.readCredentialsFromForm();
+          const creds = await liveBrowser().readCredentialsFromForm();
           if (!creds) return { success: false, error: "No password field on the current page. Have the user log in first, then call save_login again to capture the credentials." };
           if (!creds.password) return { success: false, error: "Password field is empty. Have the user enter it first." };
           let normOrigin: string;
@@ -454,7 +474,7 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
           // ★ Hermes 对齐：TOTP 一次性码同样是 vault 密钥，必须和 fill 一样做 origin 精确绑定。
           //   旧实现只按 handle 取种子就填码——若当前页落在任意第三方站点（钓鱼页/iframe），
           //   该站点的验证码框会收到绑定其他站点的有效 2FA 码，构成凭据外泄。
-          const otpOrigin = await pwBrowser.getPageOrigin();
+          const otpOrigin = await liveBrowser().getPageOrigin();
           if (!otpOrigin) return { success: false, error: "No page loaded. Use browser_navigate first." };
           if (!vault.matchOrigin(handle, otpOrigin)) {
             return {
@@ -476,7 +496,7 @@ export function registerBrowserCompletionTools(deps: BrowserCompletionToolDeps):
             digits: Number(secret.otpDigits ?? 6),
             period: Number(secret.otpPeriod ?? 30),
           });
-          const filled = await pwBrowser.fillOtp(code);
+          const filled = await liveBrowser().fillOtp(code);
           return {
             success: filled,
             generated: true,

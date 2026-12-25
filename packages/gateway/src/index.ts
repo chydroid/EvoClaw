@@ -1,7 +1,9 @@
 export { GatewayServer } from "./gateway-server";
 export { AuthProvider } from "./auth-provider";
 export { ProtocolAdapter } from "./protocol-adapter";
-export { estimateTaskComplexity, drainChatInput } from "./protocol-adapter";
+export { estimateTaskComplexity, drainChatInput, retryDeadLetter, retryAllDeadLetters } from "./protocol-adapter";
+export { splitWeixinText, classifyWeixinSendResponse } from "./weixin-send";
+export type { WeixinSendVerdict } from "./weixin-send";
 export type { ChatDrainDeps } from "./protocol-adapter";
 export type { ComplexityEstimate, TaskComplexity } from "./protocol-adapter";
 export { MCPGateway } from "./mcp-gateway";
@@ -67,8 +69,8 @@ export type { HealthStatus, ComponentHealth, AggregatedHealth, HealthTransition,
 export { MessageTemplateEngine } from "./message-templates";
 export type { TemplateFormat, TemplateVariables, TemplateConfig } from "./message-templates";
 
-export { DeadLetterQueue } from "./dead-letter-queue";
-export type { DeadLetter, DLQQuery, DLQStats, DLQConfig } from "./dead-letter-queue";
+export { DeadLetterQueue, classifySendFailure } from "./dead-letter-queue";
+export type { DeadLetter, DLQQuery, DLQStats, DLQConfig, DeadLetterFailureType } from "./dead-letter-queue";
 
 export { ReplyReferenceManager } from "./reply-reference";
 export type { ReplyRef, ReplyChainContext, ReplyNode, ReplyTree, ReplyReferenceConfig, MentionInfo } from "./reply-reference";

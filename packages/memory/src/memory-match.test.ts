@@ -60,12 +60,15 @@ describe("findUniqueMemoryMatch", () => {
     expect(findUniqueMemoryMatch(entries, "").status).toBe("not_found");
   });
 
-  it("多条内容完全相同的精确匹配 → ambiguous", () => {
+  it("多条内容完全相同的精确匹配 → 首条优先 matched", () => {
     const list: MemoryMatchTarget[] = [
       { id: "1", content: "same" },
       { id: "2", content: "same" },
     ];
-    expect(findUniqueMemoryMatch(list, "same").status).toBe("ambiguous");
+    // 内容完全相同的首条优先（对齐 Hermes `_find_unique_match`），避免历史重复条目永久不可寻址
+    const m = findUniqueMemoryMatch(list, "same");
+    expect(m.status).toBe("matched");
+    if (m.status === "matched") expect(m.entry.id).toBe("1");
   });
 });
 
@@ -82,10 +85,30 @@ describe("findNearestMemory / memorySimilarity", () => {
 });
 
 describe("countOccurrences", () => {
-  it("统计不重叠出现次数", () => {
+  it("统计出现次数（含重叠，对齐 Hermes _span_occurrences：'aa' 在 'aaaa' 出现 3 次）", () => {
     expect(countOccurrences("a-b-a-b", "a")).toBe(2);
-    expect(countOccurrences("aaaa", "aa")).toBe(2);
+    expect(countOccurrences("aaaa", "aa")).toBe(3);
+    expect(countOccurrences("1000", "00")).toBe(2);
     expect(countOccurrences("abc", "z")).toBe(0);
     expect(countOccurrences("abc", "")).toBe(0);
+  });
+});
+
+describe("排版折叠匹配（Hermes _normalize_for_match 对齐）", () => {
+  it("弯引号/长破折号/换行被重打后仍能命中唯一条目", () => {
+    const list: MemoryMatchTarget[] = [
+      { id: "a", content: "输出要求：必须\u201c严格\u201d \u2014 不能省略" },
+      { id: "b", content: "其它无关条目" },
+    ];
+    const out = findUniqueMemoryMatch(list, '"严格" - 不能省略');
+    expect(out.status).toBe("matched");
+    if (out.status === "matched") expect(out.entry.id).toBe("a");
+    const wrapped = findUniqueMemoryMatch([{ id: "w", content: "第一行说明 第二行续写" }], "第一行说明\\n第二行续写");
+    expect(wrapped.status).toBe("matched");
+  });
+
+  it("纯标点折叠串不做模糊匹配", () => {
+    const out = findUniqueMemoryMatch([{ id: "a", content: "a - b" }], "—");
+    expect(out.status).toBe("not_found");
   });
 });

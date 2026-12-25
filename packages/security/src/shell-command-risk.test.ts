@@ -336,14 +336,20 @@ describe("assessShellCommand — caution（放行但标记）", () => {
 
   it("★ 审计 2026-12-24（P1）：${HOME} 递归删除被判为 critical（此前漏判为 caution）", () => {
     expect(assessShellCommand("rm -rf ${HOME}").level).toBe("critical");
-    expect(assessShellCommand("rm -rf ${HOME}/x").level).toBe("critical");
+    // ★ R42：`${HOME}/x` 是家目录**子目录**，与 `~/Downloads` 同属可审批层（hermes patterns.py:200
+    // 只把家目录本体及其 `/*` 形态写进地板），此前随 `${HOME}` 一起被误升为 critical。
+    expect(assessShellCommand("rm -rf ${HOME}/x").level).toBe("caution");
+    expect(assessShellCommand("rm -rf ${HOME}/*").level).toBe("critical");
   });
 
   it("装包 / git 破坏性操作判为 caution", () => {
     expect(assessShellCommand("npm install express").level).toBe("caution");
     expect(assessShellCommand("pip install requests").level).toBe("caution");
     expect(assessShellCommand("git reset --hard HEAD~1").level).toBe("caution");
-    expect(assessShellCommand("git push --force origin main").level).toBe("caution");
+    // ★ R42：强制推送升为 critical（改写远端历史，hermes DANGEROUS 审批层；
+    // 此前被 git_destructive 顺序遮蔽只有 caution，normal/risky 档零提示）。
+    expect(assessShellCommand("git push --force origin main").level).toBe("critical");
+    expect(assessShellCommand("git push origin main").level).toBe("caution");
     expect(assessShellCommand("chmod +x script.sh").level).toBe("caution");
   });
 });

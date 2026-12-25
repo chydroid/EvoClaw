@@ -75,6 +75,8 @@ export class CommitmentManager {
   private commitments: CommitmentStore = {};
   private storePath: string;
   private dirty = false;
+  /** R42：落盘文件损坏时置位并拒绝覆盖（仅备份），避免空对象 flush 冲掉全部未完成承诺 */
+  private loadCorrupted = false;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
@@ -123,6 +125,8 @@ export class CommitmentManager {
       );
       // JSON 解析失败时备份原文件为 .corrupt-<timestamp>，便于事后恢复，而非直接覆盖
       if (error instanceof SyntaxError && fs.existsSync(this.storePath)) {
+        this.loadCorrupted = true;
+        this.dirty = false;
         const backupPath = `${this.storePath}.corrupt-${Date.now()}`;
         try {
           fs.copyFileSync(this.storePath, backupPath);
@@ -153,7 +157,7 @@ export class CommitmentManager {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
-    if (!this.dirty) return;
+    if (!this.dirty || this.loadCorrupted) return;
     try {
       atomicWriteFileSync(this.storePath, JSON.stringify(this.commitments, null, 2));
       this.dirty = false;

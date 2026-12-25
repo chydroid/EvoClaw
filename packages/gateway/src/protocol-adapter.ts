@@ -752,6 +752,8 @@ export interface ChatDrainDeps {
   input: string;
   /** delegateEngine 的 ALS 包裹句柄；未装配时 undefined（直连 chat） */
   withSession?: <T>(sessionId: string, fn: () => T | Promise<T>) => T | Promise<T>;
+  /** ★ R42：chat **成功后**调用，确认出队本次回投的后台结果（失败时结果保留重投） */
+  ackPendingResults: () => void;
 }
 
 export function drainChatInput(
@@ -761,32 +763,40 @@ export function drainChatInput(
 ): ChatDrainDeps {
   const engine = registry.resolveService<{
     takePendingResults?(sessionId: string): Array<{ id: string; goal: string; status: string; summary: string; error?: string }>;
+    peekPendingResults?(sessionId: string): Array<{ id: string; goal: string; status: string; summary: string; error?: string }>;
+    ackPendingResults?(sessionId: string): Array<{ id: string; goal: string; status: string; summary: string; error?: string }>;
     withSession?<T>(sessionId: string, fn: () => T | Promise<T>): T | Promise<T>;
   } | undefined>("delegateEngine");
-  const input = drainPendingResults(
+  // ★ R42：peek/ack 两段式——结果只在 chat 成功后出队（旧 take 语义下 chat 抛错即永久丢失）。
+  const mapEvent = (e: { sessionId: string; type: string; exitCode?: number; match?: string; output?: string }) => ({
+    sessionId: e.sessionId,
+    type: e.type,
+    exitCode: e.exitCode,
+    match: e.match,
+    output: e.output,
+    command: (processRegistry.get(e.sessionId)?.command ?? "").slice(0, 120) || undefined,
+  });
+  const drain = drainPendingResults(
     {
       delegateEngine: engine,
-      takeProcessEvents: (sid) => {
+      peekProcessEvents: (sid) => {
         try {
-          return processRegistry.takeNotificationsForSession(sid).map((e) => ({
-            sessionId: e.sessionId,
-            type: e.type,
-            exitCode: e.exitCode,
-            match: e.match,
-            output: e.output,
-            command: (processRegistry.get(e.sessionId)?.command ?? "").slice(0, 120) || undefined,
-          }));
+          return processRegistry.peekNotificationsForSession(sid).map(mapEvent);
         } catch {
           return [];
         }
+      },
+      ackProcessEvents: (sid) => {
+        try { processRegistry.takeNotificationsForSession(sid); } catch { /* 出队失败只影响下轮去重 */ }
       },
     },
     sessionId,
     message,
   );
   return {
-    input,
+    input: drain.input,
     withSession: engine?.withSession ? engine.withSession.bind(engine) : undefined,
+    ackPendingResults: drain.ackPendingResults,
   };
 }
 
@@ -800,9 +810,13 @@ export function drainChatInput(
 interface DlqRetryDeps {
   dlq: DeadLetterQueue;
   channelManager?: {
-    getAdapter(type: string): { sendMessage(target: string, text: string, options?: Record<string, unknown>): Promise<{ success: boolean; error?: string }> } | undefined;
+    getAdapter?(type: string): { sendMessage(target: string, text: string, options?: Record<string, unknown>): Promise<{ success: boolean; error?: string }> } | undefined;
+    sendMessage?(channel: string, target: string, text: string, options?: Record<string, unknown>): Promise<{ success: boolean; error?: string }>;
   };
 }
+
+/** 在飞重投集合（进程内互斥）：挡住双击 / retry-all 与单条 retry 并发导致的同一死信重复外发 */
+const dlqRetryInFlight = new Set<string>();
 
 /**
  * ★ R29（A6）：retention 过期判据的单一真相。
@@ -829,30 +843,48 @@ export async function retryDeadLetter(
   registry: ServiceRegistry,
   id: string,
   deps?: Partial<DlqRetryDeps>,
-): Promise<{ success: boolean; id: string; error?: string; sent?: boolean } | null> {
+): Promise<{ success: boolean; id: string; error?: string; sent?: boolean; statusCode?: number } | null> {
   const dlq = deps?.dlq ?? registry.resolveService<DeadLetterQueue>("deadLetterQueue");
   const cm = deps?.channelManager ?? registry.resolveService<DlqRetryDeps["channelManager"]>("channelManager");
   if (!dlq) return null;
   const entry = dlq.get(id);
   if (!entry) return null;
-  const adapter = cm?.getAdapter(entry.channel);
-  if (!adapter) {
-    return { success: false, id, error: `No active adapter for channel "${entry.channel}" — re-enable the channel and retry` };
+  if (entry.replayed) {
+    return { success: false, id, error: "Dead letter already replayed", statusCode: 409 };
   }
+  // 被出站安全钩子（ContentGuard）拦截的消息绝不重投，否则点一下 DLQ 即可绕过护栏直发用户
+  if (entry.error && /message_sending hook blocked|Blocked by message_sending hook/i.test(entry.error)) {
+    return { success: false, id, error: "Dead letter was blocked by an outbound security hook and cannot be replayed", statusCode: 403 };
+  }
+  if (!entry.target) {
+    return { success: false, id, error: "Dead letter has no target recipient — cannot replay", statusCode: 422 };
+  }
+  if (dlqRetryInFlight.has(id)) {
+    return { success: false, id, error: "Retry already in progress for this dead letter", statusCode: 409 };
+  }
+  const adapter = cm?.getAdapter?.(entry.channel);
+  if (!cm?.sendMessage && !adapter) {
+    return { success: false, id, error: `No active adapter for channel "${entry.channel}" — re-enable the channel and retry`, statusCode: 503 };
+  }
+
+  dlqRetryInFlight.add(id);
   try {
-    const result = await adapter.sendMessage(entry.target ?? "", entry.content, {
-      ...(entry.target ? { target: entry.target } : {}),
-    });
+    // 优先走 ChannelManager.sendMessage（保留 message_sending/message_sent 钩子与分片/安全语义）
+    const result = cm?.sendMessage
+      ? await cm.sendMessage(entry.channel as ChannelType, entry.target, entry.content, entry.target ? { target: entry.target } : {})
+      : await adapter!.sendMessage(entry.target, entry.content, { target: entry.target });
     if (!result.success) {
-      // 投递失败：保留死信（retryCount++），返回 502 让 UI 显示失败。
+      // 投递失败：保留死信（retryCount++），返回 502 让 UI 显示失败（旧代码吞掉状态码恒 200）
       dlq.markReplayed(id, false);
-      return { success: false, id, error: result.error ?? "Channel send failed" };
+      return { success: false, id, error: result.error ?? "Channel send failed", statusCode: 502 };
     }
     dlq.markReplayed(id, true);
     return { success: true, id, sent: true };
   } catch (err) {
     dlq.markReplayed(id, false);
-    return { success: false, id, error: err instanceof Error ? err.message : String(err) };
+    return { success: false, id, error: err instanceof Error ? err.message : String(err), statusCode: 502 };
+  } finally {
+    dlqRetryInFlight.delete(id);
   }
 }
 
@@ -3655,6 +3687,8 @@ export class ProtocolAdapter {
             // 不再设「失败式」硬超时：长任务会在超时 / 浏览器关闭时自动存检查点并转入后台续跑，
             // 不会以「请简化请求」失败告终。
             const result = await chatPromise;
+            // ★ R42：chat 成功才出队回投结果；下方 catch 路径不出队 → 下条消息重投。
+            drain.ackPendingResults();
 
             // 检测用户纠正/能力缺口信号 → EvolutionEngine（学习 + 进化触发源）
             this.publishUserSignals(message, result.reply, resolvedSessionId);
@@ -3776,6 +3810,8 @@ export class ProtocolAdapter {
         try {
           // 不再设「失败式」硬超时：长任务会存检查点转入后台续跑
           result = await chatPromise;
+          // ★ R42：chat 成功才出队回投结果（异常时保留，下条消息重投）。
+          drain.ackPendingResults();
         } catch (raceErr) {
           // 不再以超时失败；仅在真正异常时抛出（由外层兜住）
           throw raceErr;
@@ -4086,6 +4122,8 @@ export class ProtocolAdapter {
           resumeChatPromise.catch(() => {}); // 防止 unhandledRejection
           // 不再设「失败式」硬超时：恢复出的长任务同样会存检查点续跑
           const result = await resumeChatPromise;
+          // ★ R42：resume 同样 peek/ack——成功才出队回投结果。
+          resumeDrain.ackPendingResults();
           // ★ 2026-12-18：resume 的终 done 此前不发 contextLimit/contextTokens，
           //   前端收口时只写分子不写分母，恢复的会话分母停在「?」。与主
           //   /api/chat 的 done 帧同口径下发，保证恢复路径也能闭环。
@@ -6101,6 +6139,9 @@ export class ProtocolAdapter {
             handlerType: string;
             handlerConfig?: Record<string, unknown>;
             enabled?: boolean;
+            timezone?: string;
+            catchUp?: boolean;
+            graceMinutes?: number;
           }): Record<string, unknown>;
         } | undefined;
         if (!scheduleManager) {
@@ -6108,7 +6149,7 @@ export class ProtocolAdapter {
           return;
         }
 
-        const { name, cronExpression, runAt, description, handlerType, enabled, handlerConfig } = req.body || {};
+        const { name, cronExpression, runAt, description, handlerType, enabled, handlerConfig, timezone, catchUp, graceMinutes } = req.body || {};
         // ★ 一次性原语：给了 runAt（ISO 时间戳）即可省略 cronExpression
         if (!name || (!cronExpression && !runAt)) {
           res.status(400).json({ error: "name is required; cronExpression (recurring) or runAt (one-shot ISO timestamp) is required" });
@@ -6168,6 +6209,9 @@ export class ProtocolAdapter {
           handlerType: effectiveType as "email_check" | "report_generate" | "browser_action" | "system_cleanup" | "custom" | "shell" | "agent_prompt",
           ...(effectiveConfig ? { handlerConfig: effectiveConfig } : {}),
           enabled: enabled !== false,
+          ...(typeof timezone === "string" && timezone.trim() ? { timezone: timezone.trim() } : {}),
+          ...(typeof catchUp === "boolean" ? { catchUp } : {}),
+          ...(graceMinutes !== undefined && graceMinutes !== null && Number.isFinite(Number(graceMinutes)) ? { graceMinutes: Number(graceMinutes) } : {}),
         });
 
         res.status(201).json({ success: true, task });
@@ -6194,6 +6238,9 @@ export class ProtocolAdapter {
         if (req.body.runAt !== undefined) updates.runAt = String(req.body.runAt);
         if (req.body.description !== undefined) updates.description = req.body.description;
         if (req.body.enabled !== undefined) updates.enabled = req.body.enabled;
+        if (req.body.timezone !== undefined) updates.timezone = String(req.body.timezone);
+        if (typeof req.body.catchUp === "boolean") updates.catchUp = req.body.catchUp;
+        if (req.body.graceMinutes !== undefined && Number.isFinite(Number(req.body.graceMinutes))) updates.graceMinutes = Number(req.body.graceMinutes);
 
         const result = scheduleManager.updateTask(taskId, updates);
         if (!result) {
@@ -7254,15 +7301,24 @@ export class ProtocolAdapter {
 
         let connected = false;
         let accountCount = 0;
-        try {
-          if (fs.existsSync(indexPath)) {
-            const index = JSON.parse(fs.readFileSync(indexPath, "utf-8"));
-            accountCount = Array.isArray(index) ? index.length : 0;
-            connected = accountCount > 0;
-          }
-        } catch { /* */ }
+        const wxAdapter = this.registry.resolveService("weixinPluginAdapter") as { getStatus?: () => { accountCount: number; connected: boolean; runningMonitors: number; expiredAccounts: string[] } } | null;
+        let extra: Record<string, unknown> = {};
+        if (wxAdapter?.getStatus) {
+          const st = wxAdapter.getStatus();
+          connected = st.connected;
+          accountCount = st.accountCount;
+          extra = { runningMonitors: st.runningMonitors, expiredAccounts: st.expiredAccounts };
+        } else {
+          try {
+            if (fs.existsSync(indexPath)) {
+              const index = JSON.parse(fs.readFileSync(indexPath, "utf-8"));
+              accountCount = Array.isArray(index) ? index.length : 0;
+              connected = accountCount > 0;
+            }
+          } catch { /* */ }
+        }
 
-        res.json({ success: true, connected, accountCount });
+        res.json({ success: true, connected, accountCount, ...extra });
       } catch (err) {
         this.handleError(err, res, "Failed to check Weixin status");
       }
@@ -8218,6 +8274,10 @@ export class ProtocolAdapter {
         const result = await retryDeadLetter(this.registry, String(req.params.id));
         if (!result) {
           res.status(404).json({ error: "Dead letter not found" });
+          return;
+        }
+        if (result.statusCode && result.statusCode !== 200) {
+          res.status(result.statusCode).json(result);
           return;
         }
         res.json(result);

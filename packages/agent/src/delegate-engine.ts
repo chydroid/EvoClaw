@@ -937,6 +937,26 @@ export class DelegateEngine {
     return ready;
   }
 
+  /**
+   * ★ R42（peek/ack）：查看满员（就绪）的后台结果，不出队。与 takePendingResults
+   * 的就绪判定同口径；由 take/ack 在 chat 成功后才出队——chat 失败时结果保留重投。
+   */
+  peekPendingResults(parentSessionId: string): DelegateRunResult[] {
+    const buckets = this.pendingResults.get(parentSessionId);
+    if (!buckets) return [];
+    const ready: DelegateRunResult[] = [];
+    for (const bucket of buckets.values()) {
+      if (bucket.results.length < bucket.expected) continue;
+      ready.push(...bucket.results);
+    }
+    return ready;
+  }
+
+  /** ★ R42：确认已投递（与 peekPendingResults 配套）——出队全部就绪组。 */
+  ackPendingResults(parentSessionId: string): DelegateRunResult[] {
+    return this.takePendingResults(parentSessionId);
+  }
+
   /** 登记投递桶（spawn 时同步预建，保证并发子代理按同组join） */
   private registerPendingBucket(parentSessionId: string, key: string, expected: number): void {
     let buckets = this.pendingResults.get(parentSessionId);

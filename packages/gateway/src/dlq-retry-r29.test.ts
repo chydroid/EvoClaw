@@ -152,3 +152,66 @@ describe("R29 A3：批量重试逐条真投递与分类计数", () => {
     });
   });
 });
+describe("R42：重投互斥 / 护栏 / 保留时钟", () => {
+  it("已被安全钩子拦截的死信禁止重投（点 DLQ retry 不得绕过 ContentGuard）", async () => {
+    await withTmp(async (dir) => {
+      const dlq = makeDlq(dir);
+      const dl = dlq.enqueue({ ...entry(), error: "Blocked by message_sending hook: contains API key" });
+      const sent: string[] = [];
+      const cm = makeChannelManager(async (_t, text) => { sent.push(text); return { success: true }; });
+      const result = await retryDeadLetter(registry, dl.id, { dlq, channelManager: cm });
+      expect(result).toMatchObject({ success: false, statusCode: 403 });
+      expect(sent).toEqual([]);
+      expect(dlq.get(dl.id)?.replayed).toBe(false);
+    });
+  });
+
+  it("已重投过的死信拒绝二次重投（409），target 为空拒绝（422）", async () => {
+    await withTmp(async (dir) => {
+      const dlq = makeDlq(dir);
+      const done = dlq.enqueue(entry());
+      dlq.markReplayed(done.id, true);
+      const cm = makeChannelManager(async () => ({ success: true }));
+      expect((await retryDeadLetter(registry, done.id, { dlq, channelManager: cm }))?.statusCode).toBe(409);
+
+      const noTarget = dlq.enqueue({ ...entry(), target: "" });
+      expect((await retryDeadLetter(registry, noTarget.id, { dlq, channelManager: cm }))?.statusCode).toBe(422);
+    });
+  });
+
+  it("并发重投同一死信只真发一次（在飞互斥）", async () => {
+    await withTmp(async (dir) => {
+      const dlq = makeDlq(dir);
+      const dl = dlq.enqueue(entry());
+      let release!: () => void;
+      const gate = new Promise<void>((r) => { release = r; });
+      let sends = 0;
+      const cm = makeChannelManager(async () => { sends++; await gate; return { success: true }; });
+      const first = retryDeadLetter(registry, dl.id, { dlq, channelManager: cm });
+      const second = await retryDeadLetter(registry, dl.id, { dlq, channelManager: cm });
+      release();
+      const firstResult = await first;
+      expect(second.statusCode).toBe(409);
+      expect(firstResult.success).toBe(true);
+      expect(sends).toBe(1);
+    });
+  });
+
+  it("优先走 ChannelManager.sendMessage（保留出站钩子），失败重投不刷新 deadLetteredAt", async () => {
+    await withTmp(async (dir) => {
+      const dlq = makeDlq(dir);
+      const dl = dlq.enqueue(entry());
+      const before = dlq.get(dl.id)!.deadLetteredAt;
+      const calls: string[] = [];
+      const cm = {
+        async sendMessage(channel: string, target: string) { calls.push(`cm:${channel}:${target}`); return { success: false, error: "boom" }; },
+        getAdapter() { return { sendMessage: async () => { calls.push("adapter"); return { success: true }; } }; },
+      };
+      await new Promise((r) => setTimeout(r, 5));
+      const result = await retryDeadLetter(registry, dl.id, { dlq, channelManager: cm });
+      expect(result.success).toBe(false);
+      expect(calls).toEqual(["cm:telegram:user123"]);
+      expect(dlq.get(dl.id)!.deadLetteredAt).toBe(before);
+    });
+  });
+});

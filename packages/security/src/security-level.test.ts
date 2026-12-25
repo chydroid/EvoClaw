@@ -141,7 +141,9 @@ describe("decideShellCommand", () => {
 
   it("★ 严格档：critical 硬拦、caution 需审批", () => {
     expect(decideShellCommand(STRICT, assessShellCommand("rm -rf build"))).toBe("approve"); // caution
-    expect(decideShellCommand(STRICT, assessShellCommand("git push --force origin main"))).toBe("approve");
+    // ★ R42：git force push 升为 critical（此前被 git_destructive 顺序遮蔽只有 caution，
+    // normal/risky 零提示）；strict 档 blockAtOrAbove=critical → 严格档改为硬拦。
+    expect(decideShellCommand(STRICT, assessShellCommand("git push --force origin main"))).toBe("block");
   });
 
   it("★ 一般档：critical 需审批（不可逆的已被硬拦）", () => {

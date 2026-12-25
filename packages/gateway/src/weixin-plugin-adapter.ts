@@ -6,6 +6,7 @@ import { EventBus } from "@evoclaw/core";
 import { AgentModelExecutor, isQuickReplyEligible } from "@evoclaw/agent";
 import { estimateTaskComplexity, type ChatDrainDeps } from "./protocol-adapter";
 import { atomicWriteFileSync } from "./atomic-write";
+import { classifyWeixinSendResponse, splitWeixinText } from "./weixin-send";
 
 const WEIXIN_API_BASE = "https://ilinkai.weixin.qq.com/";
 const PLUGIN_VERSION = "2.4.4";
@@ -20,6 +21,7 @@ interface WeixinAccount {
 
 interface WeixinMessage {
   seq?: number;
+  msg_id?: string;
   message_id?: number;
   from_user_id?: string;
   to_user_id?: string;
@@ -871,58 +873,140 @@ export class WeixinPluginAdapter {
   /**
    * 发送微信消息
    */
-  private async sendMessage(account: WeixinAccount, toUserId: string, text: string, contextToken?: string): Promise<boolean> {
+  /** 会话内最近 context_token（key = `${accountId}:${toUserId}`），供主动推送复用 */
+  private recentContextTokens = new Map<string, string>();
+  /** 最近已处理消息去重键（崩溃重拉时防重复回复） */
+  private seenInboundMessages = new Map<string, number>();
+  /** 会话过期记录的账号（不再轮询，但保留账户记录供状态接口展示与重新配对覆盖） */
+  private expiredAccounts = new Map<string, string>();
+  /** 最近一次 poll 失败时间（供 /api/channels/weixin/status 判定健康） */
+  private lastPollErrorAt = new Map<string, number>();
+
+  /** 查询当前微信运行状态（供状态 API / 健康聚合读取真实 monitor 状态，而非只看账户文件数） */
+  getStatus(): { accountCount: number; connected: boolean; runningMonitors: number; expiredAccounts: string[]; lastPollErrorAt: Record<string, number> } {
+    const ids = this.findConfiguredAccounts();
+    const running = this.runningMonitors.size;
+    return {
+      accountCount: ids.length,
+      connected: ids.length > 0 && running > 0,
+      runningMonitors: running,
+      expiredAccounts: Array.from(this.expiredAccounts.keys()),
+      lastPollErrorAt: Object.fromEntries(this.lastPollErrorAt),
+    };
+  }
+
+  /** 主动发送（后台 durable 续跑完成/失败回投）：取最近 context_token，过期会自动丢弃 token 重发 */
+  async sendProactiveToUser(toUserId: string, text: string): Promise<boolean> {
+    const accountIds = this.findConfiguredAccounts().filter((id) => !this.expiredAccounts.has(id));
+    const accountId = accountIds[0];
+    if (!accountId) {
+      process.stderr.write(`[Weixin] No active account to deliver proactive message to ${toUserId}\n`);
+      return false;
+    }
+    const account = this.loadAccount(accountId);
+    if (!account) return false;
+    const token = this.recentContextTokens.get(`${accountId}:${toUserId}`);
+    return this.sendMessage(account, toUserId, text, token);
+  }
+
+  private sleepUnref(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const t = setTimeout(resolve, ms);
+      t.unref?.();
+    });
+  }
+
+  private rememberContextToken(account: WeixinAccount, toUserId: string, token?: string): void {
+    if (!token) return;
     try {
-      const baseUrl = (account.baseUrl || WEIXIN_API_BASE).replace(/\/+$/, "");
-      const url = `${baseUrl}/ilink/bot/sendmessage`;
+      const accountId = this.findConfiguredAccounts().find((id) => this.loadAccount(id)?.token === account.token)
+        || this.findConfiguredAccounts()[0]
+        || "default";
+      this.recentContextTokens.set(`${accountId}:${toUserId}`, token);
+    } catch { /* best-effort */ }
+  }
+
+  /**
+   * 发送微信消息（对标 hermes `_send_chunk`：2000 字分片 + ret/errcode 校验 +
+   * -14/stale -2 丢弃 context_token 立即重发一次 + 有限退避重试 + 块间隔 + 失败台账）。
+   */
+  private async sendMessage(account: WeixinAccount, toUserId: string, text: string, contextToken?: string): Promise<boolean> {
+    const chunks = splitWeixinText(text);
+    let allOk = true;
+    for (let i = 0; i < chunks.length; i++) {
+      const ok = await this.sendChunkWithRetry(account, toUserId, chunks[i], contextToken);
+      if (!ok) allOk = false;
+      // 只有全部块送达或仅部分送达时，后续块仍尝试发送（不截断 tail）；
+      // 块间短延时降低触发 iLink 频率限制概率（hermes 默认 1.5s，EvoClaw 取 500ms 平衡交互延迟）
+      if (i < chunks.length - 1) await this.sleepUnref(500);
+    }
+    return allOk;
+  }
+
+  private async sendChunkWithRetry(account: WeixinAccount, toUserId: string, chunk: string, contextToken?: string): Promise<boolean> {
+    const baseUrl = (account.baseUrl || WEIXIN_API_BASE).replace(/\/+$/, "");
+    const url = `${baseUrl}/ilink/bot/sendmessage`;
+    const maxRetries = 3;
+    let token = contextToken;
+    let retriedWithoutToken = false;
+    let attempt = 0;
+
+    while (true) {
       const clientId = `evoclaw-weixin-${crypto.randomUUID()}`;
       const runId = crypto.randomUUID();
-
       const body = {
         msg: {
           from_user_id: "",
           to_user_id: toUserId,
           client_id: clientId,
-          message_type: 2,  // BOT
-          message_state: 2, // FINISH
-          item_list: [
-            {
-              type: 1, // TEXT
-              text_item: {
-                text: text,
-              },
-            },
-          ],
-          context_token: contextToken || undefined,
+          message_type: 2,
+          message_state: 2,
+          item_list: [{ type: 1, text_item: { text: chunk } }],
+          context_token: token || undefined,
           run_id: runId,
         },
-        base_info: {
-          channel_version: PLUGIN_VERSION,
-          bot_agent: "EvoClaw",
-        },
+        base_info: { channel_version: PLUGIN_VERSION, bot_agent: "EvoClaw" },
       };
 
-      process.stdout.write(`[Weixin] Sending message to ${toUserId}, context_token=${contextToken ? contextToken.substring(0, 20) + "..." : "NONE"}\n`);
+      let verdict: ReturnType<typeof classifyWeixinSendResponse>;
+      try {
+        const response = await fetch(url, {
+          method: "POST",
+          headers: buildHeaders(account.token),
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(15_000),
+        });
+        const respText = await response.text();
+        verdict = classifyWeixinSendResponse(response.status, respText);
+      } catch (err) {
+        verdict = {
+          ok: false, transient: true, sessionExpired: false, staleSession: false, rateLimited: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
 
-      const response = await fetch(url, {
-        method: "POST",
-        headers: buildHeaders(account.token),
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(15_000),
-      });
+      if (verdict.ok) return true;
 
-      const respText = await response.text();
-      process.stdout.write(`[Weixin] sendmessage response: status=${response.status}, body=${respText.substring(0, 200)}\n`);
-
-      if (!response.ok) {
-        process.stderr.write(`[Weixin] sendmessage failed: ${response.status} ${respText}\n`);
+      // 会话过期 / stale session：若还有 token 可丢弃则立即免预算重发一次；否则确定性失败，不白重试
+      if (verdict.sessionExpired) {
+        if (token && !retriedWithoutToken) {
+          retriedWithoutToken = true;
+          token = undefined;
+          process.stdout.write(`[Weixin] session expired for ${toUserId}; retrying without context_token\n`);
+          continue;
+        }
+        process.stderr.write(`[Weixin] sendmessage deterministic session-not-ready failure to ${toUserId}: ${verdict.error}\n`);
         return false;
       }
 
-      return true;
-    } catch (err) {
-      process.stderr.write("[Weixin] sendmessage error:" + " " + err + "\n");
-      return false;
+      if (attempt >= maxRetries) {
+        process.stderr.write(`[Weixin] sendmessage failed after ${attempt + 1} attempts to ${toUserId}: ${verdict.error}\n`);
+        return false;
+      }
+      attempt++;
+      // 频率限制 3x 退避，普通网络/5xx 线性退避（与 hermes 1s/attempt、limit 3x 对齐）
+      const baseDelay = verdict.rateLimited ? 3000 : 1000;
+      await this.sleepUnref(baseDelay * attempt);
     }
   }
 
@@ -935,6 +1019,7 @@ export class WeixinPluginAdapter {
       process.stdout.write("[Weixin] Message missing from_user_id\n");
       return;
     }
+    this.rememberContextToken(account, fromUserId, message.context_token);
 
     // 只处理用户发送的消息 (message_type=1)
     if (message.message_type !== undefined && message.message_type !== 1) {
@@ -1761,6 +1846,7 @@ export class WeixinPluginAdapter {
             consecutiveErrors = 0;
           } else {
             consecutiveErrors++;
+            if (consecutiveErrors >= 3) this.lastPollErrorAt.set(accountId, Date.now());
             process.stderr.write(`[Weixin] getupdates returned null (${consecutiveErrors} consecutive)\n`);
             if (consecutiveErrors >= 3) {
               process.stderr.write("[Weixin] 3 consecutive null responses, backing off 30s...\n");
@@ -1771,31 +1857,45 @@ export class WeixinPluginAdapter {
             continue;
           }
 
-          // Session 过期，停止监听
+          // Session 过期：停止监听但保留账户记录（状态接口可显示已过期、重新扫码可覆盖），不再直接删档让状态假报 disconnected=0
           if (updates && "expired" in updates) {
             process.stderr.write(`[Weixin] Session expired for ${accountId}, stopping monitor. Please re-scan QR code.\n`);
+            this.expiredAccounts.set(accountId, "session_expired");
             this.stopMonitor(accountId);
-            // 删除过期的账户文件
-            this.removeAccount(accountId);
             break;
           }
 
           if (updates) {
-            if (updates.get_updates_buf && updates.get_updates_buf !== "") {
-              getUpdatesBuf = updates.get_updates_buf;
-              // 使用原子写（temp+fsync+rename）保护跨重启的同步游标，避免进程崩溃时损坏
-              atomicWriteFileSync(syncPath, getUpdatesBuf);
-            }
-
-            if (updates.msgs && Array.isArray(updates.msgs) && updates.msgs.length > 0) {
-              process.stdout.write(`[Weixin] Received ${updates.msgs.length} messages\n`);
-              for (const msg of updates.msgs) {
-                await this.processMessage(account, msg);
+            const nextBuf = updates.get_updates_buf && updates.get_updates_buf !== "" ? updates.get_updates_buf : null;
+            const msgs = updates.msgs && Array.isArray(updates.msgs) ? updates.msgs : [];
+            if (msgs.length > 0) {
+              process.stdout.write(`[Weixin] Received ${msgs.length} messages\n`);
+              const now = Date.now();
+              // 清理 10 分钟前的去重记录
+              for (const [k, ts] of this.seenInboundMessages) {
+                if (now - ts > 600_000) this.seenInboundMessages.delete(k);
               }
+              for (const msg of msgs) {
+                // 去重键：优先 msg_id / message_id，否则 from+create_time+文本摘要
+                const firstText = msg.item_list?.find((it) => it.text_item?.text)?.text_item?.text || "";
+                const key = String(msg.msg_id || msg.message_id || `${msg.from_user_id}:${msg.create_time_ms}:${firstText.slice(0, 40)}`);
+                if (this.seenInboundMessages.has(key)) continue;
+                await this.processMessage(account, msg);
+                // 处理成功后再标记已见：若中途崩溃，重启会从旧游标重拉未处理消息而不丢消息
+                this.seenInboundMessages.set(key, Date.now());
+              }
+            }
+            // R42：先处理本批消息、落盘游标最后推进。旧实现先写游标再处理，
+            // 进程在处理途中崩溃 → 游标已越过这批消息，重启后永不重拉（静默丢入站消息）。
+            if (nextBuf) {
+              getUpdatesBuf = nextBuf;
+              if (!fs.existsSync(path.dirname(syncPath))) fs.mkdirSync(path.dirname(syncPath), { recursive: true });
+              atomicWriteFileSync(syncPath, getUpdatesBuf);
             }
           }
         } catch (err) {
           consecutiveErrors++;
+          if (consecutiveErrors >= 3) this.lastPollErrorAt.set(accountId, Date.now());
           process.stderr.write(`[Weixin] Poll error (${consecutiveErrors}):` + " " + err + "\n");
 
           if (consecutiveErrors >= 3) {
@@ -1810,6 +1910,7 @@ export class WeixinPluginAdapter {
       }
     };
 
+    this.expiredAccounts.delete(accountId);
     // 启动轮询
     pollLoop().catch(err => {
       process.stderr.write("[Weixin] Monitor loop error:" + " " + err + "\n");
@@ -1848,11 +1949,18 @@ export class WeixinPluginAdapter {
    */
   private getSyncPath(accountId: string): string {
     this.validateAccountId(accountId);
-    const tmpDir = path.join(os.tmpdir(), "evoclaw-weixin");
-    if (!fs.existsSync(tmpDir)) {
-      fs.mkdirSync(tmpDir, { recursive: true });
-    }
-    return path.join(tmpDir, `${accountId}-sync.txt`);
+    const stateDir = process.env.EVOCLAW_STATE_DIR || path.join(os.homedir(), ".evoclaw");
+    const persistDir = path.join(stateDir, "evoclaw-weixin", "sync");
+    const persistPath = path.join(persistDir, `${accountId}-sync.txt`);
+    // 一次性迁移旧 /tmp 游标（此前游标放 tmp 会被 systemd-tmpfiles 清理 → 游标归零重放历史消息）
+    try {
+      const legacyPath = path.join(os.tmpdir(), "evoclaw-weixin", `${accountId}-sync.txt`);
+      if (!fs.existsSync(persistPath) && fs.existsSync(legacyPath)) {
+        if (!fs.existsSync(persistDir)) fs.mkdirSync(persistDir, { recursive: true });
+        atomicWriteFileSync(persistPath, fs.readFileSync(legacyPath, "utf-8"));
+      }
+    } catch { /* best-effort */ }
+    return persistPath;
   }
 
   /**

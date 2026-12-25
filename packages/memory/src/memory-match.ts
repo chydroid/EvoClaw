@@ -36,6 +36,26 @@ function excerpt(content: string): string {
     : content;
 }
 
+/**
+ * 排版折叠（对标 Hermes `_normalize_for_match`）：模型重打条目时会把弯引号变直引号、
+ * 长破折号变连字符、换行重排或把换行写成字面 `\n`，字节级子串匹配就会漏掉本该唯一命中的条目。
+ */
+const MATCH_FOLD_MAP: Record<string, string> = (() => {
+  const out: Record<string, string> = {};
+  for (const ch of "\"`\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u201f") out[ch] = "'";
+  for (const ch of "\u2010\u2011\u2012\u2013\u2014\u2015\u2212") out[ch] = "-";
+  return out;
+})();
+
+export function normalizeMemoryTextForMatch(text: string): string {
+  return text
+    .replace(/\\n/g, " ")
+    .replace(/[\s\S]/g, (ch) => MATCH_FOLD_MAP[ch] ?? ch)
+    .split(/\s+/)
+    .filter(Boolean)
+    .join(" ");
+}
+
 /** 字符二元组集合（CJK 与英文通用，不需要分词依赖） */
 function bigrams(input: string): Set<string> {
   const s = input.toLowerCase();
@@ -73,15 +93,24 @@ export function findUniqueMemoryMatch<T extends MemoryMatchTarget>(
   if (!needle) return { status: "not_found" };
 
   const exact = entries.filter((e) => e.content === needle);
-  if (exact.length === 1) return { status: "matched", entry: exact[0], exact: true };
-  if (exact.length > 1) {
-    return { status: "ambiguous", candidates: exact.map((e) => ({ id: e.id, content: excerpt(e.content) })) };
-  }
+  // 整条精确匹配：内容完全相同的重复条目视作同一条（第一条优先，对齐 Hermes `_find_unique_match`），
+  // 否则历史重复条目会让本来无歧义的 remove/patch 永远报 ambiguous。
+  if (exact.length > 0) return { status: "matched", entry: exact[0], exact: true };
 
   const substring = entries.filter((e) => e.content.includes(needle));
   if (substring.length === 1) return { status: "matched", entry: substring[0], exact: false };
   if (substring.length > 1) {
     return { status: "ambiguous", candidates: substring.map((e) => ({ id: e.id, content: excerpt(e.content) })) };
+  }
+
+  // 字节子串零命中时再走排版折叠兜底（至少含一个字母/数字/汉字，避免纯标点整库模糊命中）
+  const foldedNeedle = normalizeMemoryTextForMatch(needle);
+  if (/\p{L}|\p{N}/u.test(foldedNeedle)) {
+    const folded = entries.filter((e) => normalizeMemoryTextForMatch(e.content).includes(foldedNeedle));
+    if (folded.length === 1) return { status: "matched", entry: folded[0], exact: false };
+    if (folded.length > 1) {
+      return { status: "ambiguous", candidates: folded.map((e) => ({ id: e.id, content: excerpt(e.content) })) };
+    }
   }
 
   return { status: "not_found", nearest: findNearestMemory(entries, needle) };
@@ -107,7 +136,10 @@ export function findNearestMemory<T extends MemoryMatchTarget>(
   return { id: best.id, content: excerpt(best.content) };
 }
 
-/** 统计子串出现次数（用于 patch 的 old_string 必须恰好出现一次） */
+/**
+ * 统计子串出现次数（含重叠，对标 Hermes `_span_occurrences`：`"00"` 在 `"1000"` 中出现 2 次）。
+ * 用于 patch 的 old_string 必须恰好出现一次。
+ */
 export function countOccurrences(haystack: string, needle: string): number {
   if (!needle) return 0;
   let count = 0;
@@ -116,7 +148,7 @@ export function countOccurrences(haystack: string, needle: string): number {
     const idx = haystack.indexOf(needle, from);
     if (idx === -1) break;
     count++;
-    from = idx + needle.length;
+    from = idx + 1;
   }
   return count;
 }

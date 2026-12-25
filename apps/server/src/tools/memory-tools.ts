@@ -111,10 +111,28 @@ export function registerMemoryTools(executor: AgentModelExecutor): void {
       .filter(Boolean);
     const importance = Math.max(0, Math.min(parseFloat(String(params.importance ?? "0.5")) || 0.5, 1.0));
 
-    const { memoryHub } = getMemoryServices(executor);
+    const { memoryHub, longTerm } = getMemoryServices(executor);
     if (!memoryHub) return { success: false, error: "Memory service not available" };
 
     try {
+      // 幂等：同内容已存在时不重复入库（对齐 Hermes add 的 "Entry already exists" 不变量），
+      // 否则反复 add 同一事实会积累整文重复条目并污染检索结果。
+      const trimmed = content.trim();
+      if (trimmed && longTerm) {
+        const existing = (await longTerm.getAll()) as MemoryEntry[];
+        const dup = existing.find((e) => e.content.trim() === trimmed);
+        if (dup) {
+          return {
+            success: true,
+            unchanged: true,
+            message: `Entry already exists (no duplicate added). (id: ${dup.id})`,
+            id: dup.id,
+            type: dup.type,
+            content: dup.content.slice(0, 200),
+          };
+        }
+      }
+
       const entry = await memoryHub.remember({
         type,
         content,
@@ -199,7 +217,13 @@ export function registerMemoryTools(executor: AgentModelExecutor): void {
 
       const occurrences = countOccurrences(targetEntry.content, oldString);
       if (occurrences === 0) {
-        return { success: false, error: `old_string not found in memory entry "${targetEntry.id}"`, id: targetEntry.id };
+        // 条目靠排版折叠命中，但精确片段在条目内不存在（弯引号/长破折号/重排换行）：如实指出并附当前全文供逐字复制
+        return {
+          success: false,
+          error: `Entry matched by typography-folded text, but exact span old_string was not found in memory entry "${targetEntry.id}". Copy the exact span from the current entry, including spaces, line breaks and punctuation, then retry.`,
+          id: targetEntry.id,
+          current_content: targetEntry.content.slice(0, 1000),
+        };
       }
       if (occurrences > 1) {
         return {

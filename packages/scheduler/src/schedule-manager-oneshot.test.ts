@@ -78,43 +78,78 @@ describe("ScheduleManager 一次性任务 runAt 时区落盘（R23A）", () => {
   const readTasks = (): ScheduledTask[] =>
     JSON.parse(fs.readFileSync(tasksFile(), "utf-8")) as ScheduledTask[];
 
+  /**
+   * 该时区里「约 1 小时后」的 naive 墙上钟（YYYY-MM-DDTHH:mm:00，无偏移）。
+   * ★ R42：createTask 现在拒绝「已过去超过 120 秒」的 runAt（hermes 一次性宽限），
+   *   旧测试用固定过去的 2026-12-04 戳会被正确拒绝。naive 串必须按**任务时区**的
+   *   墙上钟取未来（用 UTC 钟 +1h 在 UTC+8 时区就是 7 小时前），偏移断言从解析结果反推。
+   */
+  const naiveInAnHour = (tz: string): string => {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: tz, hour12: false,
+      year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+    }).formatToParts(new Date(Date.now() + 3_600_000));
+    const get = (type: string): string => parts.find((p) => p.type === type)?.value ?? "";
+    return `${get("year")}-${get("month")}-${get("day")}T${String(Number(get("hour")) % 24).padStart(2, "0")}:${get("minute")}:00`;
+  };
+
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sched-oneshot-"));
     registry = new ServiceRegistry();
     eventBus = new EventBus();
   });
 
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
   it("naive runAt + task.timezone：落盘钉死为 Z 形（重启重挂不二次解释）", () => {
     const m = new ScheduleManager(registry, eventBus, { dataDir: tmpDir });
+    const naive = naiveInAnHour("Asia/Hong_Kong");
+    const expected = new Date(resolveOneShotRunAtMs(naive, "Asia/Hong_Kong")).toISOString();
     const task = m.createTask({
       name: "tz-once",
-      runAt: "2026-12-04T09:00:00",
+      runAt: naive,
       timezone: "Asia/Hong_Kong",
       handlerType: "custom",
     });
-    expect(task.runAt).toBe("2026-12-04T01:00:00.000Z");
-    expect(task.nextRun?.toISOString()).toBe("2026-12-04T01:00:00.000Z");
-    expect(readTasks()[0].runAt).toBe("2026-12-04T01:00:00.000Z");
+    expect(task.runAt).toBe(expected);
+    expect(task.nextRun?.toISOString()).toBe(expected);
+    expect(readTasks()[0].runAt).toBe(expected);
   });
 
   it("绝对 runAt 原样落盘（Z 形不变形）", () => {
     const m = new ScheduleManager(registry, eventBus, { dataDir: tmpDir });
-    const abs = "2026-12-04T09:00:00Z";
+    const abs = new Date(Date.now() + 3_600_000).toISOString();
     const task = m.createTask({ name: "abs-once", runAt: abs, handlerType: "custom" });
-    expect(task.runAt).toBe("2026-12-04T09:00:00.000Z");
+    expect(task.runAt).toBe(abs);
+  });
+
+  it("★ R42：runAt 已过去超过 120 秒 → createTask/updateTask 拒绝（hermes 一次性宽限）", () => {
+    const m = new ScheduleManager(registry, eventBus, { dataDir: tmpDir });
+    const longPast = new Date(Date.now() - 10 * 60_000).toISOString();
+    expect(() => m.createTask({ name: "stale", runAt: longPast, handlerType: "custom" })).toThrow(/120 秒/);
+    // 宽限内（30 秒前）仍允许创建并立即补跑
+    const recentPast = new Date(Date.now() - 30_000).toISOString();
+    expect(() => m.createTask({ name: "recent", runAt: recentPast, handlerType: "custom" })).not.toThrow();
+    // updateTask 同一宽限门
+    const rec = m.createTask({ name: "rec", cronExpression: "0 0 1 1 *", handlerType: "custom" });
+    expect(() => m.updateTask(rec.id, { runAt: longPast })).toThrow(/120 秒/);
   });
 
   it("updateTask naive runAt 按「本次有效时区」钉死落盘", () => {
     const m = new ScheduleManager(registry, eventBus, { dataDir: tmpDir });
     m.createTask({ name: "rec", cronExpression: "0 0 1 1 *", handlerType: "custom" });
     const task = m.listTasks()[0]!;
+    const naive = naiveInAnHour("America/Los_Angeles");
+    const expected = new Date(resolveOneShotRunAtMs(naive, "America/Los_Angeles")).toISOString();
     const updated = m.updateTask(task.id, {
-      runAt: "2026-12-04T09:00:00",
+      runAt: naive,
       timezone: "America/Los_Angeles",
     })!;
-    expect(updated.runAt).toBe("2026-12-04T17:00:00.000Z");
+    expect(updated.runAt).toBe(expected);
     // 落盘即 Z 形，重启读盘不再解释
-    expect(readTasks()[0].runAt).toBe("2026-12-04T17:00:00.000Z");
+    expect(readTasks()[0].runAt).toBe(expected);
   });
 });
 

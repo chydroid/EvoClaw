@@ -178,3 +178,41 @@ describe("CrossProcessLock", () => {
     }
   }, 15_000);
 });
+
+// ★ R42：wx 创建与内容写入之间的「空文件」窗口不得触发盲删（双持临界区根因，
+// v14 压测实测 16 进程×25 丢更新）。读侧遇到空/半截 JSON 只等待；只有长时间
+// 损坏（>60s，创建者死在写入中途）才按 mtime 复核后清理。
+describe("CrossProcessLock — 空/损坏锁文件读侧语义（R42）", () => {
+  it("活 pid + 新鲜 mtime 的空锁文件：不盲删，等待到超时", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cpl-r42-"));
+    try {
+      const lockPath = path.join(dir, "empty.lock");
+      // 0 字节（模拟 wx 刚创建、内容尚未写入的窗口），mtime 为当前时刻
+      fs.writeFileSync(lockPath, "");
+      const lock = new CrossProcessLock(dir, "empty");
+      const start = Date.now();
+      await expect(lock.acquire(400)).rejects.toThrow(/timed out/i);
+      // 读侧从未删除过该文件（不是 stale 抢占）
+      expect(fs.existsSync(lockPath)).toBe(true);
+      expect(Date.now() - start).toBeGreaterThanOrEqual(300);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("损坏锁文件 mtime 超过 60s：按陈旧锁清理后可正常获取", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cpl-r42b-"));
+    try {
+      const lockPath = path.join(dir, "dead.lock");
+      fs.writeFileSync(lockPath, "{ half");
+      const old = new Date(Date.now() - 120_000);
+      fs.utimesSync(lockPath, old, old);
+      const lock = new CrossProcessLock(dir, "dead");
+      await expect(lock.acquire(5_000)).resolves.toBeUndefined();
+      lock.release();
+      expect(fs.existsSync(lockPath)).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

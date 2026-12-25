@@ -460,10 +460,14 @@ export class SkillCurator {
     }
   }
 
+  /** 损坏隔离后拒绝覆盖对应文件（直到有人工恢复或显式清除隔离标志），避免空内存态冲掉全量历史 */
+  private usageLoadCorrupted = false;
+  private evolutionsLoadCorrupted = false;
+
   /** 从 usage.json 加载使用统计。 */
   private loadUsage(): void {
+    const filePath = path.join(this.storeDir, "usage.json");
     try {
-      const filePath = path.join(this.storeDir, "usage.json");
       if (!fs.existsSync(filePath)) return;
       const raw = fs.readFileSync(filePath, "utf-8");
       const data = JSON.parse(raw) as { usage?: SkillUsageStats[] };
@@ -475,12 +479,24 @@ export class SkillCurator {
         }
       }
     } catch (err) {
-      process.stderr.write(`[SkillCurator] Failed to load usage stats: ${err instanceof Error ? err.message : String(err)}\n`);
+      this.usageLoadCorrupted = true;
+      this.quarantineCorruptFile(filePath, err);
+    }
+  }
+
+  private quarantineCorruptFile(filePath: string, err: unknown): void {
+    try {
+      const bak = `${filePath}.corrupt-${new Date().toISOString().replace(/[:.]/g, "-")}.bak`;
+      if (fs.existsSync(filePath)) fs.copyFileSync(filePath, bak);
+      process.stderr.write(`[SkillCurator] Corrupt JSON quarantined to ${bak}; refusing overwrite until recovered: ${err instanceof Error ? err.message : String(err)}\n`);
+    } catch (qerr) {
+      process.stderr.write(`[SkillCurator] Failed to quarantine corrupt file: ${qerr instanceof Error ? qerr.message : String(qerr)}\n`);
     }
   }
 
   /** 原子写入 usage.json（CrossProcessLock 保护并发）。 */
   private async persistUsage(): Promise<void> {
+    if (this.usageLoadCorrupted) return;
     if (!fs.existsSync(this.storeDir)) {
       fs.mkdirSync(this.storeDir, { recursive: true });
     }
@@ -1857,6 +1873,7 @@ export class SkillCurator {
 
   /** 将演化记录持久化到磁盘（atomicWriteFile + CrossProcessLock 保护并发）。 */
   private async persistToDisk(): Promise<void> {
+    if (this.evolutionsLoadCorrupted) return;
     try {
       if (!fs.existsSync(this.storeDir)) {
         fs.mkdirSync(this.storeDir, { recursive: true });
@@ -1887,8 +1904,8 @@ export class SkillCurator {
 
   /** 从磁盘加载演化记录。 */
   private loadFromDisk(): void {
+    const filePath = path.join(this.storeDir, "evolutions.json");
     try {
-      const filePath = path.join(this.storeDir, "evolutions.json");
       if (!fs.existsSync(filePath)) return;
       const raw = fs.readFileSync(filePath, "utf-8");
       const data = JSON.parse(raw) as {
@@ -1928,7 +1945,8 @@ export class SkillCurator {
         this.evolutionRecords = data.records.slice(-5000);
       }
     } catch (err) {
-      process.stderr.write(`[SkillCurator] Failed to load evolutions from disk: ${err instanceof Error ? err.message : String(err)}\n`);
+      this.evolutionsLoadCorrupted = true;
+      this.quarantineCorruptFile(filePath, err);
     }
   }
 

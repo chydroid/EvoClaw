@@ -150,7 +150,12 @@ export class HealthAggregator extends EventEmitter {
     component.status = status;
     component.lastCheckedAt = Date.now();
     if (options?.responseTimeMs !== undefined) component.responseTimeMs = options.responseTimeMs;
+    // ★ R42：错误文本跟随状态——恢复 ok/degraded 时清除陈旧错误。
+    //   旧实现只在 options.error !== undefined 时写入，恢复后 component.error 永不
+    //   清除：/api/health 与 K8s summary 长期挂着上一次故障的错误文案。
+    //   明确传入 error 时以调用方为准；否则 ok/degraded 无错误可报 → 清空。
     if (options?.error !== undefined) component.error = options.error;
+    else if (status !== "down") component.error = undefined;
     if (options?.metadata) component.metadata = { ...component.metadata, ...options.metadata };
 
     // Record transition

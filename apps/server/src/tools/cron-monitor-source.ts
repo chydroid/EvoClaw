@@ -15,10 +15,9 @@
  *    输出上限，不是内容完整性强约束）。SSRF 服务未注册时 fail-closed。
  */
 
-import { execFile } from "child_process";
 import { getWorkspaceDir, type ServiceRegistry } from "@evoclaw/core";
 import { isSchedulerCommandBlocked } from "./scheduler-shell-safety";
-import { isExecTimeout, describeExecFailure, type ExecFailureLike } from "./exec-outcome";
+import { runScriptWithTreeKill } from "./scheduler-script-runner";
 
 /** hermes URL_TIMEOUT_SECONDS=30 */
 const MONITOR_URL_TIMEOUT_MS = 30_000;
@@ -70,41 +69,21 @@ async function runMonitorScript(taskId: string, script: string): Promise<Monitor
   if (isSchedulerCommandBlocked(script)) {
     return { ok: false, error: `monitorScript blocked by safety filter: matched dangerous pattern` };
   }
-  const shell = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
   const workspaceDir = getWorkspaceDir();
   // hermes 容器规则：源脚本与 shell handler 同 cwd 约束（workspace 内）
   const cwd = workspaceDir;
   try {
-    const { stdout, stderr, timedOut, exitedZero } = await new Promise<{ stdout: string; stderr: string; timedOut: boolean; exitedZero: boolean }>((resolve) => {
-      execFile(
-        shell,
-        [process.platform === "win32" ? "/c" : "-c", script],
-        { cwd, timeout: MONITOR_SCRIPT_TIMEOUT_MS, maxBuffer: MONITOR_SCRIPT_MAX_BUFFER },
-        (err, so, se) => {
-          // ★ 2026-12-19 审计（假成功）：判超时**只能**看 `timedOut===true || killed===true`。
-          //   Node 24 实测：真超时 → timedOut=undefined, killed=true, signal=SIGTERM。
-          //   旧判据只看 `err.timedOut`，在 Node 24 上恒为 undefined → **真超时被判成功**
-          //   （`{ok:true, output:""}`）→ monitor 源失败被静默吞成「无变化」，
-          //   首跑还会把空输出写成基线 hash，之后真实变化也永远不再触发 agent。
-          //   判据单点真相见 exec-outcome.ts。
-          const execErr = err as ExecFailureLike | null;
-          const isTimeout = isExecTimeout(execErr);
-          // 退出码 0 时 Node 回调 err=null（即便 stderr 有内容）；用 err===null
-          // 记录「干净退出」，与 stderr 是否为空彻底解耦。
-          const exitedZero = err === null;
-          if (err && !isTimeout) {
-            // 非零退出 = 源失败（hermes source failure = ERROR, never a change）
-            // ★ 同批审计：非零退出时 `se` 是空串（非 nullish），`se ?? err.message` 会
-            //   把 err.message 丢掉 → 无 stderr 的失败（如 `exit 3`）stdout/stderr 双空，
-            //   下游 `stderr.trim()` 判空 → 同样被判成 `{ok:true}` 假成功。
-            //   describeExecFailure 保留真实 stderr 优先，err.message（含退出码/信号）兜底。
-            resolve({ stdout: String(so ?? ""), stderr: describeExecFailure(se, execErr), timedOut: false, exitedZero });
-          } else {
-            resolve({ stdout: String(so ?? ""), stderr: String(se ?? ""), timedOut: isTimeout, exitedZero });
-          }
-        }
-      );
-    });
+    // ★ R42（hermes `_terminate_cron_script_tree`）：与 shell handler 同款——
+    //   detached spawn + 超时进程树击杀。monitor 每 tick 都跑，泄漏的孙进程
+    //   会按 tick 频率线性累加（旧 execFile 只杀顶层 sh）。
+    //   假成功判据修复保留：超时单独成态（旧实现 `err.timedOut` 在 Node 24
+    //   恒为 undefined → 真超时判成功）；非零退出经 describeExecFailure 兜底
+    //   （见 exec-outcome / scheduler-script-runner）。
+    const outcome = await runScriptWithTreeKill(script, { cwd, timeoutMs: MONITOR_SCRIPT_TIMEOUT_MS, maxBuffer: MONITOR_SCRIPT_MAX_BUFFER });
+    const stdout = outcome.stdout;
+    const stderr = outcome.stderr;
+    const timedOut = outcome.timedOut;
+    const exitedZero = outcome.exitedZero;
     if (timedOut) {
       return { ok: false, error: `monitorScript timed out after ${MONITOR_SCRIPT_TIMEOUT_MS}ms (task "${taskId}")` };
     }

@@ -246,3 +246,35 @@ describe("HealthAggregator", () => {
     });
   });
 });
+// ★ R42：错误文本必须跟随状态——恢复 ok 时清除陈旧错误。
+describe("HealthAggregator — 陈旧错误清除（R42）", () => {
+  it("down(error) → ok：component.error 清空，/api/health 不再挂旧错误", () => {
+    const ha = new HealthAggregator();
+    ha.registerComponent("ch", "channel", async () => ({ ok: true }));
+    ha.updateComponentHealth("ch", "down", { error: "connection refused" });
+    expect(ha.getComponent("ch")?.error).toBe("connection refused");
+    ha.updateComponentHealth("ch", "ok");
+    expect(ha.getComponent("ch")?.error).toBeUndefined();
+  });
+
+  it("checkComponent 失败后恢复成功：error 清空", async () => {
+    let ok = false;
+    const ha = new HealthAggregator();
+    ha.registerComponent("db", "database", async () => (ok ? { ok: true } : { ok: false, error: "pool exhausted" }));
+    await ha.checkComponent("db");
+    expect(ha.getComponent("db")?.error).toBe("pool exhausted");
+    ok = true;
+    await ha.checkComponent("db");
+    const c = ha.getComponent("db")!;
+    expect(c.status).toBe("ok");
+    expect(c.error).toBeUndefined();
+    expect(ha.getK8sSummary().checks[0].error).toBeUndefined();
+  });
+
+  it("明确传入 error 时以调用方为准（degraded 也可带错误）", () => {
+    const ha = new HealthAggregator();
+    ha.registerComponent("q", "queue", async () => ({ ok: true }));
+    ha.updateComponentHealth("q", "degraded", { error: "backlog > 1000" });
+    expect(ha.getComponent("q")?.error).toBe("backlog > 1000");
+  });
+});

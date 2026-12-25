@@ -2684,11 +2684,16 @@ export class AgentModelExecutor {
     }
 
     // ── Steer: check for real-time instructions ──
+    // ★ R42：独立变量。旧写法把 steer 消息追加进 planContext，而下方规划块
+    // （activePlan / generatePlan 分支）用 `planContext = formatPlanForContext(...)`
+    // **整体覆盖**——首轮注入的实时指令在存在执行计划时被静默丢弃。
+    // 实时指令与计划块语义不同（用户指令 > 计划），必须单独进动态尾。
     let planContext = "";
+    let steerContext = "";
     if (this.steerManager) {
       const steerMessage = this.steerManager.formatSteerMessage(sessionId);
       if (steerMessage) {
-        planContext += "\n\n" + steerMessage;
+        steerContext = steerMessage;
       }
     }
 
@@ -3421,10 +3426,13 @@ export class AgentModelExecutor {
     }
 
     // ── Stale Context: warn about expired tool results ──
+    // ★ R42：同 steer——旧写法追加进 planContext，会被下方规划块的
+    //   `planContext = formatPlanForContext(...)` 整体覆盖（有计划时陈旧警告丢失）。
+    let staleContext = "";
     if (this.staleContextManager) {
       const staleWarnings = this.staleContextManager.generateStaleWarnings(sessionId);
       if (staleWarnings.length > 0) {
-        planContext += "\n\n" + staleWarnings.join("\n");
+        staleContext = staleWarnings.join("\n");
       }
     }
 
@@ -3577,7 +3585,9 @@ export class AgentModelExecutor {
       dateContext,
       personaContext,
       memoryContext,
+      steerContext,
       planContext ? "\n\n[执行计划]\n" + planContext : "",
+      staleContext ? "\n\n[上下文陈旧警告]\n" + staleContext : "",
       chainContext,
       // before_agent_start 插件追加的上下文（如跨会话记忆恢复）。
       // 放在动态尾而非稳定主体，保持前缀缓存逐轮字节恒定。

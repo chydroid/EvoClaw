@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
-import { DeadLetterQueue, DeadLetter } from "./dead-letter-queue";
+import { DeadLetterQueue, DeadLetter, classifySendFailure } from "./dead-letter-queue";
 
 function makeEntry(overrides?: Partial<Omit<DeadLetter, "id" | "deadLetteredAt" | "replayed">>): Omit<DeadLetter, "id" | "deadLetteredAt" | "replayed"> {
   return {
@@ -348,5 +348,16 @@ describe("DeadLetterQueue", () => {
     it("getUnreplayed returns empty array", () => {
       expect(dlq.getUnreplayed()).toEqual([]);
     });
+  });
+});
+// ★ R42：投递失败归类——此前生产唯一写入点恒写 "unknown"。
+describe("classifySendFailure", () => {
+  it("确定性映射到封闭联合", () => {
+    expect(classifySendFailure("HTTP 429 Too Many Requests")).toBe("rate_limit");
+    expect(classifySendFailure("Timeout after 30s")).toBe("timeout");
+    expect(classifySendFailure("401 Unauthorized")).toBe("auth");
+    expect(classifySendFailure("getaddrinfo ENOTFOUND api.telegram.org")).toBe("network");
+    expect(classifySendFailure("message too long")).toBe("invalid_content");
+    expect(classifySendFailure("something odd happened")).toBe("unknown");
   });
 });
