@@ -1,7 +1,12 @@
 name: Labeler
 
 on:
-  pull_request_target:
+  # 用 pull_request 而非 pull_request_target：后者在本仓库策略下启动即失败
+  # （实测 CI 运行 startup_failure、0 个 job，诊断 run 51716922973；改
+  # pull_request / push 同样内容立即 success，验证 run 51742417510）。
+  # pull_request_target 只为跨 fork 不可信代码的写权限场景而设，本工作流
+  # 只在 GitHub 托管侧跑 labeler，用默认分支上下文也足够。
+  pull_request:
     types: [opened, synchronize, reopened]
 
 permissions:
