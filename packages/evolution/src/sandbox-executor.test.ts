@@ -121,6 +121,31 @@ describe("SandboxExecutor", () => {
     expect(result.testResults[0].passed).toBe(true);
   });
 
+  it("expectedOutput 按语义深比较：对象键序不同不算失败，值不同才算（v47 回归）", async () => {
+    const { executor } = setup();
+    const candidate = makeCandidate({
+      codeArtifacts: [
+        {
+          name: "handler.js",
+          language: "javascript",
+          source: "module.exports.handler = () => ({ a: 1, b: [1, 2] });",
+          tests: "",
+          dependencies: [],
+        },
+      ],
+    });
+
+    const reordered = await executor.execute(candidate, [
+      { name: "key-order", input: null, expectedOutput: { b: [1, 2], a: 1 } },
+    ]);
+    expect(reordered.testResults[0].passed).toBe(true);
+
+    const changed = await executor.execute(candidate, [
+      { name: "changed-value", input: null, expectedOutput: { b: [2, 1], a: 1 } },
+    ]);
+    expect(changed.testResults[0].passed).toBe(false);
+  });
+
   it("require 白名单外模块被拒绝（宿主 require 不逃逸进沙箱）", async () => {
     const { executor } = setup();
     const candidate = makeCandidate({

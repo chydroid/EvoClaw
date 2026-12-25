@@ -3,7 +3,23 @@
  * 语法检查语义 → 脚本不执行。scriptInvocation 按解释器选正确标志。
  */
 import { describe, it, expect } from "vitest";
-import { scriptInvocation, buildSingularityExecArgs } from "./cloud-sandboxes";
+import { scriptInvocation, buildSingularityExecArgs, joinApiUrl } from "./cloud-sandboxes";
+
+describe("joinApiUrl：基地址拼接（v47 回归：尾斜杠不得拼出双斜杠）", () => {
+  it("无尾斜杠原样拼接", () => {
+    expect(joinApiUrl("https://api.daytona.io", "/v0/sandboxes")).toBe("https://api.daytona.io/v0/sandboxes");
+  });
+
+  it("有尾斜杠（含多个）先剥掉再拼", () => {
+    expect(joinApiUrl("https://gw.local/", "/v0/sandboxes")).toBe("https://gw.local/v0/sandboxes");
+    expect(joinApiUrl("https://gw.local///", "/v0/sandboxes")).toBe("https://gw.local/v0/sandboxes");
+  });
+
+  it("路径缺前导斜杠与带前导斜杠等价；空 base 只剩路径", () => {
+    expect(joinApiUrl("https://gw.local", "v0/x")).toBe("https://gw.local/v0/x");
+    expect(joinApiUrl("", "/v0/x")).toBe("/v0/x");
+  });
+});
 
 describe("审计 2026-12-24 P1-2：云端沙箱脚本调用", () => {
   it("python/python3 使用 -c", () => {

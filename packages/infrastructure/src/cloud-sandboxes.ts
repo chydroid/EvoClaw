@@ -53,6 +53,18 @@ function shellQuote(arg: string): string {
 }
 
 /**
+ * 基地址 + 路径拼接（对齐 core `buildChatCompletionsUrl` 的尾斜杠语义）。
+ *
+ * 回归（v47 压测同族）：`${base}/v0/...` 在 DAYTONA_API_URL 带尾斜杠时拼出
+ * `//v0/...`，部分网关按双斜杠路由失败；base 是 origin，路径必须由这里拼。
+ */
+export function joinApiUrl(baseUrl: string, apiPath: string): string {
+  const base = (baseUrl || "").trim().replace(/\/+$/, "");
+  const tail = apiPath.startsWith("/") ? apiPath : `/${apiPath}`;
+  return `${base}${tail}`;
+}
+
+/**
  * 解释器 + 内联脚本 → 命令行参数。
  * ★ 审计 2026-12-24（P1-2）：python 没有 -e 选项（`python -e` 报 Unknown option，
  *   脚本从不执行）；node 的 -c 只做语法检查不执行。旧实现统一用 "-c" 让云端
@@ -394,7 +406,7 @@ export class DaytonaSandboxBackend implements ISandboxBackend {
   }
 
   private async createSandbox(): Promise<string> {
-    const res = await fetch(`${this.baseUrl}/v0/sandboxes`, {
+    const res = await fetch(joinApiUrl(this.baseUrl, "/v0/sandboxes"), {
       method: "POST",
       headers: { "Authorization": `Bearer ${this.apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({ image: this.image }),
@@ -410,7 +422,7 @@ export class DaytonaSandboxBackend implements ISandboxBackend {
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     timer.unref?.();
     try {
-      const res = await fetch(`${this.baseUrl}/v0/sandboxes/${sandboxId}/exec`, {
+      const res = await fetch(joinApiUrl(this.baseUrl, `/v0/sandboxes/${sandboxId}/exec`), {
         method: "POST",
         headers: { "Authorization": `Bearer ${this.apiKey}`, "Content-Type": "application/json" },
         body: JSON.stringify({ command: cmd }),
@@ -424,7 +436,7 @@ export class DaytonaSandboxBackend implements ISandboxBackend {
   }
 
   private async daytonaStop(sandboxId: string): Promise<void> {
-    await fetch(`${this.baseUrl}/v0/sandboxes/${sandboxId}/stop`, {
+    await fetch(joinApiUrl(this.baseUrl, `/v0/sandboxes/${sandboxId}/stop`), {
       method: "POST",
       headers: { "Authorization": `Bearer ${this.apiKey}` },
     });
