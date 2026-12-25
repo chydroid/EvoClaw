@@ -112,6 +112,10 @@ export default defineConfig({
       "@evoclaw/reporting": resolve(__dirname, "packages/reporting/src"),
       "@evoclaw/intelligence": resolve(__dirname, "packages/intelligence/src"),
       "@evoclaw/plugin-sdk": resolve(__dirname, "packages/plugin-sdk/src"),
+      // 该包只有 dist 入口且 dist 被 gitignore：CI 的 test 任务不 build，
+      // agent 的 claude-code.plugin 裸 import 它会 MODULE_NOT_FOUND，
+      // 连带整片 import ./plugins 的测试失败。源码只依赖 @evoclaw/core（已别名）。
+      "@evoclaw/claude-code-tools": resolve(__dirname, "packages/claude-code-tools/src"),
     },
   },
 });

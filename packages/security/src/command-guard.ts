@@ -337,8 +337,11 @@ const _WRAPPER_QUERY_OPTIONS: Record<string, ReadonlySet<string>> = {
  *  读下一个词作会话名过滤，从不启动程序。 */
 const _SCREEN_LIST_RE = /-(?:(?![ScehpstT])[A-Za-z])*?l[si][A-Za-z]*|-wipe/;
 
-/** GNU timeout 时长词：可带 `+`、十/十六进制/科学计数、`inf`、s/m/h/d 后缀。 */
-const _WRAPPER_DURATION_RE = /^\+?(?:(?i:inf(?:inity)?)|0[xX][0-9a-fA-F]+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)[smhd]?$/;
+/** GNU timeout 时长词：可带 `+`、十/十六进制/科学计数、`inf`、s/m/h/d 后缀。
+ *  大小写不敏感只作用于 inf 段，用显式大小写组合表达——JS 正则不支持内联
+ *  标志组 `(?i:...)`：V8 的 Node 24 恰好接受，Node 22 抛 SyntaxError，
+ *  会让所有 import 本模块的测试在 CI 的 22 矩阵上整片失败。 */
+const _WRAPPER_DURATION_RE = /^\+?(?:[iI][nN][fF](?:[iI][nN][iI][tT][yY])?|0[xX][0-9a-fA-F]+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)[smhd]?$/;
 
 /** 包装器的数值操作数：纯整数（nice -n、ionice -n、sudo -C）。 */
 const _WRAPPER_NUMBER_RE = /^[+-]?\d+$/;

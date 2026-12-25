@@ -40,6 +40,39 @@ export function buildAutoCommitMessage(userMessage: string, agentResponse: strin
   return `${msgSubject}${msgBody}`;
 }
 
+const FALLBACK_IDENTITY = {
+  name: "EvoClaw Auto-Commit",
+  email: "auto-commit@evoclaw.local",
+} as const;
+
+/**
+ * git 提交身份兜底。
+ *
+ * ★ CI 实证（GitHub Actions 干净 runner）：git config 无 user.name/user.email，
+ *   `git commit` 直接 `Author identity unknown` 退出 128，自动提交整条失败。
+ *   这里只在仓库配置**缺失**时注入环境变量兜底；用户已配置的身份保持原样。
+ */
+function resolveIdentityEnv(repoRoot: string): NodeJS.ProcessEnv {
+  const read = (key: string): string => {
+    try {
+      return String(
+        execFileSync("git", ["config", "--get", key], { cwd: repoRoot, encoding: "utf-8", stdio: "pipe" }),
+      ).trim();
+    } catch {
+      return "";
+    }
+  };
+  const name = read("user.name") || process.env.GIT_AUTHOR_NAME || "";
+  const email = read("user.email") || process.env.GIT_AUTHOR_EMAIL || "";
+  if (name && email) return {};
+  return {
+    GIT_AUTHOR_NAME: name || FALLBACK_IDENTITY.name,
+    GIT_AUTHOR_EMAIL: email || FALLBACK_IDENTITY.email,
+    GIT_COMMITTER_NAME: name || FALLBACK_IDENTITY.name,
+    GIT_COMMITTER_EMAIL: email || FALLBACK_IDENTITY.email,
+  };
+}
+
 /**
  * 每次 agent 任务完成后自动 commit 所有变更。
  *
@@ -69,6 +102,7 @@ export function autoCommit(
     execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", message], {
       cwd: repoRoot,
       stdio: "pipe",
+      env: { ...process.env, ...resolveIdentityEnv(repoRoot) },
     });
     return { committed: true, message };
   } catch (err) {

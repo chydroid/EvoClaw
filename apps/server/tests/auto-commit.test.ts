@@ -86,6 +86,42 @@ describe("auto-commit shell 转义回归", () => {
       fs.rmSync(plain, { recursive: true, force: true });
     }
   });
+
+  it("仓库未配置 user.name/email 时用兜底身份提交（CI 干净 runner 回归）", () => {
+    // 隔离全局/系统配置 + 清掉环境身份，复现 GitHub Actions runner：
+    // `git commit` 无身份会以 128 退出 "Author identity unknown"。
+    const emptyGlobal = path.join(dir, "empty-gitconfig");
+    fs.writeFileSync(emptyGlobal, "");
+    const saved = { ...process.env };
+    const keys = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"];
+    for (const k of keys) delete process.env[k];
+    process.env.GIT_CONFIG_GLOBAL = emptyGlobal;
+    process.env.GIT_CONFIG_NOSYSTEM = "1";
+    try {
+      fs.writeFileSync(path.join(dir, "work.txt"), "done\n");
+      const r = autoCommit(dir, "u", "r");
+      expect(r.committed, r.error).toBe(true);
+      // `git config --get` 未设置时退出码 1，先确认仓库配置确实为空
+      const configured = (() => {
+        try { return execFileSync("git", ["config", "--get", "user.name"], { cwd: dir, encoding: "utf-8" }).trim(); }
+        catch { return ""; }
+      })();
+      expect(configured).toBe("");
+      const log = execFileSync("git", ["log", "-1", "--format=%an <%ae>"], {
+        cwd: dir,
+        encoding: "utf-8",
+        env: { ...process.env, GIT_CONFIG_GLOBAL: emptyGlobal, GIT_CONFIG_NOSYSTEM: "1" },
+      }).trim();
+      expect(log).toBe("EvoClaw Auto-Commit <auto-commit@evoclaw.local>");
+    } finally {
+      for (const k of keys) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+      delete process.env.GIT_CONFIG_GLOBAL;
+      delete process.env.GIT_CONFIG_NOSYSTEM;
+    }
+  });
 });
 
 describe("isAutoCommitEnabled 开关（默认关闭，hermes 对齐）", () => {

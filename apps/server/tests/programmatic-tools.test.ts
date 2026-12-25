@@ -256,8 +256,13 @@ describe("execute_code — programmatic RPC 加固（P1）", () => {
     expect(result.success).toBe(true);
 
     const auditPath = path.resolve(__dirname, "../../../data/logs/programmatic-calls.jsonl");
+    // 干净检出（CI）下 data/logs/ 不存在；产品侧会 mkdir，这里再兜底一次，
+    // 避免断言只是「读文件」就炸成 ENOENT 掩盖真正的审计内容问题。
+    fs.mkdirSync(path.dirname(auditPath), { recursive: true });
     const lines = fs.readFileSync(auditPath, "utf-8").trim().split("\n");
-    const record = lines.map((l) => JSON.parse(l)).find((r) => r.runId === runId);
+    const records = lines.map((l) => JSON.parse(l)).filter((r) => r.runId === runId);
+    expect(records.length).toBeGreaterThan(0);
+    const record = records[records.length - 1];
     expect(record).toBeDefined();
     expect(record.sessionId).toBe("sess-p1");
     expect(record.rpcRunTag).toHaveLength(12);
