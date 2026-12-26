@@ -2,6 +2,31 @@
 
 本文件是 EvoClaw **唯一**的版本变更记录。
 
+## [0.93.9] - 2026-12-26
+
+**Hermes 第 44 轮对齐：回合内溢出压缩不再丢弃本回合工具进展（防重复副作用 + 压缩救回真正压力源）+ usage anchor 绑定同源修复**
+
+### 根因
+
+- **回合内溢出压缩丢进展**：`llm-caller.ts` 回合内溢出恢复分支在 `compactConversationHistory` 生效后，按持久 `rebuiltHistory`（只有 user/assistant 文本对）整体重建 `conversationMessages`，把本回合已积累的工具进展（assistant `tool_calls` + tool 结果，含更早 provider 的接力段）整段丢弃。后果：模型被迫**重跑本回合所有工具**（重复副作用 + 延迟），且 `requestTokensEst` 本就算自含工具行的 `callMessages`，压缩只改写了持久 history，救不回真正的压力源，可能压缩完仍溢出、再压缩。hermes `_project_instead_of_summary` / `excerpt_running_turn` 的取舍是「保留调用与结构、正文换成可恢复 stub」（提交 `c4c5b85b80a`、`7b0e5d8c433`、`9582af713bd` 等）。
+- **usage anchor 绑定陈旧引用**：捕获锚时用回合开头的局部 `history` 快照，而本回合 round-0 的 pruner/CPM 写回已把 `conversationHistory` 替换为裁剪后的新数组。锚绑定旧引用 → 指纹从捕获起就与消费方（`needsCompaction` 读 Map）不一致 → **锚对有 history 裁剪的会话静默失效**，退回 `chars×0.25` 全量估算（R11 GAP-1 要避免的 CJK 低估路径）。
+
+### 修法
+
+- **保留本回合进展（`llm-caller.ts` 新增 `trimTurnToolBodies` + 重建分支重写）**：自后向前找当前 user 行，进展切片 = 其后全部消息，过 `pruneUnpairedToolMessages`（与 failover 接力段同一纪律）保证 `assistant.tool_calls ↔ tool` 配对合法、绝不产生 400 形态；补推当前 user 行后接回进展，再对超预算旧正文做确定性裁剪——保留最新 `keepRecentN=3` 条结果与其后行，更早的 >16K 字符正文先 `writeToolSpill` 落盘再换可回读 stub（`[Full output archived at: <path>]`，`file_read`/`code_search` 可回读），归档失败保留原文（fail-closed），调用参数与 assistant/user 文本不动。进展按 `{ workspacePath }` 写入工作区（与 pruner 归档同路径约定）。
+- **锚绑定同源**：捕获时改读 `deps.conversationHistory.get(sessionId) || history`（当前 Map 内容），与消费方同源。
+
+### 改动
+
+- `packages/agent/src/llm-caller.ts`：新增导出 `trimTurnToolBodies`；回合内溢出重建分支改为保留当前 user 行之后的全部进展并裁剪超预算旧正文；锚捕获改读当前 Map 内容；`historyAlreadyHasCurrentUser` 补比 `rawUserMessage`。
+- `packages/agent/src/tool-output-pruner.ts`：`alignProtectionBoundary` 由私有改为导出（供 `trimTurnToolBodies` 复用批次对齐）。
+- 复查撤除无活调用方的 `repriceUsageAnchor` / `deferArchives` / `commitArchives`（依 narrow-API；hermes 投影不能照抄到 EvoClaw 持久 history——每回合只成对写回 user/assistant，工具流量留在回合内）。
+
+### 验证
+
+- `pnpm build` → `pnpm typecheck` → `pnpm test` 全绿：**10112 passed / 14 skipped（602 文件）**；改动文件 `npx eslint` 未新增告警（仅存量 `llm-caller.ts:2952` 等旧问题）。
+- 新增 7 例 `packages/agent/src/turn-trim-pruner-r44.test.ts`：`trimTurnToolBodies` 保留最新 keepRecentN 与调用参数、较早正文落盘 + stub（stub 文件存在且含原文标记、落在给定工作区）、无候选返回 null、`regionStart` 前不动、已归档结果幂等；`pruneUnpairedToolMessages` 调用点形状（孤立 tool 行丢弃、缺结果的 assistant 步骤整段丢弃）。
+
 ## [0.93.8] - 2026-12-26
 
 **Hermes 第 43 轮对齐：MCP 写工具「已发出、回执丢失」如实报结果未知（防重复副作用）+ LLM 流式无进展看门狗（防静默挂死至整请求超时）**
