@@ -2,6 +2,26 @@
 
 本文件是 EvoClaw **唯一**的版本变更记录。
 
+## [0.93.8] - 2026-12-26
+
+**Hermes 第 43 轮对齐：MCP 写工具「已发出、回执丢失」如实报结果未知（防重复副作用）+ LLM 流式无进展看门狗（防静默挂死至整请求超时）**
+
+### 根因
+
+- **MCP 写工具丢回执被当成失败**：外部 MCP 写工具（发消息/建记录/下单）的 `tools/call` 发出后若 30s 超时、连接中断或 HTTP 5xx，旧实现抛裸错误 → 模型读到的只是「失败」，下一步原样重发 → **副作用翻倍**（transport 的 `at-most-once` 只挡自己重放，挡不住模型重发）。hermes `tools/mcp/lost_reply.py`（`62cfec4e759` / `03d80a941db`）将其判为 `outcome_uncertain`。
+- **流式响应只有整请求超时**：`parseStreamingResponse` 的 `reader.read()` 无「相邻 chunk 最大间隔」约束。provider/网关回了 200 头、吐了若干 chunk 后静默挂死（SSE 断但 TCP 未关），会话一直 `isSessionBusy` 到整请求超时（默认 300s、推理模型 floor 最高 600s，配置更长则更久），既不 failover 也不交付。hermes `ChatStreamWatchdog` / `consume_chat_stream` 按无进展窗口判故障，且终态到手后的静默按正常收尾保留响应。
+
+### 改动
+
+- **MCP 丢回执（`packages/gateway/src/mcp-lost-reply.ts` 新增）**：按「有没有答案」分类——4xx（SDK `StreamableHTTPError.code`，服务端明确拒绝）不是 lost（优先于 abort 判定）；我方 30s `AbortController` 超时、SDK `ConnectionClosed`/`RequestTimeout`/`ParseError`、连接断/超时措辞（含嵌套 `cause`）、HTTP 5xx / `InternalError` 上游错误属 lost。仅非只读工具（复用 `isSafeToReplayTool`）返回 `outcome_uncertain` JSON；只读工具语义不变。`llm-caller.ts` 工具结果循环对 `outcome_uncertain` 既不计语义失败（不进 `failedTools`）也不计成功、不写幂等缓存。
+- **流式无进展看门狗（`packages/agent/src/stream-stall-watchdog.ts` 新增）**：默认窗口 180s（推理模型 floor 作下限，`EVOCLAW_LLM_STALL_TIMEOUT_SECONDS` 可覆盖，不超整请求超时）；首 chunk 窗口取 `max(window, reasoningFloor)` 不误杀长 thinking。超时以超时语义 reason abort 本次请求 `controller`（不触发用户取消分支）：终态前触发记一次 `stream_stall` provider 失败并走既有部分正文恢复；终态（`finish_reason`/`[DONE]`）后触发中止挂死的 TCP 读取但按正常完成返回完整正文与 usage、不记失败。SSE 注释/心跳行不重置计时。
+- **本批同车发布**（自 v0.93.7 以来的未发版提交）：R41 技能安全门/来源校验与子进程凭据清洗、R42 调度漏跑/宽限/进程树击杀与护栏地板、v47 同族缺陷修复、CI Node 22/24 矩阵修复。
+
+### 验证
+
+- `pnpm build` → `pnpm typecheck` → `pnpm test` 全绿：**10105 passed / 14 skipped（601 文件）**；改动文件 `npx eslint` 未新增告警（仅存量问题）。
+- 新增 29 个回归测试：MCP 分类与 handler 端到端（含假时钟 30s 超时、502/403 对照、只读工具不误改），看门狗窗口推导与计时，以及 `parseStreamingResponse` 集成（中途静默→恰一次失败记账 + 部分恢复；终态后静默→完整返回零失败；无配置保持旧行为；裸 `[DONE]` 不豁免失败）。测试与复查另修掉初版「一次静默记两次失败」「终态后挂住仍死等」「把 `[DONE]` 当完成原因破坏 EmptyStreamError 契约」三处接线缺陷。
+
 ## [0.93.7] - 2026-12-24
 
 **全面审计修复：测试流水线假绿 / 配置热重载整份拒绝与 env 覆盖丢失 / 跨会话与工具聚合串味 / webhook 与 SSRF 绕过族 / 沙箱与进程管道挂起 / CLI 令牌外泄与契约错位**
