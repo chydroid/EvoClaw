@@ -494,6 +494,16 @@ export {
   REASONING_STALE_TIMEOUT_FLOORS,
 } from "./reasoning-timeouts";
 
+// R43: LLM 流式无进展看门狗（hermes ChatStreamWatchdog 同族）
+export {
+  StreamStallWatchdog,
+  resolveStreamStallMs,
+  resolveStreamStallConfig,
+  DEFAULT_STALL_SECONDS,
+  STALL_ENV,
+} from "./stream-stall-watchdog";
+export type { StreamStallConfig, StreamStallWatchdogOptions } from "./stream-stall-watchdog";
+
 // F10: CodingContext — 工作区检测 + 编码姿态注入（对标 Hermes agent/coding_context.py）
 export {
   resolveRuntimeMode,

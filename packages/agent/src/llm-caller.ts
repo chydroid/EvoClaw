@@ -175,6 +175,7 @@ import { dumpFailedApiRequest } from "./request-dump";
 import { normalizeUsage } from "./usage-pricing";
 import { applyReasoningToggle } from "./reasoning-toggle";
 import { getReasoningStaleTimeoutFloor } from "./reasoning-timeouts";
+import { StreamStallWatchdog, resolveStreamStallConfig, type StreamStallConfig } from "./stream-stall-watchdog";
 import { retryAsync, jitteredBackoff, sleepWithAbort } from "./retry-utils";
 import { getStreamingRecoveryManager } from "./streaming-recovery";
 import {
@@ -4175,7 +4176,14 @@ export async function parseStreamingResponse(
   /** 思考轨迹采集器（可选） */
   trace?: ThinkingTrace,
   /** 是否让 token/status-generating 事件携带全量累积 reply（默认 false，只带 delta 增量） */
-  includeAccumulatedReplyInTokenEvents = false
+  includeAccumulatedReplyInTokenEvents = false,
+  /**
+   * ★ R43：无进展看门狗窗口（hermes `ChatStreamWatchdog` 同族）。缺省 = 不启用
+   * （旧行为：只受整请求超时约束）。由 `callLLMOnce` 按 provider/超时推导后传入。
+   */
+  stall?: StreamStallConfig,
+  /** 本次请求的 controller：看门狗超时经它 abort（reason 为超时语义） */
+  abortController?: AbortController
 ): Promise<ParseStreamingResponseResult | null> {
   const observability = deps.registry?.resolveService?.("observability") as any;
   const tracing = observability?.getTracingService?.();
@@ -4201,6 +4209,9 @@ export async function parseStreamingResponse(
   // Anthropic parity）：合法空回复也会携带 finish_reason，与「零可用载荷的
   // 上游故障」区分开；判定点在本函数末尾、provider 成功记账之前。
   let hasFinishReason = false;
+  // R43：看到 `data: [DONE]` 终止符（不代表合法完成——零载荷的 [DONE] 流仍按
+  // EmptyStreamError 处理；仅用于「终态后静默属收尾」的看门狗判定）。
+  let sawDoneSentinel = false;
   let totalTokens = 0;
   let promptTokens = 0;
   // 原始 usage 对象（provider 最后/带 usage 的 chunk）——透传给 record()
@@ -4354,6 +4365,30 @@ export async function parseStreamingResponse(
   };
 
   let streamReadError: unknown = null;
+  // ── R43：无进展看门狗（hermes ChatStreamWatchdog）──
+  // 缺陷：provider 回 200 头后中途静默（网关回显 header 即挂住 / SSE 断了但
+  // TCP 未关）时，`reader.read()` 会一直 pending 到整请求超时（默认 30 分钟）。
+  // 看门狗按「相邻 chunk 间隔」判故障，超时用**超时语义**的 reason abort 本次
+  // controller（不落入外部取消分支），由下方 streamReadError 路径照常记账 +
+  // 部分内容恢复。终态（finish_reason / [DONE]）之后挂住属收尾：看门狗中止
+  // 读取但按正常完成返回，保留正文与 usage（hermes `consume_chat_stream` 同款）。
+  const stallWatchdog = stall
+    ? new StreamStallWatchdog({
+        windowMs: stall.windowMs,
+        firstChunkWindowMs: stall.firstChunkWindowMs,
+        onStall: (elapsedMs) => {
+          const why = stallWatchdog?.progressed
+            ? `no new output for ${Math.round(stall.windowMs / 1000)}s (${Math.round(elapsedMs / 1000)}s elapsed)`
+            : `no output within ${Math.round(stall.firstChunkWindowMs / 1000)}s (${Math.round(elapsedMs / 1000)}s elapsed)`;
+          process.stderr.write(`[LLMCaller] Stream stalled for "${provider.name}" (${provider.model}): ${why} — aborting for failover\n`);
+          // ★ 记账统一交给下方 streamReadError 分支（单次失败只记一次，避免把
+          //   熔断阈值翻倍消耗）；终态后挂住由该分支按「正常收尾」豁免记账。
+          // ★ 超时语义的 reason：走 error-classifier 的超时分支而非「外部取消」，
+          //   避免 provider 静默被当成用户 Stop（v30 T1 同族坑）。
+          abortController?.abort(new Error(`Stream stalled: ${why}`));
+        },
+      })
+    : null;
   try {
     while (true) {
       const { done, value } = await reader.read();
@@ -4368,7 +4403,11 @@ export async function parseStreamingResponse(
         if (!trimmed || !trimmed.startsWith("data: ")) continue;
 
         const dataStr = trimmed.slice(6);
-        if (dataStr === "[DONE]") continue;
+        // R43：终止符是流的终态（后续挂住属收尾，看门狗不再判故障）。
+        if (dataStr === "[DONE]") {
+          sawDoneSentinel = true;
+          continue;
+        }
 
         try {
           const chunk = JSON.parse(dataStr) as {
@@ -4626,11 +4665,16 @@ export async function parseStreamingResponse(
           }
 
         } catch { /* ignore parse errors in individual chunks */ }
+        // R43：任一成功解析的 chunk（正文/推理/工具参数/usage/finish_reason）
+        // 都是「进展」，重置看门狗截止期。
+        stallWatchdog?.onProgress();
       }
     }
   } catch (readErr) {
     streamReadError = readErr;
     process.stderr.write(`[AgentModelExecutor] Stream read error for ${provider.name}:` + " " + readErr + "\n");
+  } finally {
+    stallWatchdog?.finish();
   }
 
   // ── Anthropic 流式 usage 汇总 ──
@@ -4648,8 +4692,16 @@ export async function parseStreamingResponse(
     };
   }
 
-  // 流读取错误时，记录失败指标并尝试流式恢复（fix-4）
-  if (streamReadError) {
+  // R43（hermes consume_chat_stream）：终态（finish_reason / [DONE]）已到手后的
+  // 静默挂住属收尾——保留完整正文与已计费 usage，不记 provider 失败、不走部分恢复。
+  // （只在看门狗触发了 abort 时才走此分支；自然断流不受影响。）
+  // 裸 `[DONE]`（零载荷）不是合法完成——仍走 streamReadError / EmptyStreamError，
+  // 只有「已交付内容/工具调用/推理」时才按收尾豁免。
+  const stalledAfterFinish =
+    stallWatchdog?.tripped === true &&
+    (hasFinishReason ||
+      (sawDoneSentinel && (content.trim().length > 0 || reasoningAccum.trim().length > 0 || toolCallsMap.size > 0)));
+  if (!stalledAfterFinish && streamReadError) {
     // ★ 审计 2026-12-24（P1-2）：用户/外部取消（abortSignal 已触发）不是 provider
     // 故障。旧实现把它当 stream_read_error 记账（连续两次取消即熔断），并在
     // 「部分流恢复」里把半截 tool_calls 修好返回 → 取消后仍派发副作用工具。
@@ -4667,7 +4719,11 @@ export async function parseStreamingResponse(
         obs.histogramObserve("evoclaw_llm_latency_ms", latency, [{ key: "provider", value: provider.provider || "unknown" }, { key: "model", value: provider.model || "unknown" }, { key: "status", value: "error" }]);
       } catch { /* observability is best-effort */ }
     }
-    deps.recordProviderFailure?.(provider.id, `Stream read error: ${streamReadError instanceof Error ? streamReadError.message : String(streamReadError)}`, "stream_read_error");
+    deps.recordProviderFailure?.(
+      provider.id,
+      `Stream read error: ${streamReadError instanceof Error ? streamReadError.message : String(streamReadError)}`,
+      stallWatchdog?.tripped ? "stream_stall" : "stream_read_error",
+    );
 
     // ── fix-4: 流式恢复 — 尝试使用已交付的部分内容 ──
     // 借鉴 hermes-agent conversation_loop.py 的多策略流式恢复：
@@ -5174,7 +5230,7 @@ const response = await nativeFetch(apiURL, {
     }
 
     if (useStreaming && response.body) {
-      return await parseStreamingResponse(response, provider, startTime, onProgress!, deps, trace, includeAccumulatedReplyInTokenEvents);
+      return await parseStreamingResponse(response, provider, startTime, onProgress!, deps, trace, includeAccumulatedReplyInTokenEvents, resolveStreamStallConfig(timeout, (getReasoningStaleTimeoutFloor(provider.model) ?? 0) * 1000), controller);
     }
 
     let data = await response.json() as {
@@ -9523,11 +9579,18 @@ if (deps.contextPruningManager && !prunerNoop) {
               //   被虚高，会提前触发「别再调工具了」的 nudge。现在语义失败
               //   只记一条（ok:false），且不计入成功数。
               const failure = extractToolFailure(toolName, rawResult);
-              const semanticallyFailed = failure !== null && failure !== undefined;
+              // ★ R43（hermes outcome_uncertain，tools/mcp/lost_reply.py 同族）：
+              //   写工具的 MCP 调用「已发出、回执丢失」时结果是**未知**而非失败——
+              //   既不能计入 failedTools（会让收尾报「任务未完成」），也不能计入
+              //   成功数（会提前触发「别再调工具」nudge），更不写幂等缓存。
+              const outcomeUncertain =
+                rawResult !== null && typeof rawResult === "object" &&
+                (rawResult as { outcome_uncertain?: unknown }).outcome_uncertain === true;
+              const semanticallyFailed = failure !== null && failure !== undefined && !outcomeUncertain;
               // ★ 审计 2026-12-24（P1-3）：幂等缓存只收**成功**结果（键同读取侧）。
               // 旧实现先写缓存再判失败：file_write 返回「文件已被外部修改」也被
               // 缓存 5 分钟，模型修正磁盘状态后同参重试一直拿到旧失败。
-              if (IDEMPOTENT_TOOLS.has(toolName) && !semanticallyFailed) {
+              if (IDEMPOTENT_TOOLS.has(toolName) && !semanticallyFailed && !outcomeUncertain) {
                 idempotencyCache.set(`${sessionId}::${deps.workspacePath ?? ""}::${argsKey}`, { result: toolResult, timestamp: Date.now() });
               }
               if (semanticallyFailed) {
@@ -9553,10 +9616,13 @@ if (deps.contextPruningManager && !prunerNoop) {
                 trace.addToolResult(toolName, toolResult, { round: round + 1, ok: false });
               } else {
                 executedToolCalls.push({ id: tc.id, name: toolName, arguments: args });
-                trace.addToolResult(toolName, toolResult, { round: round + 1, ok: !semanticallyFailed });
+                // 不确定结果：已执行（trace 记录）但不判成功/失败（ok:false 会污染对账）。
+                trace.addToolResult(toolName, toolResult, { round: round + 1, ok: !semanticallyFailed && !outcomeUncertain });
               }
               if (semanticallyFailed) {
                 asyncLog(`[AgentModelExecutor] Tool "${toolName}" finished with a failure result (not counted as success)\n`);
+              } else if (outcomeUncertain) {
+                asyncLog(`[AgentModelExecutor] Tool "${toolName}" outcome uncertain (write sent, reply lost) — neither success nor failure\n`);
               } else if (pluginSkipped) {
                 asyncLog(`[AgentModelExecutor] Tool "${toolName}" skipped by plugin hook (not counted as executed)\n`);
               } else {

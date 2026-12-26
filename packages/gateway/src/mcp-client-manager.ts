@@ -30,6 +30,7 @@ import {
   ExternalMCPServerConfig,
   DiscoveredTool,
   validateMcpOAuthConfig,
+  isSafeToReplayTool,
   type McpOAuthTokenProvider,
 } from "./mcp-client-transport.js";
 import type { McpOAuthManager } from "./mcp-oauth-manager.js";
@@ -38,6 +39,7 @@ import { MCPGateway } from "./mcp-gateway.js";
 import { MCPTool } from "@evoclaw/core";
 import { atomicWriteFileSync } from "./atomic-write";
 import { validateMCPServerConfig, redactSensitiveText } from "@evoclaw/security";
+import { isMcpLostReply, formatLostReply } from "./mcp-lost-reply.js";
 
 /** 投毒扫描结果（MCPToolPoisoningScanner.scan 的返回契约，鸭子类型避免 gateway 直接依赖 security） */
 interface ToolPoisoningResult {
@@ -423,7 +425,7 @@ export class MCPClientManager {
         },
         async (params: Record<string, unknown>) => {
           const controller = new AbortController();
-          const timeout = setTimeout(() => controller.abort(), 30_000);
+          const timeout = setTimeout(() => controller.abort(new Error("MCP tool call timed out after 30s")), 30_000);
           timeout.unref?.();
           try {
             const result = await transport.callTool({
@@ -448,6 +450,20 @@ export class MCPClientManager {
             }
             // 非文本内容（image/resource）返回原始 JSON
             return JSON.stringify(result);
+          } catch (err) {
+            // ★ R43（hermes tools/mcp/lost_reply.py + 62cfec4e759 / 03d80a941db）：
+            //   写工具的 tools/call 已发出、回执没回来（超时 / 连接中断 / 5xx）时，
+            //   旧实现抛裸错误 → 模型当成「没执行」→ 下一步重发 → 副作用翻倍。
+            //   这里如实改写为 outcome_uncertain：可能已生效，先取证再决定，别再发一次。
+            //   只读工具不涉及（重发无副作用），语义保持普通失败。
+            const writeTool = !isSafeToReplayTool(tool);
+            if (writeTool && isMcpLostReply(err, controller.signal.aborted)) {
+              const why = controller.signal.aborted
+                ? "timed out waiting for the reply"
+                : (err instanceof Error ? err.message : String(err));
+              return formatLostReply(serverName, tool.name, why);
+            }
+            throw err;
           } finally {
             clearTimeout(timeout);
           }
