@@ -135,7 +135,7 @@ export const DEFAULT_PRUNER_CONFIG: ToolOutputPrunerConfig = {
  * 行若为带 tool_calls 的 assistant，边界移到该 assistant 之前（整组同进
  * 同出，不劈开一个并行步骤的结果）；否则保持原边界。
  */
-function alignProtectionBoundary(messages: ToolMessage[], boundaryIdx: number): number {
+export function alignProtectionBoundary(messages: ToolMessage[], boundaryIdx: number): number {
   if (boundaryIdx <= 0 || boundaryIdx >= messages.length) return boundaryIdx;
   if (messages[boundaryIdx].role !== "tool") return boundaryIdx;
   // 向前找 tool 连续段的上一行

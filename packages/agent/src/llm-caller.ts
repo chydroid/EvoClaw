@@ -161,7 +161,7 @@ import { getConcurrentToolExecutor } from "./concurrent-tool-executor";
 import { getIterationContextPolicy } from "./iteration-context-policy";
 import { getCrossSessionRateGuard } from "./cross-session-rate-guard";
 import { RecordingManager } from "./recording-manager";
-import { getToolOutputPruner } from "./tool-output-pruner";
+import { getToolOutputPruner, alignProtectionBoundary } from "./tool-output-pruner";
 import { hasActionIntent as hasActionIntentFn } from "./quick-reply";
 import { needsCompaction as needsCompactionFn, compactConversationHistory as compactConversationHistoryFn, maybeIdleCompact as maybeIdleCompactFn, persistSessionTurn as persistSessionTurnFn, persistToolExecutionCheckpoint as persistToolCheckpointFn, closeInterruptedToolSequence as closeInterruptedToolSequenceFn, getUsageAnchorRegistry, needsCompactionProbe, type SessionPersistenceDeps, type SessionHistoryEntry } from "./session-persistence";
 import { maybePrepareCompaction } from "./prepared-compaction";
@@ -5495,6 +5495,56 @@ export interface TryCallLLMOptions {
   includeAccumulatedReplyInTokenEvents?: boolean;
 }
 
+/**
+ * ★ R44：回合内溢出压缩后，对**本回合累积的工具正文**做确定性裁剪（无 LLM）。
+ *
+ * hermes `excerpt_running_turn` 的取舍是「问句/调用 id/已加载技能原样保留，
+ * 只压缩未读回合的工具正文」。本处对位：`keepRecentN` 条最新工具结果与
+ * 其后的行原样保留（保护尾），更早的 tool 正文若超过 budget，先落 spill
+ * 归档再换 stub（stub 带 `[Full output archived at: <path>]`，可 file_read
+ * 回读）；归档失败保留原文（fail-closed，与 pruner 同纪律）。工具调用参数
+ * 与 assistant/user 文本一律不动。无改动时返回 null（调用方不改引用）。
+ *
+ * @param messages 待裁剪的完整消息列表（含 system 前缀）
+ * @param regionStart 本回合进展起点（其前的 system + 压缩后 history 不动）
+ */
+export function trimTurnToolBodies(
+  messages: LLMMessage[],
+  regionStart: number,
+  opts: { workspacePath?: string; keepRecentN?: number; budgetChars?: number } = {},
+): LLMMessage[] | null {
+  const keepRecentN = opts.keepRecentN ?? 3;
+  const budgetChars = opts.budgetChars ?? 16_000;
+  const toolIndices: number[] = [];
+  for (let i = Math.max(0, regionStart); i < messages.length; i++) {
+    if (messages[i].role === "tool") toolIndices.push(i);
+  }
+  // 保护尾：最新 keepRecentN 条工具结果起（不足则不裁），再对齐到批次边界
+  if (toolIndices.length <= keepRecentN) return null;
+  const protectFrom = alignProtectionBoundary(
+    messages as unknown as Array<{ role: string; content: string | unknown[] | null; tool_calls?: Array<{ id: string; type: string; function: { name: string; arguments: string } }> }>,
+    toolIndices[toolIndices.length - keepRecentN],
+  );
+  let changed = false;
+  const next = messages.map((msg, idx) => {
+    if (idx < regionStart || idx >= protectFrom || msg.role !== "tool") return msg;
+    if (typeof msg.content !== "string" || msg.content.length <= budgetChars) return msg;
+    // 幂等：已归档/已截断的结果不再二次处理
+    if (msg.content.includes("[Full output archived at:") || isTruncatedOrSpilled(msg.content)) return msg;
+    const spill = writeToolSpill(opts.workspacePath, `turn-trim-${msg.tool_call_id || "tool"}`, msg.content);
+    if (!spill) return msg; // fail-closed：归档失败保留原文
+    changed = true;
+    return {
+      ...msg,
+      content:
+        `${msg.content.slice(0, 600)}\n\n... [turn-internal tool result demoted: ` +
+        `${msg.content.length - 600} chars omitted] ...\n\n` +
+        `[Full output archived at: ${spill.path} — use file_read or code_search to inspect it]`,
+    };
+  });
+  return changed ? next : null;
+}
+
 export async function tryCallLLM(
   deps: LLMCallerDeps,
   options: TryCallLLMOptions
@@ -7441,8 +7491,29 @@ if (deps.contextPruningManager && !prunerNoop) {
               break;
             }
 
-            // 压缩确实生效：重建消息并立即原地重试（不退避 sleep、不重复塞当前 user）。
+            // ★ R44（2026-12-26 审计）：回合内溢出压缩此前整体丢弃本回合已积累的
+            //   工具进展（assistant tool_calls + tool 结果，含更早 provider 的接力段）——
+            //   模型被迫重跑本回合所有工具，而 requestTokensEst 本就算自含工具行的
+            //   callMessages：压缩救不回真正的压力源。hermes turn_preflight
+            //   `_project_instead_of_summary`/`excerpt_running_turn` 的取舍是
+            //   「保留调用与结构、正文换成可恢复 stub」——本处对位：当前 user 行
+            //   之后的全部进展接回（transient 消息从不写入 conversationMessages
+            //   （P0-8），故该切片即纯进展；再走 pruneUnpairedToolMessages 保证配对
+            //   合法，与 failover 接力段同一纪律），仅对超预算的旧工具正文做确定性
+            //   裁剪（先落 spill 再 stub，可 file_read/code_search 回读）。
+            //   注意：持久 conversationHistory 只在回合末成对写回，回合中不含当前
+            //   user 行——压缩后需照旧显式补推。
             ReadTracker.getInstance().advanceGeneration(sessionId);
+            let turnUserIdx = -1;
+            for (let i = conversationMessages.length - 1; i >= 0; i--) {
+              if (conversationMessages[i].role === "user") {
+                turnUserIdx = i;
+                break;
+              }
+            }
+            const turnProgress = pruneUnpairedToolMessages(
+              conversationMessages.slice(turnUserIdx >= 0 ? turnUserIdx + 1 : carryBaseIdx),
+            );
             const rebuiltHistory = deps.conversationHistory.get(sessionId) || [];
             conversationMessages = [
               { role: "system", content: stableSystemPrompt + ephemeralSuffix },
@@ -7453,7 +7524,9 @@ if (deps.contextPruningManager && !prunerNoop) {
             const lastHistoryEntry = rebuiltHistory[rebuiltHistory.length - 1] as { role?: string; content?: unknown } | undefined;
             const historyAlreadyHasCurrentUser =
               lastHistoryEntry?.role === "user" &&
-              (lastHistoryEntry.content === message || lastHistoryEntry.content === effectiveMessage);
+              (lastHistoryEntry.content === message ||
+                lastHistoryEntry.content === effectiveMessage ||
+                lastHistoryEntry.content === rawUserMessage);
             if (!historyAlreadyHasCurrentUser) {
               // 压缩后当前 user 文本仍在（不因历史截断而丢）；媒体已剥过的也不再塞回大附件。
               const keepMedia = !(classified.reason === "payload_too_large");
@@ -7468,6 +7541,23 @@ if (deps.contextPruningManager && !prunerNoop) {
                 conversationMessages.push({ role: "user", content: message });
               }
             }
+            if (turnProgress.length > 0) {
+              conversationMessages.push(...turnProgress);
+              // 工具正文按保护尾之外裁剪（运行轮内最新 keepRecentN 条结果受保护）：
+              // 确定性、无 LLM；spill 写入工作区（与 pruner/sanitize 同路径约定）。
+              const trimmed = trimTurnToolBodies(
+                conversationMessages,
+                conversationMessages.length - turnProgress.length,
+                { workspacePath: deps.workspacePath },
+              );
+              if (trimmed) {
+                conversationMessages = trimmed;
+              }
+              asyncLog(
+                `[AgentModelExecutor] Kept ${turnProgress.length} in-turn message(s) across compaction (tool progress preserved; oversized bodies archived+trimmed)\n`,
+              );
+            }
+            // Anthropic：volatile system 合并必须在重建与裁剪之后（合并会改变行数）。
             if (providers.some((p) => p.provider === "anthropic")) {
               deps.volatileSystemStartIdx = skillsMessage || dynamicSystemTail ? 1 : -1;
               conversationMessages = mergeVolatileSystemIntoUser(
@@ -7610,10 +7700,16 @@ if (deps.contextPruningManager && !prunerNoop) {
         // 跨轮字节一致；压缩/剪枝改写前缀时失配（fail-closed 清锚回退估算）。
         if (result.promptTokens > 0 && !turnAnchorCaptured) {
           try {
+            // ★ R44（审计发现）：锚必须绑定**当前 Map 内容**而非回合开头的局部快照——
+            //   本回合 round-0 的 pruner/CPM 写回（见上方 conversationHistory.set）已把
+            //   Map 替换为裁剪后的新数组，若仍用 `history`（旧引用），指纹从捕获起就
+            //   与消费方读取的数组不一致 → 锚对「有 history 裁剪的会话」静默失效
+            //   （退回 chars×0.25 全量估算，正是 R11 GAP-1 要避免的 CJK 低估路径）。
+            const historyAtCapture = deps.conversationHistory.get(sessionId) || history;
             const anchor = captureUsageAnchor(
               result.promptTokens,
               result.tokensUsed - result.promptTokens,
-              history,
+              historyAtCapture,
             );
             if (anchor) {
               getUsageAnchorRegistry().set(sessionId, anchor);
