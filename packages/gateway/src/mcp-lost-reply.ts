@@ -81,8 +81,12 @@ function collectErrorNodes(err: unknown): Array<{ code: number | undefined; mess
  * @param err 调用抛出的错误（AbortError / McpError / StreamableHTTPError / 普通 Error 均可）
  * @param signalAborted 本次调用是否由我方 AbortController 超时触发（30s 上限）：
  *   超时只说明「没等到答案」，请求本身已经发出。
+ * @param sent 本次调用是否真的把 `tools/call` 发了出去。排队等待许可/重连时
+ *   超时或连接中断，请求根本没离开进程 → 不是 lost reply（hermes 03d80a941db
+ *   ``request["sent"]`` 同族）；默认 true 兼容既有调用方。
  */
-export function isMcpLostReply(err: unknown, signalAborted: boolean): boolean {
+export function isMcpLostReply(err: unknown, signalAborted: boolean, sent = true): boolean {
+  if (!sent) return false;
   const nodes = collectErrorNodes(err);
   // Streamable HTTP transport 把 HTTP 状态码塞进 `.code`：
   //   4xx = 服务端明确拒绝（未执行）——这是**答案**，不算 lost（先于 abort 判定：

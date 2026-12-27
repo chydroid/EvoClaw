@@ -1,6 +1,6 @@
 import { Express, Request, Response } from "express";
 import { ServiceRegistry, EventBus, FeatureFlagStore, atomicWriteFileSync, DEFAULT_LLM_REQUEST_TIMEOUT_MS, computerUseDoctor, validateCoords, validateKeySequence, MAX_COMPUTER_TEXT_LEN } from "@evoclaw/core";
-import { taskStatusTracker, taskCheckpointManager, ModelFailoverManager, getToolResultMiddleware, resolveContextWindow, getLiveProviderHealthSnapshot, resetLiveProviderCircuit, drainPendingResults } from "@evoclaw/agent";
+import { taskStatusTracker, taskCheckpointManager, ModelFailoverManager, getToolResultMiddleware, resolveContextWindow, getLiveProviderHealthSnapshot, resetLiveProviderCircuit, drainPendingResults, registerDerivedExactSecrets } from "@evoclaw/agent";
 // ★ R27（D1）：processRegistry 是模块级单例（未注册进 ServiceRegistry），
 // gateway 直接 import 同一实例——与 server 侧共享同一份后台进程通知队列。
 import { processRegistry } from "@evoclaw/infrastructure";
@@ -440,6 +440,13 @@ class EnvSecretManager {
 
       // 原子写入 .env：temp + fsync + rename，防止崩溃时 .env 损坏导致所有环境变量丢失
       atomicWriteFileSync(ENV_FILE, existingLines.join("\n") + "\n", { encoding: "utf-8" });
+      // ★ R46：.env 落盘后同步精确凭据值到派生文本脱敏器（摘要/会话搜索）
+      registerDerivedExactSecrets(
+        Array.from(this.cache.keys())
+          .filter((k) => /API_KEY|SECRET|TOKEN|PASSWORD|PRIVATE_KEY|APP_ID|ENCRYPT_KEY/i.test(k))
+          .map((k) => this.cache.get(k) || "")
+          .filter((v) => v.length >= 4),
+      );
     } catch (err) {
       process.stderr.write("[EnvSecretManager] Failed to persist .env:" + " " + (err instanceof Error ? err.message : String(err)) + "\n");
     }
@@ -1172,7 +1179,6 @@ export class ProtocolAdapter {
     ];
     for (const key of this.envSecrets.keys()) {
       if (!this.secretsStore.has(key) && SECRET_PATTERNS.some(p => p.test(key))) {
-        const value = this.envSecrets.get(key) || "";
         this.secretsStore.set(key, {
           name: key,
           source: "env",
@@ -1182,6 +1188,15 @@ export class ProtocolAdapter {
         });
       }
     }
+    // ★ R46（hermes redact_registered_vault_values）：把 .env 中的精确凭据值
+    // 登记到派生文本脱敏器（摘要/会话搜索片段），使无前缀的裸凭据也无法
+    // 从派生文本泄漏。每次配置加载/保存后再同步一次。
+    registerDerivedExactSecrets(
+      Array.from(this.envSecrets.keys())
+        .filter((k) => SECRET_PATTERNS.some((p) => p.test(k)))
+        .map((k) => this.envSecrets.get(k) || "")
+        .filter((v) => v.length >= 4),
+    );
   }
 
   /** Load persisted secrets from data/secrets.json */

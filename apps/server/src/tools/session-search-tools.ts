@@ -1,6 +1,8 @@
 import type { AgentModelExecutor } from "@evoclaw/agent";
 import type { SessionManager } from "@evoclaw/agent";
+import { redactDerivedText } from "@evoclaw/agent";
 import { SessionSearch, type SessionInfoProvider, type SessionInfoLike, type SessionTurnLike } from "@evoclaw/memory";
+import { DerivedTextCache } from "./derived-text-cache";
 
 /**
  * Session Search Tools — 会话搜索复合工具
@@ -13,6 +15,27 @@ import { SessionSearch, type SessionInfoProvider, type SessionInfoLike, type Ses
  * FTS5 引擎与 SessionSearch 类均已实现（packages/memory/src/session-search.ts），
  * 此前无工具面暴露（VERIFY-FAIL 修复）。
  */
+
+/**
+ * ★ R46（对标 hermes `2e349e556ac`）：会话搜索结果是派生文本，会重新进入
+ * 模型上下文和无关 prompt。每次搜索用独立的有界缓存做严格脱敏，并在返回前
+ * 递归脱敏所有字符串叶子（含 snippet / messageWindow / bookend / 元数据），
+ * 精确密钥值由 redactDerivedText 实时检查，不因缓存复用而漏掉。
+ */
+function redactSearchResult<T>(value: T, cache: DerivedTextCache): T {
+  if (typeof value === "string") {
+    if (/^data:[^\s,]*;base64,/.test(value)) return "[inline data omitted]" as unknown as T;
+    return cache.call(value) as unknown as T;
+  }
+  if (Array.isArray(value)) return value.map((v) => redactSearchResult(v, cache)) as unknown as T;
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) out[k] = redactSearchResult(v, cache);
+    return out as T;
+  }
+  return value;
+}
+
 export function registerSessionSearchTools(executor: AgentModelExecutor): void {
   // ── 构造 SessionInfoProvider（包装 SessionManager）───────────
   const buildProvider = (): SessionInfoProvider | null => {
@@ -49,21 +72,22 @@ export function registerSessionSearchTools(executor: AgentModelExecutor): void {
   };
 
   // ── action=discover：FTS5 搜索定位会话 ───────────────────────
-  const handleDiscover = async (params: Record<string, unknown>, search: SessionSearch) => {
+  const handleDiscover = async (params: Record<string, unknown>, search: SessionSearch, redact: DerivedTextCache) => {
     const query = String(params.query || "");
     if (!query) return { success: false, error: "query is required (action=discover)" };
     const limit = Math.max(1, Math.min(parseInt(String(params.limit ?? "10"), 10) || 10, 50));
 
     try {
       const results = await search.discover(query, limit);
-      return { success: true, query, results: results || [], count: results?.length || 0 };
+      const safe = redactSearchResult(results || [], redact);
+      return { success: true, query, results: safe, count: safe.length };
     } catch (err: any) {
-      return { success: false, error: `Session search failed: ${err?.message || String(err)}` };
+      return { success: false, error: redactDerivedText(`Session search failed: ${err?.message || String(err)}`) };
     }
   };
 
   // ── action=scroll：以锚点消息滚动浏览 ─────────────────────────
-  const handleScroll = async (params: Record<string, unknown>, search: SessionSearch) => {
+  const handleScroll = async (params: Record<string, unknown>, search: SessionSearch, redact: DerivedTextCache) => {
     const sessionId = String(params.session_id || "");
     const aroundMessageId = String(params.around_message_id || "");
     if (!sessionId) return { success: false, error: "session_id is required (action=scroll)" };
@@ -72,21 +96,22 @@ export function registerSessionSearchTools(executor: AgentModelExecutor): void {
 
     try {
       const result = await search.scroll(sessionId, aroundMessageId, window);
-      return { success: true, result };
+      return { success: true, result: redactSearchResult(result, redact) };
     } catch (err: any) {
-      return { success: false, error: `Session scroll failed: ${err?.message || String(err)}` };
+      return { success: false, error: redactDerivedText(`Session scroll failed: ${err?.message || String(err)}`) };
     }
   };
 
   // ── action=browse：列出最近会话 ───────────────────────────────
-  const handleBrowse = async (params: Record<string, unknown>, search: SessionSearch) => {
+  const handleBrowse = async (params: Record<string, unknown>, search: SessionSearch, redact: DerivedTextCache) => {
     const limit = Math.max(1, Math.min(parseInt(String(params.limit ?? "20"), 10) || 20, 100));
 
     try {
       const results = await search.browse(limit);
-      return { success: true, results: results || [], count: results?.length || 0 };
+      const safe = redactSearchResult(results || [], redact);
+      return { success: true, results: safe, count: safe.length };
     } catch (err: any) {
-      return { success: false, error: `Session browse failed: ${err?.message || String(err)}` };
+      return { success: false, error: redactDerivedText(`Session browse failed: ${err?.message || String(err)}`) };
     }
   };
 
@@ -129,10 +154,12 @@ export function registerSessionSearchTools(executor: AgentModelExecutor): void {
       const provider = buildProvider();
       const search = new SessionSearch(fts, provider);
 
+      // 每次搜索独立缓存：精确值实时脱敏，形状正则有界复用，规则代变化自动失效
+      const redact = new DerivedTextCache();
       switch (action) {
-        case "discover": return await handleDiscover(params, search);
-        case "scroll": return await handleScroll(params, search);
-        case "browse": return await handleBrowse(params, search);
+        case "discover": return await handleDiscover(params, search, redact);
+        case "scroll": return await handleScroll(params, search, redact);
+        case "browse": return await handleBrowse(params, search, redact);
         default:
           return { success: false, error: `未知 session_search action: ${action}（仅支持 discover / scroll / browse）` };
       }

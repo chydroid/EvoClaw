@@ -718,7 +718,10 @@ async function runCompactionBody(
       summaryMethod = "prepared";
       process.stdout.write(`[SessionPersistence] Used prepared compaction summary for session "${sessionId}" (spliced, no inline LLM call)\n`);
     } else if (deps.llmSummarizerOutcome || deps.llmSummarizer) {
-      const llmPrompt = deps.compactionManager.buildLLMSummaryPrompt(olderTurnData);
+      const priorSummary = typeof deps.compactionManager.getCompactionChain === "function"
+        ? deps.compactionManager.getCompactionChain(sessionId).at(-1)?.summary
+        : undefined;
+      const llmPrompt = deps.compactionManager.buildLLMSummaryPrompt(olderTurnData, priorSummary);
       const outcome = await runLlmSummaryWithBudget(deps, llmPrompt);
       if (outcome.truncated) {
         // ★ R15：max_tokens 截断的摘要不入库（质量骤降且用户无感知）。

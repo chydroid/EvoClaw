@@ -160,7 +160,10 @@ export function maybePrepareCompaction(
         // 保证无 CompactionManager 的路径也有后台摘要可用。
         let prompt: string | null = null;
         if (deps.compactionManager) {
-          prompt = deps.compactionManager.buildLLMSummaryPrompt(olderTurnData);
+          const priorSummary = typeof deps.compactionManager.getCompactionChain === "function"
+            ? deps.compactionManager.getCompactionChain(sessionId).at(-1)?.summary
+            : undefined;
+          prompt = deps.compactionManager.buildLLMSummaryPrompt(olderTurnData, priorSummary);
         } else {
           const parts = olderTurnData
             .filter((t) => t.content)

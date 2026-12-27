@@ -2,6 +2,29 @@
 
 本文件是 EvoClaw **唯一**的版本变更记录。
 
+## [0.93.11] - 2026-12-27
+
+**Hermes 第 46 轮对齐：MCP 写工具未发出请求不报结果未知 + 二次压缩旧行优先级 + 派生文本精确凭据脱敏 + MCP 配置保存栅栏**
+
+### 根因
+
+- **MCP 写工具误报 outcome_uncertain**：`mcp-client-manager.ts` 的 lost-reply 判定只看错误措辞与 abort 标志，不看 `tools/call` 是否真的发出；排队等待许可/重连时超时会被谎报为「可能已生效」，误导模型先去取证（对标 hermes `03d80a941db`）。
+- **二次压缩旧约束覆盖后续更正**：首次压缩保留的开头几轮与首次摘要一起折进新摘要窗口，旧约束被逐字引为「用户原话」后与后续摘要/纠错并列，可能覆盖后来更正；确定性回退也可能把开头诉求当当前任务（对标 hermes `813306f5737` / `bda91c0c28a`）。
+- **派生文本裸凭据泄漏与重复脱敏**：`redactCompactionText` 只走形状正则，无前缀的精确凭据值可从摘要/会话搜索片段回流无关 prompt；`session_search` 对相同大段文本无缓存地重复全量脱敏（对标 hermes `2e349e556ac`）。
+- **MCP 配置读写不在保存栅栏内**：R45 的 `ConfigSaveGate` 只覆盖 `protocol-adapter.ts`，`mcp-servers.json` 的读/写与之并行（对标 hermes `8c7a5c4e887`）。
+
+### 修法与改动
+
+- `isMcpLostReply` 增加 `sent` 门（默认 true），handler 在调用 `transport.callTool` 前置 `sent = true`；未进入 callTool 的超时/中断保持普通失败。
+- `CompactionManager.buildLLMSummaryPrompt(turns, previousSummary?)` 标注早于上次摘要的旧轮并声明冲突优先级，携带上次摘要的历史任务作为续跑提示；`session-persistence.ts` 与 `prepared-compaction.ts` 两处活调用方传入上次摘要。
+- 新增 `registerDerivedExactSecrets` / `redactDerivedText` / `getDerivedRedactionGeneration`；`protocol-adapter.ts` 在 `.env` 落盘与启动时同步登记凭据；`apps/server/src/tools/derived-text-cache.ts` 提供每次搜索独立的有界缓存，精确值实时检查、规则代变化自动失效；`session-search-tools.ts` 递归脱敏结果字符串叶子并替换 `data:` base64 负载。
+- `MCPClientManager.loadConfig` / `saveConfig` 共享进程级 `configSaveGate`。
+
+### 验证
+
+- `pnpm build` → `pnpm typecheck` → `pnpm test` 全绿：**10131 passed / 14 skipped（609 文件）**；改动文件 `npx eslint` 未新增告警（存量问题除外）。
+- 新增 `packages/gateway/src/r46-hermes-alignment.test.ts`（4 例）、`packages/agent/src/r46-hermes-alignment.test.ts`（4 例）、`apps/server/tests/derived-text-cache.test.ts`（1 例）；编写 `docs/hermes-alignment-round46.md` 记录逐项取证与不移植判定。
+
 ## [0.93.10] - 2026-12-27
 
 **Hermes 第 45 轮对齐：多文件配置保存栅栏（消除半保存态）+ 会话预览/锚清理 + SQLite COMMIT 失败批量兜底 + 预压缩按需补备**

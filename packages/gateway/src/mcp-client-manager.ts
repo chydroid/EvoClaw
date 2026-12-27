@@ -40,6 +40,7 @@ import { MCPTool } from "@evoclaw/core";
 import { atomicWriteFileSync } from "./atomic-write";
 import { validateMCPServerConfig, redactSensitiveText } from "@evoclaw/security";
 import { isMcpLostReply, formatLostReply } from "./mcp-lost-reply.js";
+import { configSaveGate } from "./save-gate.js";
 
 /** 投毒扫描结果（MCPToolPoisoningScanner.scan 的返回契约，鸭子类型避免 gateway 直接依赖 security） */
 interface ToolPoisoningResult {
@@ -231,25 +232,29 @@ export class MCPClientManager {
 
   /** 加载配置文件（不存在则返回空配置） */
   loadConfig(): Record<string, ExternalMCPServerConfig> {
-    try {
-      if (!fs.existsSync(this.configPath)) {
+    return configSaveGate.runExclusive(() => {
+      try {
+        if (!fs.existsSync(this.configPath)) {
+          return {};
+        }
+        const raw = fs.readFileSync(this.configPath, "utf-8");
+        const parsed = JSON.parse(raw) as MCPServersConfig;
+        return parsed.mcpServers ?? {};
+      } catch (err) {
+        process.stderr.write(
+          `[MCPClientManager] Failed to load config: ${err instanceof Error ? err.message : String(err)}\n`,
+        );
         return {};
       }
-      const raw = fs.readFileSync(this.configPath, "utf-8");
-      const parsed = JSON.parse(raw) as MCPServersConfig;
-      return parsed.mcpServers ?? {};
-    } catch (err) {
-      process.stderr.write(
-        `[MCPClientManager] Failed to load config: ${err instanceof Error ? err.message : String(err)}\n`,
-      );
-      return {};
-    }
+    });
   }
 
   /** 保存配置文件（原子写入：temp + fsync + rename，自动处理 EXDEV 跨设备回退） */
   saveConfig(servers: Record<string, ExternalMCPServerConfig>): void {
     const data = JSON.stringify({ mcpServers: servers }, null, 2);
-    atomicWriteFileSync(this.configPath, data);
+    // ★ R46（hermes 8c7a5c4e887 save_gate 同族）：配置 JSON 与 .env/其它配置
+    // 多文件保存共享同一栅栏，避免读端落在半保存态。
+    configSaveGate.runExclusive(() => atomicWriteFileSync(this.configPath, data));
   }
 
   /** 启动并连接所有已配置的 server */
@@ -427,7 +432,12 @@ export class MCPClientManager {
           const controller = new AbortController();
           const timeout = setTimeout(() => controller.abort(new Error("MCP tool call timed out after 30s")), 30_000);
           timeout.unref?.();
+          // ★ R46（hermes 03d80a941db `request["sent"]` 同族）：只有 tools/call 真正
+          // 发出后才可能是「已发出、回执丢失」。排队等许可/重连时超时或中断，
+          // 请求根本没离开进程 → 普通失败，不能报 outcome_uncertain。
+          let sent = false;
           try {
+            sent = true;
             const result = await transport.callTool({
               toolName: tool.name,
               args: params,
@@ -456,8 +466,9 @@ export class MCPClientManager {
             //   旧实现抛裸错误 → 模型当成「没执行」→ 下一步重发 → 副作用翻倍。
             //   这里如实改写为 outcome_uncertain：可能已生效，先取证再决定，别再发一次。
             //   只读工具不涉及（重发无副作用），语义保持普通失败。
+            //   sent 门：排队/重连阶段超时（未进入 callTool）不算「已发出」。
             const writeTool = !isSafeToReplayTool(tool);
-            if (writeTool && isMcpLostReply(err, controller.signal.aborted)) {
+            if (writeTool && isMcpLostReply(err, controller.signal.aborted, sent)) {
               const why = controller.signal.aborted
                 ? "timed out waiting for the reply"
                 : (err instanceof Error ? err.message : String(err));
