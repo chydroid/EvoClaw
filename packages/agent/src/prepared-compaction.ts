@@ -137,10 +137,12 @@ export function maybePrepareCompaction(
     const prefixFingerprint = computePrefixFingerprint(history, sliceIndex);
     if (!prefixFingerprint) return false;
 
-    // 频带判定：探针值 ∈ (bandFloor, threshold] 才准备（hermes _blocked 频带语义）。
+    // 频带判定：频带内（> bandFloor 且 <= threshold）才准备；
+    // 已越过阈值（probeToken > threshold）说明上轮工具结果跳过了频带，
+    // 按 hermes 23848849560「prepare on demand」补一次后台准备，与内联压缩重叠。
     const threshold = deps.compactionTokenThreshold;
     const bandFloor = Math.floor(threshold * (1 - PREPARE_BAND_RATIO));
-    if (probeToken <= 0 || probeToken <= bandFloor || probeToken > threshold) return false;
+    if (probeToken <= 0 || probeToken <= bandFloor) return false;
 
     const olderTurnData = history.slice(0, sliceIndex).map((e) => ({ role: e.role, content: e.content }));
     const summarizer = deps.llmSummarizer;

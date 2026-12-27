@@ -35,6 +35,9 @@ export class TransactionError extends Error {
     super(message);
     this.name = "TransactionError";
   }
+
+  /** true = COMMIT 失败后 ROLLBACK 成功，确定零落盘，批次可安全逐条重试。 */
+  provenRolledBack?: boolean;
 }
 
 /** 事务执行统计（用于诊断）。 */
@@ -238,9 +241,14 @@ export function withTransaction<T>(
     s.committed += 1;
     return result;
   } catch (err) {
+    // R45（对标 hermes state.db _execute_write）：COMMIT 失败且事务仍开着时，
+    // ROLLBACK 成功证明本次批量确定零落盘（provenRolledBack），调用方可安全逐条重试；
+    // 若 ROLLBACK 失败或 COMMIT 已结束事务，落盘与否未知，不得重放。
+    let provenRolledBack = false;
     try {
       db.exec("ROLLBACK;");
       transactionStillActive = false;
+      provenRolledBack = true;
     } catch (rbErr) {
       recordFailure(
         db,
@@ -253,11 +261,13 @@ export function withTransaction<T>(
       );
     }
     recordFailure(db, err, "commit");
-    throw new TransactionError(
+    const txErr = new TransactionError(
       `COMMIT failed: ${err instanceof Error ? err.message : String(err)}`,
       err,
       "commit",
     );
+    if (provenRolledBack) txErr.provenRolledBack = true;
+    throw txErr;
   } finally {
     if (!transactionStillActive) {
       setDepth(db, 0);
@@ -378,11 +388,20 @@ export function isInTransaction(db: SqliteDb): boolean {
  */
 export function batchExec(db: SqliteDb, statements: string[]): void {
   if (statements.length === 0) return;
-  withTransaction(db, () => {
+  try {
+    withTransaction(db, () => {
+      for (const sql of statements) {
+        db.exec(sql);
+      }
+    });
+  } catch (err) {
+    // R45（对标 hermes _apply_in_one_write）：COMMIT 失败且已证明回滚 = 零落盘，
+    // 逐条重试以保住其余语句；未证明回滚（COMMIT 可能已生效）时保持原错，绝不重放。
+    if (!(err instanceof TransactionError) || err.phase !== "commit" || !err.provenRolledBack) throw err;
     for (const sql of statements) {
-      db.exec(sql);
+      withTransaction(db, () => db.exec(sql));
     }
-  });
+  }
 }
 
 /**

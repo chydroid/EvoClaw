@@ -16,8 +16,10 @@ export const SYNTHETIC_USER_ROW_PREFIXES: ReadonlyArray<string> = [
   "[Your active task list was preserved across context compression]",
   "[Runtime note:",
   "[System note:",
+  "[System note: the language server reported problems in files you edited this turn,",
   "[SYSTEM]",
   "[System: The active model for this chat has changed to ",
+  "Cronjob Response: ",
   "我们之前在处理一个任务但没有完成（已保存检查点，可恢复）。",
 ];
 

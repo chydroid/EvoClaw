@@ -38,7 +38,7 @@ import { collapseNewlines as collapseNewlinesImpl, stripWebNoise as stripWebNois
 import { tryQuickReply as tryQuickReplyFn, tryQuickReplyExtended as tryQuickReplyExtendedFn, tryUtilityReply as tryUtilityReplyFn, tryAstronomyReply as tryAstronomyReplyFn, generateChatResponse as generateChatResponseFn, hasActionIntent as hasActionIntentFn, type QuickReplyDeps, type SkillManagerLike } from "./quick-reply";
 import { handleSlashCommand as handleSlashCommandFn, type SlashCommandDeps, type SlashCommandResult } from "./slash-commands";
 import { HeartbeatManager, type HeartbeatHandlerDeps } from "./heartbeat";
-import { sessionFilePath as sessionFilePathFn, persistSessionTurn as persistSessionTurnFn, persistEarlyReturn as persistEarlyReturnFn, loadSessionHistory as loadSessionHistoryFn, needsCompaction as needsCompactionFn, compactConversationHistory as compactConversationHistoryFn, clearSessionContext as clearSessionContextFn, type SessionPersistenceDeps } from "./session-persistence";
+import { sessionFilePath as sessionFilePathFn, persistSessionTurn as persistSessionTurnFn, persistEarlyReturn as persistEarlyReturnFn, loadSessionHistory as loadSessionHistoryFn, needsCompaction as needsCompactionFn, compactConversationHistory as compactConversationHistoryFn, clearSessionContext as clearSessionContextFn, getUsageAnchorRegistry as getUsageAnchorRegistryFn, type SessionPersistenceDeps } from "./session-persistence";
 import { detectAndConfigureEmailAccount as detectAndConfigureEmailAccountFn, handleEmailOperation as handleEmailOperationFn, type EmailHandlerDeps } from "./email-handler";
 import { onPermissionApproved as onPermissionApprovedFn, approveAndExecute as approveAndExecuteFn, rejectPermission as rejectPermissionFn, type PermissionHandlerDeps, type PendingOperation } from "./permission-handler";
 import { handleSystemConfigQuery as handleSystemConfigQueryFn, type ConfigQueryDeps } from "./config-query";
@@ -2276,6 +2276,8 @@ export class AgentModelExecutor {
       }
       // 清理会话级上下文引擎缓存；abort 控制器属于在途轮次生命周期（F5），
       // 不可由 clearChatHistory 直接抹除——否则在途轮次无法 abort 且 isSessionBusy 假空闲。
+      // R45：usage anchor 绑定已清历史的指纹，须与 conversationHistory 同步清理
+      getUsageAnchorRegistryFn().clear(sessionId);
       this._contextEngineResults.delete(sessionId);
       this.sessionToolGroups.delete(sessionId);
       this._tailMemoryCache.delete(sessionId);
@@ -2297,6 +2299,9 @@ export class AgentModelExecutor {
       this.reflectionHistory.clear();
       this.activityStreams.clear();
       // 全局清理：上下文引擎缓存一并清空；abort 控制器留给在途轮次自行清理（F5）
+      for (const sid of this.conversationHistory.keys()) {
+        getUsageAnchorRegistryFn().clear(sid);
+      }
       this._contextEngineResults.clear();
       this.sessionToolGroups.clear();
       this._bootstrapPrefixBySession.clear();

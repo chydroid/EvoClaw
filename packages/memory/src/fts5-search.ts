@@ -1,6 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
-import { applyPragmas, DEFAULT_PRODUCTION_PRAGMAS, withTransaction } from "@evoclaw/infrastructure";
+import { applyPragmas, DEFAULT_PRODUCTION_PRAGMAS, TransactionError, withTransaction } from "@evoclaw/infrastructure";
 
 interface SqliteStatement {
   run(...params: unknown[]): void;
@@ -238,25 +238,32 @@ export class FTS5SearchEngine {
       this.pruneFallback();
       return;
     }
-    // 在单个事务中批量写入 —— FTS5 写锁只在 BEGIN 时获取一次
-    // 复用 withTransaction：自动处理嵌套事务（savepoint）和 ROLLBACK，比手动 BEGIN/COMMIT 更稳健
-    withTransaction(this.db, () => {
+    const writeOne = (entry: (typeof entries)[number]) => {
       const deleteStmt = this.db!.prepare("DELETE FROM memory_fts WHERE id = ?");
       const stmt = this.db!.prepare(
         "INSERT INTO memory_fts (id, content, session_id, type, created_at) VALUES (?, ?, ?, ?, ?)"
       );
-      for (const entry of entries) {
-        // FTS5 表无 UNIQUE 约束，INSERT OR REPLACE 无法幂等：先 DELETE 再 INSERT 防止索引重复膨胀
-        deleteStmt.run(entry.id);
-        stmt.run(
-          entry.id,
-          entry.content,
-          entry.metadata.sessionId ?? "",
-          entry.metadata.type ?? "",
-          entry.metadata.createdAt.toISOString(),
-        );
-      }
-    });
+      // FTS5 表无 UNIQUE 约束，INSERT OR REPLACE 无法幂等：先 DELETE 再 INSERT 防止索引重复膨胀
+      deleteStmt.run(entry.id);
+      stmt.run(
+        entry.id,
+        entry.content,
+        entry.metadata.sessionId ?? "",
+        entry.metadata.type ?? "",
+        entry.metadata.createdAt.toISOString(),
+      );
+    };
+    try {
+      // 在单个事务中批量写入 —— FTS5 写锁只在 BEGIN 时获取一次
+      withTransaction(this.db, () => {
+        for (const entry of entries) writeOne(entry);
+      });
+    } catch (err) {
+      // R45（对标 hermes _apply_in_one_write）：COMMIT 失败且已证明回滚时逐条重试，
+      // 避免整批索引丢失；未证明回滚绝不重放，防止重复计数。
+      if (!(err instanceof TransactionError) || err.phase !== "commit" || !err.provenRolledBack) throw err;
+      for (const entry of entries) withTransaction(this.db, () => writeOne(entry));
+    }
   }
 
   /** 构造 session/type/timeRange 过滤条件（MATCH / LIKE 两条路径共用） */

@@ -118,6 +118,7 @@ export function getUsageAnchorRegistry(): {
   get(sessionId: string): UsageAnchor | undefined;
   set(sessionId: string, anchor: UsageAnchor | null): void;
   clear(sessionId: string): void;
+  clearAll(): void;
 } {
   return {
     get: (sessionId) => usageAnchors.get(sessionId),
@@ -126,6 +127,7 @@ export function getUsageAnchorRegistry(): {
       else usageAnchors.delete(sessionId);
     },
     clear: (sessionId) => usageAnchors.delete(sessionId),
+    clearAll: () => usageAnchors.clear(),
   };
 }
 
@@ -334,6 +336,10 @@ export function clearSessionContext(deps: SessionPersistenceDeps, sessionId: str
   if (!sessionId) return;
   deps.conversationHistory.delete(sessionId);
   resetPurgedSessions.add(sessionId);
+  // R45（对标 hermes usage_anchor.set_usage_anchor(None)）：会话重置后旧锚指向已删
+  // 历史，若不清理会使下次 needsCompaction 白算一次指纹；预压缩候选也属旧会话。
+  getUsageAnchorRegistry().clear(sessionId);
+  discardPreparedCompaction(sessionId);
   if (!deps.sessionManager) return;
   try {
     const agentId = deps.agentIdForSession?.(sessionId) ?? "default";

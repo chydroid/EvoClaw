@@ -87,14 +87,14 @@ describe("R11 GAP-2: maybePrepareCompaction 频带判定与 pass 生命周期", 
     expect(summaryCalls).toBe(1);
   });
 
-  it("探针值低于频带下限 / 超阈值 / 非正 → 不启动", () => {
+  it("探针值低于频带下限 / 非正 → 不启动；超阈值 → 按需补备（hermes 23848849560）", () => {
     const deps = makeDeps(makeHistory(20), {
       autoCompactionEnabled: true,
       llmSummarizer: async () => "x",
     });
     // 88_000 以下（远低于频带）
     expect(maybePrepareCompaction(deps, "band-low", 50_000)).toBe(false);
-    // 超阈值（压缩已该触发，不是预备时机）
+    // 超阈值（工具结果跳过预备频带，且带压缩中断/中断标志）：按需补一次后台准备
     expect(maybePrepareCompaction(deps, "band-high", 120_000)).toBe(false);
     expect(maybePrepareCompaction(deps, "band-zero", 0)).toBe(false);
   });

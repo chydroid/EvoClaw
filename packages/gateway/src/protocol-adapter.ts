@@ -12,6 +12,7 @@ import * as path from "path";
 import * as os from "os";
 import * as fs from "fs";
 import { DeadLetterQueue } from "./dead-letter-queue";
+import { configSaveGate } from "./save-gate";
 import { HealthAggregator } from "./health-aggregator";
 import { ReplyReferenceManager } from "./reply-reference";
 import { MessageTemplateEngine } from "./message-templates";
@@ -1006,151 +1007,153 @@ export class ProtocolAdapter {
       process.stderr.write(`[ProtocolAdapter] Failed to create config dir: ${err instanceof Error ? err.message : String(err)}\n`);
     }
 
-    try {
-      if (fs.existsSync(LLM_CONFIG_FILE)) {
-        const raw = fs.readFileSync(LLM_CONFIG_FILE, "utf-8");
-        const data = JSON.parse(raw);
-        if (data.providers && Array.isArray(data.providers)) {
-          // Migrate: convert plaintext apiKeys to ${VAR} references + store in .env
-          let needsRewrite = false;
-          for (const p of data.providers) {
-            const apiKey = p.apiKey as string | undefined;
-            if (apiKey && !this.envSecrets.isRef(apiKey) && apiKey !== "" && !apiKey.includes("****")) {
-              const varName = EnvSecretManager.makeLLMKeyVar(p.id as string);
-              this.envSecrets.set(varName, apiKey);
-              p.apiKey = `\${${varName}}`;
-              needsRewrite = true;
-            }
-            // v32 迁移：旧 UI 默认写入的 60000 是「伪显式值」，会绕过 agent 侧
-            // reasoning floor（thinking 模型 TTFB 40~80s → 超时/熔断风暴）。
-            // 只迁移恰好等于旧默认的签名值；用户显式设的其它值一律保留。
-            if ((p.config as Record<string, unknown> | undefined)?.timeout === 60_000) {
-              (p.config as Record<string, unknown>).timeout = DEFAULT_LLM_REQUEST_TIMEOUT_MS;
-              needsRewrite = true;
-            }
-          }
-          if (needsRewrite) {
-            this.persistLLMProviders(data.providers);
-            process.stdout.write("[ProtocolAdapter] Migrated LLM API keys to .env references / legacy 60s timeouts to 300s\n");
-          }
-
-          this.savedLLMProviders = data.providers;
-          // Resolve references before applying
-          const resolved = this.resolveLLMProviders(data.providers);
-          this.applyLLMProviders(resolved);
-          process.stdout.write(`[ProtocolAdapter] Loaded ${data.providers.length} LLM providers from disk\n`);
-        }
-      }
-    } catch (err) {
-      process.stderr.write("[ProtocolAdapter] Failed to load LLM config:" + " " + (err instanceof Error ? err.message : String(err)) + "\n");
-    }
-
-    // 无论是否有配置文件，都同步一次（空表会把历史记录里虚构的默认成本归零）。
-    this.syncModelPricingToUsageTracker(this.savedLLMProviders || []);
-
-    try {
-      if (fs.existsSync(IMAGE_GEN_CONFIG_FILE)) {
-        const raw = fs.readFileSync(IMAGE_GEN_CONFIG_FILE, "utf-8");
-        const data = JSON.parse(raw);
-        if (data.providers && Array.isArray(data.providers)) {
-          // Migrate: convert plaintext apiKeys to ${VAR} references + store in .env
-          let needsRewrite = false;
-          for (const p of data.providers) {
-            const apiKey = p.apiKey as string | undefined;
-            if (apiKey && !this.envSecrets.isRef(apiKey) && apiKey !== "" && !apiKey.includes("****")) {
-              const varName = EnvSecretManager.makeImageGenKeyVar(p.id as string);
-              this.envSecrets.set(varName, apiKey);
-              p.apiKey = `\${${varName}}`;
-              needsRewrite = true;
-            }
-          }
-          if (needsRewrite) {
-            this.persistImageGenProviders(data.providers);
-            process.stdout.write("[ProtocolAdapter] Migrated image-gen API keys to .env references\n");
-          }
-
-          this.savedImageGenProviders = data.providers;
-          process.stdout.write(`[ProtocolAdapter] Loaded ${data.providers.length} image-gen providers from disk\n`);
-        }
-      } else {
-        // Initialize with defaults and persist
-        this.savedImageGenProviders = DEFAULT_IMAGE_GEN_PROVIDERS;
-        this.persistImageGenProviders(DEFAULT_IMAGE_GEN_PROVIDERS);
-        process.stdout.write("[ProtocolAdapter] Initialized default image-gen providers\n");
-      }
-    } catch (err) {
-      process.stderr.write("[ProtocolAdapter] Failed to load image-gen config:" + " " + (err instanceof Error ? err.message : String(err)) + "\n");
-    }
-
-    try {
-      if (fs.existsSync(VIDEO_GEN_CONFIG_FILE)) {
-        const raw = fs.readFileSync(VIDEO_GEN_CONFIG_FILE, "utf-8");
-        const data = JSON.parse(raw);
-        if (data.providers && Array.isArray(data.providers)) {
-          // Migrate: convert plaintext apiKeys to ${VAR} references + store in .env
-          let needsRewrite = false;
-          for (const p of data.providers) {
-            const apiKey = p.apiKey as string | undefined;
-            if (apiKey && !this.envSecrets.isRef(apiKey) && apiKey !== "" && !apiKey.includes("****")) {
-              const varName = EnvSecretManager.makeVideoGenKeyVar(p.id as string);
-              this.envSecrets.set(varName, apiKey);
-              p.apiKey = `\${${varName}}`;
-              needsRewrite = true;
-            }
-          }
-          if (needsRewrite) {
-            this.persistVideoGenProviders(data.providers);
-            process.stdout.write("[ProtocolAdapter] Migrated video-gen API keys to .env references\n");
-          }
-
-          this.savedVideoGenProviders = data.providers;
-          process.stdout.write(`[ProtocolAdapter] Loaded ${data.providers.length} video-gen providers from disk\n`);
-        }
-      } else {
-        // Initialize with defaults and persist
-        this.savedVideoGenProviders = DEFAULT_VIDEO_GEN_PROVIDERS;
-        this.persistVideoGenProviders(DEFAULT_VIDEO_GEN_PROVIDERS);
-        process.stdout.write("[ProtocolAdapter] Initialized default video-gen providers\n");
-      }
-    } catch (err) {
-      process.stderr.write("[ProtocolAdapter] Failed to load video-gen config:" + " " + (err instanceof Error ? err.message : String(err)) + "\n");
-    }
-
-    try {
-      if (fs.existsSync(CHANNELS_CONFIG_FILE)) {
-        const raw = fs.readFileSync(CHANNELS_CONFIG_FILE, "utf-8");
-        const data = JSON.parse(raw);
-        if (data.channels && Array.isArray(data.channels)) {
-          // Migrate: convert plaintext channel secrets to ${VAR} references + store in .env
-          let needsRewrite = false;
-          for (const ch of data.channels) {
-            for (const field of CHANNEL_SECRET_FIELDS) {
-              const val = ch[field] as string | undefined;
-              if (val && !this.envSecrets.isRef(val) && val !== "" && !val.includes("****")) {
-                const varName = EnvSecretManager.makeChannelVar(ch.id as string, field);
-                this.envSecrets.set(varName, val);
-                ch[field] = `\${${varName}}`;
+    configSaveGate.runExclusive(() => {
+      try {
+        if (fs.existsSync(LLM_CONFIG_FILE)) {
+          const raw = fs.readFileSync(LLM_CONFIG_FILE, "utf-8");
+          const data = JSON.parse(raw);
+          if (data.providers && Array.isArray(data.providers)) {
+            // Migrate: convert plaintext apiKeys to ${VAR} references + store in .env
+            let needsRewrite = false;
+            for (const p of data.providers) {
+              const apiKey = p.apiKey as string | undefined;
+              if (apiKey && !this.envSecrets.isRef(apiKey) && apiKey !== "" && !apiKey.includes("****")) {
+                const varName = EnvSecretManager.makeLLMKeyVar(p.id as string);
+                this.envSecrets.set(varName, apiKey);
+                p.apiKey = `\${${varName}}`;
+                needsRewrite = true;
+              }
+              // v32 迁移：旧 UI 默认写入的 60000 是「伪显式值」，会绕过 agent 侧
+              // reasoning floor（thinking 模型 TTFB 40~80s → 超时/熔断风暴）。
+              // 只迁移恰好等于旧默认的签名值；用户显式设的其它值一律保留。
+              if ((p.config as Record<string, unknown> | undefined)?.timeout === 60_000) {
+                (p.config as Record<string, unknown>).timeout = DEFAULT_LLM_REQUEST_TIMEOUT_MS;
                 needsRewrite = true;
               }
             }
-          }
-          if (needsRewrite) {
-            this.persistChannels(data.channels);
-            process.stdout.write("[ProtocolAdapter] Migrated channel secrets to .env references\n");
-          }
+            if (needsRewrite) {
+              this.persistLLMProviders(data.providers);
+              process.stdout.write("[ProtocolAdapter] Migrated LLM API keys to .env references / legacy 60s timeouts to 300s\n");
+            }
 
-          this.savedChannels = data.channels;
-          // Resolve references before applying
-          const resolved = this.resolveChannelConfigs(data.channels);
-          void this.applyChannels(resolved).catch((err: unknown) => {
-            process.stderr.write(`[ProtocolAdapter] applyChannels (load) failed: ${String(err)}\n`);
-          });
-          process.stdout.write(`[ProtocolAdapter] Loaded ${data.channels.length} channels from disk\n`);
+            this.savedLLMProviders = data.providers;
+            // Resolve references before applying
+            const resolved = this.resolveLLMProviders(data.providers);
+            this.applyLLMProviders(resolved);
+            process.stdout.write(`[ProtocolAdapter] Loaded ${data.providers.length} LLM providers from disk\n`);
+          }
         }
+      } catch (err) {
+        process.stderr.write("[ProtocolAdapter] Failed to load LLM config:" + " " + (err instanceof Error ? err.message : String(err)) + "\n");
       }
-    } catch (err) {
-      process.stderr.write("[ProtocolAdapter] Failed to load channels config:" + " " + (err instanceof Error ? err.message : String(err)) + "\n");
-    }
+
+      // 无论是否有配置文件，都同步一次（空表会把历史记录里虚构的默认成本归零）。
+      this.syncModelPricingToUsageTracker(this.savedLLMProviders || []);
+
+      try {
+        if (fs.existsSync(IMAGE_GEN_CONFIG_FILE)) {
+          const raw = fs.readFileSync(IMAGE_GEN_CONFIG_FILE, "utf-8");
+          const data = JSON.parse(raw);
+          if (data.providers && Array.isArray(data.providers)) {
+            // Migrate: convert plaintext apiKeys to ${VAR} references + store in .env
+            let needsRewrite = false;
+            for (const p of data.providers) {
+              const apiKey = p.apiKey as string | undefined;
+              if (apiKey && !this.envSecrets.isRef(apiKey) && apiKey !== "" && !apiKey.includes("****")) {
+                const varName = EnvSecretManager.makeImageGenKeyVar(p.id as string);
+                this.envSecrets.set(varName, apiKey);
+                p.apiKey = `\${${varName}}`;
+                needsRewrite = true;
+              }
+            }
+            if (needsRewrite) {
+              this.persistImageGenProviders(data.providers);
+              process.stdout.write("[ProtocolAdapter] Migrated image-gen API keys to .env references\n");
+            }
+
+            this.savedImageGenProviders = data.providers;
+            process.stdout.write(`[ProtocolAdapter] Loaded ${data.providers.length} image-gen providers from disk\n`);
+          }
+        } else {
+          // Initialize with defaults and persist
+          this.savedImageGenProviders = DEFAULT_IMAGE_GEN_PROVIDERS;
+          this.persistImageGenProviders(DEFAULT_IMAGE_GEN_PROVIDERS);
+          process.stdout.write("[ProtocolAdapter] Initialized default image-gen providers\n");
+        }
+      } catch (err) {
+        process.stderr.write("[ProtocolAdapter] Failed to load image-gen config:" + " " + (err instanceof Error ? err.message : String(err)) + "\n");
+      }
+
+      try {
+        if (fs.existsSync(VIDEO_GEN_CONFIG_FILE)) {
+          const raw = fs.readFileSync(VIDEO_GEN_CONFIG_FILE, "utf-8");
+          const data = JSON.parse(raw);
+          if (data.providers && Array.isArray(data.providers)) {
+            // Migrate: convert plaintext apiKeys to ${VAR} references + store in .env
+            let needsRewrite = false;
+            for (const p of data.providers) {
+              const apiKey = p.apiKey as string | undefined;
+              if (apiKey && !this.envSecrets.isRef(apiKey) && apiKey !== "" && !apiKey.includes("****")) {
+                const varName = EnvSecretManager.makeVideoGenKeyVar(p.id as string);
+                this.envSecrets.set(varName, apiKey);
+                p.apiKey = `\${${varName}}`;
+                needsRewrite = true;
+              }
+            }
+            if (needsRewrite) {
+              this.persistVideoGenProviders(data.providers);
+              process.stdout.write("[ProtocolAdapter] Migrated video-gen API keys to .env references\n");
+            }
+
+            this.savedVideoGenProviders = data.providers;
+            process.stdout.write(`[ProtocolAdapter] Loaded ${data.providers.length} video-gen providers from disk\n`);
+          }
+        } else {
+          // Initialize with defaults and persist
+          this.savedVideoGenProviders = DEFAULT_VIDEO_GEN_PROVIDERS;
+          this.persistVideoGenProviders(DEFAULT_VIDEO_GEN_PROVIDERS);
+          process.stdout.write("[ProtocolAdapter] Initialized default video-gen providers\n");
+        }
+      } catch (err) {
+        process.stderr.write("[ProtocolAdapter] Failed to load video-gen config:" + " " + (err instanceof Error ? err.message : String(err)) + "\n");
+      }
+
+      try {
+        if (fs.existsSync(CHANNELS_CONFIG_FILE)) {
+          const raw = fs.readFileSync(CHANNELS_CONFIG_FILE, "utf-8");
+          const data = JSON.parse(raw);
+          if (data.channels && Array.isArray(data.channels)) {
+            // Migrate: convert plaintext channel secrets to ${VAR} references + store in .env
+            let needsRewrite = false;
+            for (const ch of data.channels) {
+              for (const field of CHANNEL_SECRET_FIELDS) {
+                const val = ch[field] as string | undefined;
+                if (val && !this.envSecrets.isRef(val) && val !== "" && !val.includes("****")) {
+                  const varName = EnvSecretManager.makeChannelVar(ch.id as string, field);
+                  this.envSecrets.set(varName, val);
+                  ch[field] = `\${${varName}}`;
+                  needsRewrite = true;
+                }
+              }
+            }
+            if (needsRewrite) {
+              this.persistChannels(data.channels);
+              process.stdout.write("[ProtocolAdapter] Migrated channel secrets to .env references\n");
+            }
+
+            this.savedChannels = data.channels;
+            // Resolve references before applying
+            const resolved = this.resolveChannelConfigs(data.channels);
+            void this.applyChannels(resolved).catch((err: unknown) => {
+              process.stderr.write(`[ProtocolAdapter] applyChannels (load) failed: ${String(err)}\n`);
+            });
+            process.stdout.write(`[ProtocolAdapter] Loaded ${data.channels.length} channels from disk\n`);
+          }
+        }
+      } catch (err) {
+        process.stderr.write("[ProtocolAdapter] Failed to load channels config:" + " " + (err instanceof Error ? err.message : String(err)) + "\n");
+      }
+    });
 
     // Sync env secrets to secretsStore so they appear in the Secrets Manager UI
     this.syncEnvSecretsToStore();
@@ -1300,9 +1303,11 @@ export class ProtocolAdapter {
         ? { ...p, selectedModel: modelId, enabled: true }
         : p,
     );
-    this.savedLLMProviders = updated;
-    this.persistLLMProviders(updated);
-    this.applyLLMProviders(this.resolveLLMProviders(updated));
+    configSaveGate.runExclusive(() => {
+      this.savedLLMProviders = updated;
+      this.persistLLMProviders(updated);
+      this.applyLLMProviders(this.resolveLLMProviders(updated));
+    });
     this.currentModelId = modelId;
     if (this.configRpcStore) {
       this.configRpcStore.set("llm.currentModel", modelId);
@@ -4655,24 +4660,27 @@ export class ProtocolAdapter {
         }>("agentModelExecutor");
         // API keys are now ${VAR} references in JSON — safe to return directly
         // Add hasApiKey flag so frontend knows if a key is configured
-        const providers = (this.savedLLMProviders || []).map((p: Record<string, unknown>) => {
-          const apiKey = p.apiKey as string | undefined;
-          // hasApiKey: true only if there's a real key (not empty, not **** mask, not unresolved reference)
-          let hasApiKey = false;
-          if (apiKey && !apiKey.includes("****")) {
-            if (this.envSecrets.isRef(apiKey)) {
-              const resolved = this.envSecrets.resolve(apiKey);
-              hasApiKey =
-                !!resolved &&
-                typeof resolved === "string" &&
-                resolved !== apiKey &&
-                !resolved.includes("****");
-            } else {
-              hasApiKey = true;
+        // R45（对标 hermes save_gate）：与 .env + JSON 多文件保存互斥，不读半保存态。
+        const providers = configSaveGate.runExclusive(() =>
+          (this.savedLLMProviders || []).map((p: Record<string, unknown>) => {
+            const apiKey = p.apiKey as string | undefined;
+            // hasApiKey: true only if there's a real key (not empty, not **** mask, not unresolved reference)
+            let hasApiKey = false;
+            if (apiKey && !apiKey.includes("****")) {
+              if (this.envSecrets.isRef(apiKey)) {
+                const resolved = this.envSecrets.resolve(apiKey);
+                hasApiKey =
+                  !!resolved &&
+                  typeof resolved === "string" &&
+                  resolved !== apiKey &&
+                  !resolved.includes("****");
+              } else {
+                hasApiKey = true;
+              }
             }
-          }
-          return { ...p, hasApiKey };
-        });
+            return { ...p, hasApiKey };
+          }),
+        );
         res.json({
           executorTools: executor?.getRegisteredTools() || [],
           providers,
@@ -4686,41 +4694,44 @@ export class ProtocolAdapter {
       try {
         const { providers } = req.body || {};
         if (Array.isArray(providers)) {
-          const existingProviders = this.savedLLMProviders || [];
-          const processedProviders = providers.map((p: Record<string, unknown>) => {
-            const existing = existingProviders.find((e: Record<string, unknown>) => e.id === p.id);
-            const result = { ...p };
+          // R45：.env 密钥与 llm-providers.json 引用在同一次保存栅栏内落盘
+          configSaveGate.runExclusive(() => {
+            const existingProviders = this.savedLLMProviders || [];
+            const processedProviders = providers.map((p: Record<string, unknown>) => {
+              const existing = existingProviders.find((e: Record<string, unknown>) => e.id === p.id);
+              const result = { ...p };
 
-            // v32 根治：UI 旧默认 60000 是「伪显式值」——会绕过 reasoning floor。
-            // 写入时归一：恰好 60000（旧默认签名）→ 300000；用户显式其它值保留。
-            if ((result.config as Record<string, unknown> | undefined)?.timeout === 60_000) {
-              result.config = { ...(result.config as Record<string, unknown>), timeout: DEFAULT_LLM_REQUEST_TIMEOUT_MS };
-            }
-
-            if (typeof result.apiKey === "string") {
-              const apiKey = result.apiKey;
-              if (apiKey.includes("****")) {
-                // Frontend sent a masked key — keep the existing reference
-                result.apiKey = existing?.apiKey ?? "";
-              } else if (apiKey && !this.envSecrets.isRef(apiKey)) {
-                // Frontend sent a new plaintext key — store in .env, save reference
-                const varName = EnvSecretManager.makeLLMKeyVar(result.id as string);
-                this.envSecrets.set(varName, apiKey);
-                result.apiKey = `\${${varName}}`;
+              // v32 根治：UI 旧默认 60000 是「伪显式值」——会绕过 reasoning floor。
+              // 写入时归一：恰好 60000（旧默认签名）→ 300000；用户显式其它值保留。
+              if ((result.config as Record<string, unknown> | undefined)?.timeout === 60_000) {
+                result.config = { ...(result.config as Record<string, unknown>), timeout: DEFAULT_LLM_REQUEST_TIMEOUT_MS };
               }
-              // If it's already a ${VAR} reference, keep as-is
-            }
 
-            return result;
+              if (typeof result.apiKey === "string") {
+                const apiKey = result.apiKey;
+                if (apiKey.includes("****")) {
+                  // Frontend sent a masked key — keep the existing reference
+                  result.apiKey = existing?.apiKey ?? "";
+                } else if (apiKey && !this.envSecrets.isRef(apiKey)) {
+                  // Frontend sent a new plaintext key — store in .env, save reference
+                  const varName = EnvSecretManager.makeLLMKeyVar(result.id as string);
+                  this.envSecrets.set(varName, apiKey);
+                  result.apiKey = `\${${varName}}`;
+                }
+                // If it's already a ${VAR} reference, keep as-is
+              }
+
+              return result;
+            });
+            this.savedLLMProviders = processedProviders;
+            this.persistLLMProviders(processedProviders);
+
+            // Resolve references before applying
+            const resolved = this.resolveLLMProviders(processedProviders);
+            this.applyLLMProviders(resolved);
+            // 成本计算依赖这些单价：保存后立刻生效并重算统计
+            this.syncModelPricingToUsageTracker(processedProviders);
           });
-          this.savedLLMProviders = processedProviders;
-          this.persistLLMProviders(processedProviders);
-
-          // Resolve references before applying
-          const resolved = this.resolveLLMProviders(processedProviders);
-          this.applyLLMProviders(resolved);
-          // 成本计算依赖这些单价：保存后立刻生效并重算统计
-          this.syncModelPricingToUsageTracker(processedProviders);
         }
         res.json({ success: true });
       } catch (err) {
@@ -4732,23 +4743,25 @@ export class ProtocolAdapter {
       try {
         // API keys are ${VAR} references in JSON — safe to return directly
         // Add hasApiKey flag so frontend knows if a key is configured
-        const providers = (this.savedImageGenProviders || []).map((p: Record<string, unknown>) => {
-          const apiKey = p.apiKey as string | undefined;
-          let hasApiKey = false;
-          if (apiKey && !apiKey.includes("****")) {
-            if (this.envSecrets.isRef(apiKey)) {
-              const resolved = this.envSecrets.resolve(apiKey);
-              hasApiKey =
-                !!resolved &&
-                typeof resolved === "string" &&
-                resolved !== apiKey &&
-                !resolved.includes("****");
-            } else {
-              hasApiKey = true;
+        const providers = configSaveGate.runExclusive(() =>
+          (this.savedImageGenProviders || []).map((p: Record<string, unknown>) => {
+            const apiKey = p.apiKey as string | undefined;
+            let hasApiKey = false;
+            if (apiKey && !apiKey.includes("****")) {
+              if (this.envSecrets.isRef(apiKey)) {
+                const resolved = this.envSecrets.resolve(apiKey);
+                hasApiKey =
+                  !!resolved &&
+                  typeof resolved === "string" &&
+                  resolved !== apiKey &&
+                  !resolved.includes("****");
+              } else {
+                hasApiKey = true;
+              }
             }
-          }
-          return { ...p, hasApiKey };
-        });
+            return { ...p, hasApiKey };
+          }),
+        );
         res.json({ providers });
       } catch (err) {
         res.status(500).json({ error: String(err) });
@@ -4759,29 +4772,31 @@ export class ProtocolAdapter {
       try {
         const { providers } = req.body || {};
         if (Array.isArray(providers)) {
-          const existingProviders = this.savedImageGenProviders || [];
-          const processedProviders = providers.map((p: Record<string, unknown>) => {
-            const existing = existingProviders.find((e: Record<string, unknown>) => e.id === p.id);
-            const result = { ...p };
+          configSaveGate.runExclusive(() => {
+            const existingProviders = this.savedImageGenProviders || [];
+            const processedProviders = providers.map((p: Record<string, unknown>) => {
+              const existing = existingProviders.find((e: Record<string, unknown>) => e.id === p.id);
+              const result = { ...p };
 
-            if (typeof result.apiKey === "string") {
-              const apiKey = result.apiKey;
-              if (apiKey.includes("****")) {
-                // Frontend sent a masked key — keep the existing reference
-                result.apiKey = existing?.apiKey ?? "";
-              } else if (apiKey && !this.envSecrets.isRef(apiKey)) {
-                // Frontend sent a new plaintext key — store in .env, save reference
-                const varName = EnvSecretManager.makeImageGenKeyVar(result.id as string);
-                this.envSecrets.set(varName, apiKey);
-                result.apiKey = `\${${varName}}`;
+              if (typeof result.apiKey === "string") {
+                const apiKey = result.apiKey;
+                if (apiKey.includes("****")) {
+                  // Frontend sent a masked key — keep the existing reference
+                  result.apiKey = existing?.apiKey ?? "";
+                } else if (apiKey && !this.envSecrets.isRef(apiKey)) {
+                  // Frontend sent a new plaintext key — store in .env, save reference
+                  const varName = EnvSecretManager.makeImageGenKeyVar(result.id as string);
+                  this.envSecrets.set(varName, apiKey);
+                  result.apiKey = `\${${varName}}`;
+                }
+                // If it's already a ${VAR} reference, keep as-is
               }
-              // If it's already a ${VAR} reference, keep as-is
-            }
 
-            return result;
+              return result;
+            });
+            this.savedImageGenProviders = processedProviders;
+            this.persistImageGenProviders(processedProviders);
           });
-          this.savedImageGenProviders = processedProviders;
-          this.persistImageGenProviders(processedProviders);
         }
         res.json({ success: true });
       } catch (err) {
@@ -4793,23 +4808,25 @@ export class ProtocolAdapter {
       try {
         // API keys are ${VAR} references in JSON — safe to return directly
         // Add hasApiKey flag so frontend knows if a key is configured
-        const providers = (this.savedVideoGenProviders || []).map((p: Record<string, unknown>) => {
-          const apiKey = p.apiKey as string | undefined;
-          let hasApiKey = false;
-          if (apiKey && !apiKey.includes("****")) {
-            if (this.envSecrets.isRef(apiKey)) {
-              const resolved = this.envSecrets.resolve(apiKey);
-              hasApiKey =
-                !!resolved &&
-                typeof resolved === "string" &&
-                resolved !== apiKey &&
-                !resolved.includes("****");
-            } else {
-              hasApiKey = true;
+        const providers = configSaveGate.runExclusive(() =>
+          (this.savedVideoGenProviders || []).map((p: Record<string, unknown>) => {
+            const apiKey = p.apiKey as string | undefined;
+            let hasApiKey = false;
+            if (apiKey && !apiKey.includes("****")) {
+              if (this.envSecrets.isRef(apiKey)) {
+                const resolved = this.envSecrets.resolve(apiKey);
+                hasApiKey =
+                  !!resolved &&
+                  typeof resolved === "string" &&
+                  resolved !== apiKey &&
+                  !resolved.includes("****");
+              } else {
+                hasApiKey = true;
+              }
             }
-          }
-          return { ...p, hasApiKey };
-        });
+            return { ...p, hasApiKey };
+          }),
+        );
         res.json({ providers });
       } catch (err) {
         res.status(500).json({ error: String(err) });
@@ -4820,29 +4837,31 @@ export class ProtocolAdapter {
       try {
         const { providers } = req.body || {};
         if (Array.isArray(providers)) {
-          const existingProviders = this.savedVideoGenProviders || [];
-          const processedProviders = providers.map((p: Record<string, unknown>) => {
-            const existing = existingProviders.find((e: Record<string, unknown>) => e.id === p.id);
-            const result = { ...p };
+          configSaveGate.runExclusive(() => {
+            const existingProviders = this.savedVideoGenProviders || [];
+            const processedProviders = providers.map((p: Record<string, unknown>) => {
+              const existing = existingProviders.find((e: Record<string, unknown>) => e.id === p.id);
+              const result = { ...p };
 
-            if (typeof result.apiKey === "string") {
-              const apiKey = result.apiKey;
-              if (apiKey.includes("****")) {
-                // Frontend sent a masked key — keep the existing reference
-                result.apiKey = existing?.apiKey ?? "";
-              } else if (apiKey && !this.envSecrets.isRef(apiKey)) {
-                // Frontend sent a new plaintext key — store in .env, save reference
-                const varName = EnvSecretManager.makeVideoGenKeyVar(result.id as string);
-                this.envSecrets.set(varName, apiKey);
-                result.apiKey = `\${${varName}}`;
+              if (typeof result.apiKey === "string") {
+                const apiKey = result.apiKey;
+                if (apiKey.includes("****")) {
+                  // Frontend sent a masked key — keep the existing reference
+                  result.apiKey = existing?.apiKey ?? "";
+                } else if (apiKey && !this.envSecrets.isRef(apiKey)) {
+                  // Frontend sent a new plaintext key — store in .env, save reference
+                  const varName = EnvSecretManager.makeVideoGenKeyVar(result.id as string);
+                  this.envSecrets.set(varName, apiKey);
+                  result.apiKey = `\${${varName}}`;
+                }
+                // If it's already a ${VAR} reference, keep as-is
               }
-              // If it's already a ${VAR} reference, keep as-is
-            }
 
-            return result;
+              return result;
+            });
+            this.savedVideoGenProviders = processedProviders;
+            this.persistVideoGenProviders(processedProviders);
           });
-          this.savedVideoGenProviders = processedProviders;
-          this.persistVideoGenProviders(processedProviders);
         }
         res.json({ success: true });
       } catch (err) {
@@ -4854,79 +4873,84 @@ export class ProtocolAdapter {
       // ★ 2026-12-21 审计修复 G1：所有敏感字段一律掩码回传（配置了则返回 "****"），
       // 绝不回传明文或 ${VAR} 引用值；has* 标志供前端判断是否已配置。
       // 前端约定：回传 "****" 时服务端保留原引用，保存闭环不破坏。
-      const channels = (this.savedChannels || []).map((ch: Record<string, unknown>) => {
-        const result = { ...ch };
-        for (const field of CHANNEL_SECRET_FIELDS) {
-          const val = ch[field] as string | undefined;
-          const hasKey = `has${field.charAt(0).toUpperCase()}${field.slice(1)}`;
-          let configured = false;
-          if (val && !val.includes("****")) {
-            if (this.envSecrets.isRef(val)) {
-              const resolved = this.envSecrets.resolve(val);
-              // ★ 2026-12-22 审计修复：resolve 对未命中的 ${VAR} 回落为引用本身
-              //（见 EnvSecretManager.resolve），此前据此判 configured=true——
-              // 引用了但 .env 未设置的字段被报「已配置」且掩码回传 "****"，
-              // 前端显示假状态掩盖配置缺失。须确认解析结果确为实际值（与原
-              // 引用不同）才算已配置。
-              configured =
-                !!resolved &&
-                typeof resolved === "string" &&
-                resolved !== val &&
-                !resolved.includes("****");
-            } else {
-              configured = true;
+      const channels = configSaveGate.runExclusive(() =>
+        (this.savedChannels || []).map((ch: Record<string, unknown>) => {
+          const result = { ...ch };
+          for (const field of CHANNEL_SECRET_FIELDS) {
+            const val = ch[field] as string | undefined;
+            const hasKey = `has${field.charAt(0).toUpperCase()}${field.slice(1)}`;
+            let configured = false;
+            if (val && !val.includes("****")) {
+              if (this.envSecrets.isRef(val)) {
+                const resolved = this.envSecrets.resolve(val);
+                // ★ 2026-12-22 审计修复：resolve 对未命中的 ${VAR} 回落为引用本身
+                //（见 EnvSecretManager.resolve），此前据此判 configured=true——
+                // 引用了但 .env 未设置的字段被报「已配置」且掩码回传 "****"，
+                // 前端显示假状态掩盖配置缺失。须确认解析结果确为实际值（与原
+                // 引用不同）才算已配置。
+                configured =
+                  !!resolved &&
+                  typeof resolved === "string" &&
+                  resolved !== val &&
+                  !resolved.includes("****");
+              } else {
+                configured = true;
+              }
+            }
+            (result as Record<string, unknown>)[hasKey] = configured;
+            if (configured) {
+              // 掩码回传：不暴露明文，也不暴露 .env 变量名
+              (result as Record<string, unknown>)[field] = "****";
             }
           }
-          (result as Record<string, unknown>)[hasKey] = configured;
-          if (configured) {
-            // 掩码回传：不暴露明文，也不暴露 .env 变量名
-            (result as Record<string, unknown>)[field] = "****";
-          }
-        }
-        return result;
-      });
+          return result;
+        }),
+      );
       res.json({ channels });
     });
 
     app.put("/api/config/channels", (req: Request, res: Response) => {
       const { channels } = req.body || {};
       if (Array.isArray(channels)) {
-        const existingChannels = this.savedChannels || [];
-        const processedChannels = channels.map((ch: Record<string, unknown>) => {
-          const existing = existingChannels.find((e: Record<string, unknown>) => e.id === ch.id || e.type === ch.type);
-          const result: Record<string, unknown> = existing ? { ...existing, ...ch } : { ...ch };
+        // R45：多个 .env 密钥与 channels.json 引用在同一栅栏内写完
+        configSaveGate.runExclusive(() => {
+          const existingChannels = this.savedChannels || [];
+          const processedChannels = channels.map((ch: Record<string, unknown>) => {
+            const existing = existingChannels.find((e: Record<string, unknown>) => e.id === ch.id || e.type === ch.type);
+            const result: Record<string, unknown> = existing ? { ...existing, ...ch } : { ...ch };
 
-          // Preserve settings sub-object if it exists in existing but not in new
-          if (existing?.settings && !ch.settings) {
-            result.settings = existing.settings;
-          }
-
-          // Process sensitive fields: store plaintext in .env, save ${VAR} reference
-          for (const field of CHANNEL_SECRET_FIELDS) {
-            const val = result[field] as string | undefined;
-            if (typeof val === "string") {
-              if (val.includes("****")) {
-                // Frontend sent a masked value — keep the existing reference
-                result[field] = existing?.[field] ?? "";
-              } else if (val && !this.envSecrets.isRef(val)) {
-                // Frontend sent a new plaintext value — store in .env, save reference
-                const varName = EnvSecretManager.makeChannelVar(ch.id as string, field);
-                this.envSecrets.set(varName, val);
-                result[field] = `\${${varName}}`;
-              }
-              // If it's already a ${VAR} reference, keep as-is
+            // Preserve settings sub-object if it exists in existing but not in new
+            if (existing?.settings && !ch.settings) {
+              result.settings = existing.settings;
             }
-          }
 
-          return result;
-        });
-        this.savedChannels = processedChannels;
-        this.persistChannels(processedChannels);
+            // Process sensitive fields: store plaintext in .env, save ${VAR} reference
+            for (const field of CHANNEL_SECRET_FIELDS) {
+              const val = result[field] as string | undefined;
+              if (typeof val === "string") {
+                if (val.includes("****")) {
+                  // Frontend sent a masked value — keep the existing reference
+                  result[field] = existing?.[field] ?? "";
+                } else if (val && !this.envSecrets.isRef(val)) {
+                  // Frontend sent a new plaintext value — store in .env, save reference
+                  const varName = EnvSecretManager.makeChannelVar(ch.id as string, field);
+                  this.envSecrets.set(varName, val);
+                  result[field] = `\${${varName}}`;
+                }
+                // If it's already a ${VAR} reference, keep as-is
+              }
+            }
 
-        // Resolve references before applying
-        const resolved = this.resolveChannelConfigs(processedChannels);
-        void this.applyChannels(resolved).catch((err: unknown) => {
-          process.stderr.write(`[ProtocolAdapter] applyChannels (save) failed: ${String(err)}\n`);
+            return result;
+          });
+          this.savedChannels = processedChannels;
+          this.persistChannels(processedChannels);
+
+          // 在栅栏内解析引用，避免外部 applyChannels 异步边界读到半保存态
+          const resolved = this.resolveChannelConfigs(processedChannels);
+          void this.applyChannels(resolved).catch((err: unknown) => {
+            process.stderr.write(`[ProtocolAdapter] applyChannels (save) failed: ${String(err)}\n`);
+          });
         });
       }
       res.json({ success: true });

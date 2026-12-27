@@ -16,6 +16,7 @@ import { atomicWriteFileSync } from "@evoclaw/core";
 import { redactSessionTurn } from "./transcript-redactor";
 import type { ThinkingStep } from "./thinking-trace";
 import { applyDerivedTitle, deriveTitle, isTitleableUserMessage } from "./session-title";
+import { isSyntheticUserRow } from "./synthetic-user";
 import { deleteFlatSessionTranscript } from "./session-persistence";
 
 // ★ R29（A7）：树形 transcript 与扁平 <sid>.jsonl 共享同一 sessionsDir；
@@ -910,8 +911,11 @@ export class SessionManager {
     const turns = this.loadTranscript(agentId, sessionId);
     if (turns.length === 0) return null;
 
-    // Find the first user message
-    const firstUserTurn = turns.find((t) => t.role === "user" && t.content);
+    // Find the first user message（R45：跳过运行时合成行，如 "Cronjob Response: ..."，
+    // 对标 hermes timeline 的 _PLAIN_ELIGIBLE_SQL 过滤——否则会话列表显示空白/机器提示预览）
+    const firstUserTurn = turns.find(
+      (t) => t.role === "user" && t.content && !isSyntheticUserRow(t.content),
+    );
     let content: string;
     
     if (firstUserTurn && firstUserTurn.content) {

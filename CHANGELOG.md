@@ -2,6 +2,31 @@
 
 本文件是 EvoClaw **唯一**的版本变更记录。
 
+## [0.93.10] - 2026-12-27
+
+**Hermes 第 45 轮对齐：多文件配置保存栅栏（消除半保存态）+ 会话预览/锚清理 + SQLite COMMIT 失败批量兜底 + 预压缩按需补备**
+
+### 根因
+
+- **配置半保存态**：`PUT /api/config/{llm,image-gen,video-gen,channels}` 先写 `.env` 凭据、再写 `data/config/*.json` 的 `${VAR}` 引用，两次独立 `atomicWriteFileSync`；对应 `GET` 与 `switchModel()` 无锁读取。读落在两次写之间会看到「引用已更新、密钥还是旧值」的半保存态，前端回存会抹掉另一半（对标 hermes `save_gate.py` / `b792505d4a0` / `8c7a5c4e887`）。
+- **运行时合成行前缀缺失 + 预览未过滤**：`SYNTHETIC_USER_ROW_PREFIXES` 缺 `Cronjob Response: ` 与 LSP 提示前缀；`SessionManager.getFirstMessagePreview` 取首条 user 行 → cron 投递会话列表预览/标题显示机器提示（对标 hermes `6ec73953604` / `e76919f78be`）。
+- **会话重置残留 usage anchor**：`clearSessionContext` 与 `clearChatHistory` 清掉历史却不清 `usageAnchors` 与预压缩候选，旧锚指向已删历史（对标 hermes `ac367e5a875`）。
+- **SQLite COMMIT 失败整批丢弃**：`withTransaction` 的 COMMIT 失败一律整批丢弃，`journal_mode: delete` 下被读者阻塞且 ROLLBACK 成功的 COMMIT 已证明零落盘，整批重试损失不必要（对标 hermes `e8c6b2d4542`）。
+- **预压缩跳过频带**：`maybePrepareCompaction` 要求 `probeToken <= threshold`，工具结果一次性推过阈值时零后台准备，首 token 被同步压缩阻塞（对标 hermes `23848849560`）。
+
+### 修法与改动
+
+- 新增 `packages/gateway/src/save-gate.ts` `ConfigSaveGate`（JS 单线程同步临界区 + 重入 fail-closed）；`protocol-adapter.ts` 4 组 GET/PUT、`switchModel` 与 `loadPersistedConfig` 迁移路径共 11 处包住 `.env + JSON` 完整读写闭环。
+- `packages/agent/src/synthetic-user.ts` 补齐运行时 user 前缀；`session-manager.ts` 预览跳过合成行，与 `isTitleableUserMessage` 共用单一真相。
+- `session-persistence.ts` `clearSessionContext` 清 usage anchor + 丢弃预压缩候选；`agent-model-executor.ts` `clearChatHistory` 单会话与全局分支同步清锚。
+- `packages/infrastructure/src/sqlite-transaction.ts` 新增 `TransactionError.provenRolledBack`；`batchExec` 与 `packages/memory/src/fts5-search.ts` `indexBatch` 仅在证明回滚后逐条重试，落盘未知绝不重放。
+- `packages/agent/src/prepared-compaction.ts` 去掉 `probeToken > threshold` 硬排除，保留下限与负数门。
+
+### 验证
+
+- `pnpm build` → `pnpm typecheck` → `pnpm test` 全绿：**10122 passed / 14 skipped（606 文件）**；改动文件 `npx eslint` 未新增告警（存量问题除外）。
+- 新增 `save-gate.test.ts`（4 例）、`r45-hermes-alignment.test.ts`（3 例）、`sqlite-transaction-r45.test.ts`（3 例），并更新 `prepared-compaction.test.ts` 频带用例。
+
 ## [0.93.9] - 2026-12-26
 
 **Hermes 第 44 轮对齐：回合内溢出压缩不再丢弃本回合工具进展（防重复副作用 + 压缩救回真正压力源）+ usage anchor 绑定同源修复**
