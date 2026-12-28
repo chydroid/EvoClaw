@@ -11,7 +11,13 @@
  * 队列键位还是 "web-ui" 兜底串而非真实会话 id，双缺口叠加）。现收口为单一
  * 真相：index.ts 与 protocol-adapter.ts 都调本文件的 drainPendingResults，
  * 格式串不再各写一份。
+ *
+ * ★ R48（hermes 0481ed5a477 位）：后台进程输出走 USER 消息边界回投，不经过
+ * tool-result 脱敏管线；若把原始 output 直接拼进用户消息，进程打印的密钥会
+ * 原样进入 LLM 上下文。回投前统一做脱敏 + ANSI 剥离，与前台结果同口径。
  */
+
+import { redactSensitiveText, stripAnsi } from "@evoclaw/security";
 
 /** 回投所需的最小结果行（status 放宽为 string——调用侧可能是 ServiceRegistry
  * 结构化引用，不绑死 DelegateRunStatus 字面量联合；DelegateRunResult 可满足） */
@@ -100,10 +106,11 @@ export function formatDelegateResults(results: DelegateResultRow[]): string {
 /** 把后台进程完成 / watch_match 通知格式化为回投文本 */
 export function formatProcessEvents(events: PendingProcessEvent[]): string {
   const parts = events.map((e) => {
-    const head = e.type === "watch_match"
+    const headRaw = e.type === "watch_match"
       ? `[后台进程 ${e.sessionId}${e.command ? `（${e.command}）` : ""} 输出命中模式 ${e.match ? `"${e.match}"` : ""}]`
       : `[后台进程 ${e.sessionId}${e.command ? `（${e.command}）` : ""} 已结束，退出码 ${e.exitCode ?? "unknown"}]`;
-    const body = (e.output ?? "").trim() || "(无输出)";
+    const head = stripAnsi(redactSensitiveText(headRaw).redacted);
+    const body = stripAnsi(redactSensitiveText(e.output ?? "").redacted).trim() || "(无输出)";
     return `${head}\n${body}`;
   });
   return `【后台进程结果】\n${parts.join("\n\n")}`;

@@ -56,6 +56,7 @@ import { createToolProgressReporter } from "./tool-progress";
 import { makeToolResultMessage } from "./untrusted-tool-result";
 import { StreamRedactor } from "./stream-redactor";
 import { redactSensitiveText } from "@evoclaw/security";
+import { detectFromBytes } from "@evoclaw/infrastructure";
 import { resolveContextWindow } from "./model-context-window";
 import { estimateMessagesTokens } from "./error-classifier";
 import { estimateTokensCached, estimateMessagesTokensCached } from "./token-estimate-cache";
@@ -1688,6 +1689,27 @@ function stripDataUriPrefix(dataUri: string): string {
 export function parseMimeTypeFromDataUri(dataUri: string): string {
   const match = /^data:([^;,]+)/i.exec(dataUri);
   return match ? match[1] : "";
+}
+
+/** Anthropic 接受的四种内联图片格式（按魔数判定，避免 media_type 与字节不符导致 400 并污染历史） */
+const ANTHROPIC_IMAGE_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
+
+/**
+ * ★ R48（hermes 5a68d8cd2fb + 9f0b58add9c）：Anthropic 校验 inline base64 的
+ * media_type 与魔数字节是否一致；调用方常硬编码 `image/png`，真实 JPEG 会被
+ * 400 且错误块留在历史里、每轮重放都失败。按字节头判定格式，仅在字节无法
+ * 识别或不是 Anthropic 支持的图片格式时回退到 data-URL 标签。
+ * 仅解码头部 ≤ 24 字节用于识别，不解码整段载荷。
+ */
+export function sniffAnthropicImageMediaType(base64: string, hint: string): string {
+  const head = base64.slice(0, 32).replace(/\s+/g, "");
+  const trimmed = head.slice(0, head.length - (head.length % 4));
+  if (!trimmed) return hint;
+  try {
+    const info = detectFromBytes(Buffer.from(trimmed, "base64"));
+    if (info && ANTHROPIC_IMAGE_MIME_TYPES.has(info.mimeType)) return info.mimeType;
+  } catch { /* 非法 base64 头：回退标签 */ }
+  return hint;
 }
 
 // ── Helper: find last message index with given role ──
@@ -3871,7 +3893,7 @@ function extractAnthropicContentBlocks(
         if (typeof url === "string") {
           const m = /^data:([^;]+);base64,([\s\S]*)$/.exec(url);
           if (m) {
-            blocks.push({ type: "image", source: { type: "base64", media_type: m[1], data: m[2] } });
+            blocks.push({ type: "image", source: { type: "base64", media_type: sniffAnthropicImageMediaType(m[2], m[1]), data: m[2] } });
           } else {
             blocks.push({ type: "image", source: { type: "url", url } });
           }
@@ -3937,12 +3959,24 @@ export function convertMessagesToAnthropic(
 
     // 工具结果消息 → user 消息中的 tool_result block
     if (role === "tool") {
+      let content: unknown = m.content;
+      if (Array.isArray(m.content)) {
+        // 多模态 tool_result：保留 image 块，并把内联图片的 media_type 纠正为魔数字节真实类型
+        // （hermes 5a68d8cd2fb：Anthropic 400 会让错误块留在历史里反复重放失败）。
+        const blocks = extractAnthropicContentBlocks(m.content, undefined, opts);
+        const hadInlineImage = m.content.some((p: unknown) =>
+          typeof p === "object" && p !== null && "image_url" in p &&
+          typeof (p as { image_url?: { url?: unknown } }).image_url?.url === "string" &&
+          (p as { image_url: { url: string } }).image_url.url.startsWith("data:"),
+        );
+        content = hadInlineImage && blocks.some((b) => b.type === "image") ? blocks : JSON.stringify(m.content);
+      }
       const block: Record<string, unknown> = {
         type: "tool_result",
         tool_use_id: String(m.tool_call_id ?? ""),
-        content: typeof m.content === "string"
-          ? m.content
-          : (m.content ? JSON.stringify(m.content) : ""),
+        content: typeof content === "string"
+          ? content
+          : (content ? JSON.stringify(content) : ""),
       };
       // 连续 tool 消息合并进同一个 user 消息（多个 tool_result blocks）
       const last = out[out.length - 1];

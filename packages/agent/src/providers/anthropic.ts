@@ -23,7 +23,7 @@ import type {
   ToolCall,
 } from "@evoclaw/plugin-sdk";
 import type { CredentialPool } from "../credential-pool.js";
-import { parseMimeTypeFromDataUri } from "../llm-caller.js";
+import { parseMimeTypeFromDataUri, sniffAnthropicImageMediaType } from "../llm-caller.js";
 import { mintToolCallId } from "../tool-call-id.js";
 import * as crypto from "crypto";
 
@@ -468,7 +468,10 @@ export class AnthropicProvider implements ProviderPlugin {
           const url = part.image_url.url;
           const isDataUri = url.startsWith("data:");
           const mimeType = isDataUri
-            ? parseMimeTypeFromDataUri(url) || "image/jpeg"
+            ? sniffAnthropicImageMediaType(
+                url.indexOf("base64,") >= 0 ? url.slice(url.indexOf("base64,") + 7) : "",
+                parseMimeTypeFromDataUri(url) || "image/jpeg",
+              )
             : "image/jpeg";
           if (isDataUri) {
             // Anthropic expects base64 source for inline images.

@@ -32,6 +32,7 @@
 import {
   checkDangerousHardline,
   checkHardlineCore,
+  escapeBytesAsText,
   expandAnsiCQuotes,
   isForceRm,
   isRecursiveRm,
@@ -448,6 +449,13 @@ export function assessShellCommand(command: string): ShellRiskAssessment {
     return { level: "blocked", reason: "命令为空", rule: "empty_command" };
   }
   const cmd = expandAnsiCQuotes(command);
+  // ★ R48（hermes c1668d8a022 + 579a0b11545）：OSC/DCS/ESC 字节在终端里隐藏文本，
+  // 但 shell 照常执行；stripAnsi 会把 `ESC ] … BEL` 整段吞掉，使其中危险命令在
+  // 可见面上消失。另算一份「转义字节视作普通词字符」的投影，参与硬线 / 规则 /
+  // dangerous 地板判定（替换成 `_` 而非删除，避免拼出续行或注释二次隐藏）。
+  const escapedCmd = escapeBytesAsText(cmd);
+  const altVisible = escapedCmd === cmd ? null : shellVisibleText(escapedCmd);
+  const altNormalized = altVisible ? normalizeCommand(altVisible) : null;
   // ★ hermes 对齐（2026-11-26）：判定对象是「shell 实际会执行的内容」——
   //   引号内的数据掩码、引号 heredoc 正文剥离；换行/`$()`/反引号本身不再是
   //   拦截理由，危险与否取决于它们分隔/包裹出来的命令。见文件头注释。
@@ -469,18 +477,32 @@ export function assessShellCommand(command: string): ShellRiskAssessment {
   const normalizedForFloor = execBodies ? normalizeCommand(`${normalized}\n${execBodies}`) : normalized;
   const cmdForFloor = execBodies ? `${cmd}\n${execBodies}` : cmd;
   const hardline = checkHardlineCore(normalizedForFloor, cmdForFloor);
+  const altExecBodies = altVisible ? shellExecutedHeredocBodies(escapedCmd) : "";
+  const altForFloor = altNormalized
+    ? (altExecBodies ? normalizeCommand(`${altNormalized}\n${altExecBodies}`) : altNormalized)
+    : null;
+  const altCmdForFloor = altVisible
+    ? (altExecBodies ? `${escapedCmd}\n${altExecBodies}` : escapedCmd)
+    : null;
+  const altHardline = altForFloor && altCmdForFloor
+    ? checkHardlineCore(altForFloor, altCmdForFloor)
+    : null;
   // dangerous 地板额外扫原始命令：SQL DROP / `sudo -S` 常出现在 -c 的引号载荷里，
   // 对 shell 是数据、对被调用的解释器却是代码（hermes approval_floors 同样读原文）。
   // ★ R42：dangerous 地板在**引号掩码后**的可见文本上匹配（`echo "sudo -S"` 是数据）；
   //   `sudo -S` 改由选项感知解析器判定（`sudo -ES id`、`sudo --stdin id`、`sudoedit -S` 不漏）。
   const dangerousFloorRaw = checkDangerousHardline(normalizedForFloor);
-  const sudoStdin = hasSudoStdin(normalizedForFloor);
+  const altDangerousFloorRaw = altForFloor ? checkDangerousHardline(altForFloor) : null;
+  // 主视图与转义字节视图任一命中即升为 critical（主视图优先，保留既有原因文案）。
+  const effectiveDangerousFloor = dangerousFloorRaw.needsApproval ? dangerousFloorRaw : altDangerousFloorRaw;
+  const sudoStdin = hasSudoStdin(normalizedForFloor) || (altForFloor ? hasSudoStdin(altForFloor) : false);
   // SQL 解释器 -c 载荷：对 shell 是引号数据，对 SQL 引擎是代码（仅命中真实解释器调用）。
-  const sqlInline = /(?:\b(?:psql|mysql|sqlcmd)\b[^\n]*\s-[ce]\s+|\bsqlite3\s+\S+\s+)["']?[^"'\n]*\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b/i.test(cmd);
-  const dangerousFloor = dangerousFloorRaw.needsApproval || sqlInline || sudoStdin
-    ? { needsApproval: true, reason: sudoStdin ? "sudo -S/--stdin (stdin 密码注入)" : sqlInline ? "SQL DROP/TRUNCATE via interpreter -c" : dangerousFloorRaw.reason }
-    : dangerousFloorRaw;
-  const hardlineReason = hardline.blocked ? hardline.reason : undefined;
+  const sqlInlineRe = /(?:\b(?:psql|mysql|sqlcmd)\b[^\n]*\s-[ce]\s+|\bsqlite3\s+\S+\s+)["']?[^"'\n]*\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b/i;
+  const sqlInline = sqlInlineRe.test(cmd) || (altVisible ? sqlInlineRe.test(escapedCmd) : false);
+  const dangerousFloor = effectiveDangerousFloor?.needsApproval || sqlInline || sudoStdin
+    ? { needsApproval: true, reason: sudoStdin ? "sudo -S/--stdin (stdin 密码注入)" : sqlInline ? "SQL DROP/TRUNCATE via interpreter -c" : effectiveDangerousFloor!.reason }
+    : { needsApproval: false, reason: undefined };
+  const hardlineReason = hardline.blocked ? hardline.reason : altHardline?.blocked ? altHardline.reason : undefined;
   const floor = hardlineReason ? { hardlineReason } : {};
 
   // 1. 空命令已在上方拦截；INJECTION_RULES 保留为空表（语义占位）。
@@ -490,9 +512,9 @@ export function assessShellCommand(command: string): ShellRiskAssessment {
     }
   }
 
-  // 2. 不可逆破坏 → 需人工审批（归一化后匹配）
+  // 2. 不可逆破坏 → 需人工审批（归一化后匹配；转义字节视图并列判定）
   for (const rule of CRITICAL_RULES) {
-    if (matchRule(rule.re, normalized)) {
+    if (matchRule(rule.re, normalized) || (altNormalized && matchRule(rule.re, altNormalized))) {
       return { level: "critical", reason: rule.reason, rule: rule.id, ...floor };
     }
   }
@@ -505,9 +527,9 @@ export function assessShellCommand(command: string): ShellRiskAssessment {
     return { level: "critical", reason: `高危命令：${dangerousFloor.reason}`, rule: "dangerous_floor", ...floor };
   }
 
-  // 3. 有副作用但可恢复 → 放行并标记（归一化后匹配）
+  // 3. 有副作用但可恢复 → 放行并标记（归一化后匹配；转义字节视图并列判定）
   for (const rule of CAUTION_RULES) {
-    if (matchRule(rule.re, normalized)) {
+    if (matchRule(rule.re, normalized) || (altNormalized && matchRule(rule.re, altNormalized))) {
       return { level: "caution", reason: rule.reason, rule: rule.id, ...floor };
     }
   }

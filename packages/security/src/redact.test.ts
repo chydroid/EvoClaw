@@ -226,6 +226,20 @@ describe("redactSensitiveText — 凭据语境裸值（回归）", () => {
     expect(r.count).toBeGreaterThan(0);
     expect(r.kinds).toContain("credential_value");
   });
+
+  it("★ R48：长空白/无凭据文本不再因连续空白量词灾难性回溯", () => {
+    const secret = "DCq4QHXN46bMPCc9";
+    const start = performance.now();
+    const out = redactSensitiveText(`授权码${" ".repeat(6400)}X`, { preservePrefix: false }).redacted;
+    expect(performance.now() - start).toBeLessThan(200);
+    expect(out).not.toContain("[REDACTED:credential_value]");
+    // 原子化后真实凭据与 Unicode 引号变形仍照常脱敏（每次调用独立，不受全局正则 lastIndex 影响）
+    let variant = redactSensitiveText(`授权码：「${secret}」`, { preservePrefix: false }).redacted;
+    for (let i = 0; i < 3; i++) {
+      variant = redactSensitiveText(`授权码：「${secret}」`, { preservePrefix: false }).redacted;
+      expect(variant).not.toContain(secret);
+    }
+  });
 });
 
 describe("★ 审计 2026-12-24（F-15）：私钥整块 / JWT 专用优先于通用模式", () => {

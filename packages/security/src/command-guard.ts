@@ -31,6 +31,9 @@
  * nF 多字节转义、Fp/Fe/Fs 单字节转义、8-bit C1 控制字符。
  *
  * 端口自 hermes-agent tools/ansi_strip.py。
+ *
+ * ★ R48：stripAnsi 为显示用途整段吞掉 OSC/DCS 序列，但 shell 仍会执行其中的文本；
+ * 检测侧另走 escapeBytesAsText 视图，逐字节把 ESC/C1 视作普通词字符。
  */
 const _ANSI_ESCAPE_RE = /\x1b(?:\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\][\s\S]*?(?:\x07|\x1b\\)|[PX^_][\s\S]*?(?:\x1b\\)|[\x20-\x2f]+[\x30-\x7e]|[\x30-\x7e])|\x9b[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\x9d[\s\S]*?(?:\x07|\x9c)|[\x80-\x9f]/g;
 
@@ -120,6 +123,21 @@ export function expandAnsiCQuotes(input: string): string {
     out += input[i++];
   }
   return out;
+}
+
+/**
+ * 终端转义字节按 shell 视角还原成普通词字符（hermes approval/detection/ansi_c.py::escape_bytes_as_text 对齐）。
+ *
+ * stripAnsi 会整段吞掉 OSC/DCS 序列（`ESC ] … BEL`），但 shell 并不把它当隐藏标题：
+ * `printf $'\e]0;t'; rm -rf /; printf $'\a'` 中 `rm -rf /` 照样执行；裸 ESC 字节
+ * 紧邻 `#` 也不会在 shell 里开启注释。把每个 ESC/C1 字节替换成 `_`（而非删除，
+ * 删除会把 `\<ESC><newline>` 拼成续行、把 ` <ESC>#` 拼成注释，反而再次藏住命令），
+ * 作为额外检测面参与硬线/dangerous 判定。无转义字节时原样返回（快速路径）。
+ */
+export function escapeBytesAsText(input: string): string {
+  if (!input || !_HAS_ESCAPE_RE.test(input)) return input;
+  const expanded = expandAnsiCQuotes(input);
+  return _HAS_ESCAPE_RE.test(expanded) ? expanded.replace(/[\x1b\x80-\x9f]/g, "_") : input;
 }
 
 export function normalizeCommand(input: string): string {
@@ -1222,6 +1240,17 @@ export function checkHardline(command: string): HardlineCheckResult {
 }
 
 /**
+ * 对「转义字节视作普通词字符」的副本再跑一次硬线扫描（hermes `_command_detection_variants` 对齐）。
+ * 放在所有主检测面之后，作为额外投递面：返回 null 表示主检测已命中或没有转义字节。
+ */
+function checkHardlineEscaped(command: string, original: string): HardlineCheckResult | null {
+  const escapedCmd = escapeBytesAsText(command);
+  const escapedOrig = escapeBytesAsText(original);
+  if (escapedCmd === command && escapedOrig === original) return null;
+  return checkHardlineCore(escapedCmd, escapedOrig);
+}
+
+/**
  * `checkHardline` 的变体感知核心。
  *
  * `command`：被检测的命令（通常已做引号数据掩码 + 归一化，见 shell-command-risk）。
@@ -1301,7 +1330,7 @@ export function checkHardlineCore(command: string, original: string): HardlineCh
     }
   }
 
-  return { blocked: false, normalizedCommand: normalized };
+  return checkHardlineEscaped(command, original) ?? { blocked: false, normalizedCommand: normalized };
 }
 
 // ── Dangerous Check ───────────────────────────────────────
@@ -1333,7 +1362,8 @@ export interface DangerousCheckResult {
  * ```
  */
 export function checkDangerous(command: string): DangerousCheckResult {
-  return checkDangerousNormalized(normalizeCommand(command).toLowerCase());
+  const escaped = escapeBytesAsText(command);
+  return checkDangerousNormalized(normalizeCommand(escaped).toLowerCase());
 }
 
 /**
@@ -1352,13 +1382,19 @@ const DANGEROUS_HARDLINE_RULES: Array<{ re: RegExp; reason: string }> = [
 ];
 
 export function checkDangerousHardline(command: string): DangerousCheckResult {
-  const normalized = normalizeCommand(command);
-  for (const { re, reason } of DANGEROUS_HARDLINE_RULES) {
-    if (re.test(normalized)) {
-      return { needsApproval: true, reason, normalizedCommand: normalized };
+  const escaped = escapeBytesAsText(command);
+  return checkDangerousHardlineCore(normalizeCommand(command), normalizeCommand(escaped));
+}
+
+function checkDangerousHardlineCore(...norms: string[]): DangerousCheckResult {
+  for (const normalized of norms) {
+    for (const { re, reason } of DANGEROUS_HARDLINE_RULES) {
+      if (re.test(normalized)) {
+        return { needsApproval: true, reason, normalizedCommand: normalized };
+      }
     }
   }
-  return { needsApproval: false, normalizedCommand: normalized };
+  return { needsApproval: false, normalizedCommand: norms[0] };
 }
 
 function checkDangerousNormalized(normalized: string): DangerousCheckResult {
@@ -1414,30 +1450,34 @@ export function checkAllCommandGuards(
 ): CommandGuardResult {
   const normalized = normalizeCommand(command);
   const normalizedLower = normalized.toLowerCase();
+  const escaped = escapeBytesAsText(command);
+  const escapedLower = escapeBytesAsText(normalizedLower);
 
-  // 1. Hardline 检查（无条件阻止；锚定规则叠加地板投影变体）
+  // 1. Hardline 检查（无条件阻止；锚定规则叠加地板投影变体；转义字节视图另扫一次）
   const hardline = checkHardlineCore(normalizedLower, command);
-  if (hardline.blocked) {
+  const escapedHardline = hardline.blocked ? hardline : checkHardlineCore(escapedLower, escaped);
+  if (escapedHardline.blocked) {
     return {
       action: "block",
-      reason: hardline.reason,
-      normalizedCommand: hardline.normalizedCommand,
+      reason: escapedHardline.reason,
+      normalizedCommand: escapedHardline.normalizedCommand,
       hardlineBlocked: true,
       dangerousMatched: false,
     };
   }
 
-  // 2. Dangerous 检查
+  // 2. Dangerous 检查（原文 + 转义字节视图）
   const dangerous = checkDangerousNormalized(normalizedLower);
-  if (dangerous.needsApproval) {
+  const escapedDangerous = dangerous.needsApproval ? dangerous : checkDangerousNormalized(escapedLower);
+  if (escapedDangerous.needsApproval) {
     // yolo 模式自动批准，否则需要人工批准
     return {
       action: yoloMode ? "allow" : "approve",
-      reason: dangerous.reason,
-      normalizedCommand: dangerous.normalizedCommand,
+      reason: escapedDangerous.reason,
+      normalizedCommand: escapedDangerous.normalizedCommand,
       hardlineBlocked: false,
       dangerousMatched: true,
-      dangerousReason: dangerous.reason,
+      dangerousReason: escapedDangerous.reason,
     };
   }
 

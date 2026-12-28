@@ -12,6 +12,7 @@ import { describe, it, expect } from "vitest";
 import {
   drainPendingResults,
   formatDelegateResults,
+  formatProcessEvents,
   type PendingProcessEvent,
   type DelegateResultsDrainer,
 } from "./pending-results";
@@ -109,6 +110,22 @@ describe("formatDelegateResults / formatProcessCompletions", () => {
     ]);
     expect(out).toContain("错误: 超时");
     expect(out.startsWith("【后台子代理结果】")).toBe(true);
+  });
+
+  it("★ R48：后台进程输出回投前脱敏密钥并剥离 ANSI", () => {
+    const secret = "sk-proj-abcdefghijklmnopqrstuvwxyz123456";
+    const out = formatProcessEvents([
+      {
+        sessionId: "s1",
+        type: "completion",
+        exitCode: 0,
+        command: `echo ${secret}`,
+        output: `\x1b[31mtoken=${secret}\x1b[0m`,
+      },
+    ]);
+    expect(out).not.toContain(secret);
+    expect(out).not.toContain("\x1b[31m");
+    expect(out).toContain("[REDACTED:");
   });
 });
 

@@ -2,6 +2,29 @@
 
 本文件是 EvoClaw **唯一**的版本变更记录。
 
+## [0.93.13] - 2026-12-28
+
+**Hermes 第 48 轮对齐：转义字节隐藏的危险命令不再绕过命令护栏 + 凭据正则灾难性回溯治本 + 后台进程输出回投脱敏 + Anthropic 内联图片按魔数标注**
+
+### 根因
+
+- **终端转义字节隐藏危险命令绕过护栏**：`stripAnsi` 为显示用途整段吞掉 OSC/DCS/C1 序列（`ESC ] … BEL`），但 shell 并不把 `ESC ]` 后的文本当隐藏标题而是照常执行；`ESC#` 也不会在 shell 中开启注释。实测 `assessShellCommand` 对 5 类裸转义包装下的 `chmod -R 777 /`、`git push --force`、`curl … | sh`、`sudo -S id`、fork bomb、`mkfs.ext4 /dev/sda` 均判 `safe`（对标 hermes `c1668d8a022` / `579a0b11545`）。
+- **凭据语境正则灾难性回溯**：`redact.ts` 的 `credential_value` 与变形正则把多段 `\s*` 串联，每个工具结果都要跑；`授权码` + 1600 空格 + `X` 实测回溯 2.3s、6400 空格 18s，长 base64/日志文本可用来卡死事件循环（对标 hermes `d05a775fbdb` 性能门控）。此外 `preservePrefix=false` 路径在主管线零命中时提前返回，使 Unicode 引号变形裸凭据漏脱敏。
+- **后台进程输出绕过脱敏**：`pending-results.ts::formatProcessEvents` 把 `processRegistry` 的裸 `output` 直接拼进 USER 消息边界，绕过了 `llm-caller.ts:9549` 的 tool-result 脱敏管线，后台进程打印的密钥原样进入 LLM 上下文（对标 hermes `0481ed5a477`）。
+- **Anthropic 内联图片 media_type 与字节不符**：`extractAnthropicContentBlocks` 与 `providers/anthropic.ts` 直接信任 data-URL 标签（截图链路常硬编码 `image/png`）；Anthropic 校验 `media_type` 与魔数字节，JPEG 被标成 PNG 会 400 且错误块留在历史里每轮重放持续失败；`detectFromBytes` 已存在但零活调用方（对标 hermes `5a68d8cd2fb` / `9f0b58add9c`）。
+
+### 修法与改动
+
+- `command-guard.ts` 新增 `escapeBytesAsText`（先 `expandAnsiCQuotes`，再把每个 `[\x1b\x80-\x9f]` 替换成 `_`，无转义字节原样返回；替换而非删除，避免拼出续行或注释二次隐藏命令），接入 `checkHardlineCore` / `checkDangerous` / `checkDangerousHardline` / `checkAllCommandGuards` 与 `shell-command-risk.ts::assessShellCommand` 的硬线、CRITICAL/CAUTION 规则、dangerous 地板、SQL/sudoStdin 判定；`index.ts` 导出。
+- `redact.ts` 将连续空白量词改写为唯一命名的原子组 `(?=(?<gN>\s*))\k<gN>`（1600 空格 2.3s → 0.24ms，12800 空格 1.52ms），并把凭据变形正则改为独立扫描且每次重置 `lastIndex`，修复 Unicode 引号变形漏脱敏。
+- `pending-results.ts::formatProcessEvents` 对 `head` 与 `body` 统一 `redactSensitiveText` + `stripAnsi`，与前台工具结果及最终回复同口径。
+- `llm-caller.ts` 新增 `sniffAnthropicImageMediaType`（只解码 base64 头 24 字节后调用 `detectFromBytes`，命中 `image/jpeg|png|gif|webp` 时以字节为准，否则回退标签），接线 `extractAnthropicContentBlocks`、`providers/anthropic.ts` 与 `convertMessagesToAnthropic` 的多模态 `tool_result` 块保留。
+
+### 验证
+
+- `pnpm build` → `pnpm typecheck` → `pnpm test` 全绿：**10159 passed / 14 skipped（612 文件通过，1 跳过）**；改动文件 `npx eslint` 未新增告警（1 条既有 irregular whitespace 错误位于未改动的 `llm-caller.ts:2974`，13 条既有未使用变量告警）。
+- 新增 `packages/security/src/r48-escape-bypass.test.ts`（4 例）、`packages/agent/src/r48-anthropic-image-mime.test.ts`（3 例），扩充 `redact.test.ts`（+1 例）与 `pending-results.test.ts`（+1 例）；编写 `docs/hermes-alignment-round48.md` 记录逐项取证与不移植判定。
+
 ## [0.93.12] - 2026-12-28
 
 **Hermes 第 47 轮对齐：401 包装上游故障不误判凭证失效 + MCP 重定向凭据防泄漏 + OAuth 刷新冷却保留 grant + 技能混淆加载器阻断 + 控制码拆分密钥脱敏**

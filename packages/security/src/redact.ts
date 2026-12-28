@@ -54,14 +54,37 @@ interface PrefixPattern {
   priority?: number;
 }
 
-/**
- * 30+ 前缀模式。
+/** 30+ 前缀模式。
  * 参考各家官方文档的 key 格式规范 + Hermes v0.18.0 redact.py。
  *
  * 关键：character class 必须带 `+` 量词（对标 Hermes 的 `{10,}`），
  * 否则 regex 只匹配 prefix + 1 字符，match.length 永远 < minLength，
  * 密钥从未被脱敏（预存 bug，本轮修复）。
+ *
+ * ★ R48（hermes d05a775fbdb 性能门控对位）：把凭据语境正则里的连续空白量词写成
+ * 原子组 `(?=(?<gN>\s*))\k<gN>`，避免 `\s*\s*` 在长空白/无凭据文本上指数回溯
+ * （实测 1600 空格 2.3s → 0.24ms）。每个原子组使用唯一命名以避免重复组名报错；
+ * 命名组不改变编号组序号，保留 `$1 [REDACTED:credential_value]` 的语义。
  */
+const _ATOMIC_WS = (n: number): string => `(?=(?<g${n}>\\s*))\\k<g${n}>`;
+const _CREDENTIAL_KEYWORDS = [
+  "授权码", "应用专用密码", "客户端授权码", "第三方登录密码", "邮箱密码",
+  `SMTP${_ATOMIC_WS(1)}密码`, `IMAP${_ATOMIC_WS(2)}密码`, `APP${_ATOMIC_WS(3)}密码`,
+  `authorization${_ATOMIC_WS(4)}code`, `app[- ]?specific${_ATOMIC_WS(5)}password`, `app${_ATOMIC_WS(6)}password`,
+].join("|");
+const _CREDENTIAL_TAIL = `${_ATOMIC_WS(7)}[:：]?${_ATOMIC_WS(8)}(?:是|为|填|填写|填入|用|使用|is|are|=)?${_ATOMIC_WS(9)}`;
+
+/** 凭据语境裸值正则（全量脱敏，保留前 4 字符上下文） */
+const CREDENTIAL_VALUE_RE = new RegExp(
+  `(?:${_CREDENTIAL_KEYWORDS})${_CREDENTIAL_TAIL}['"]?[A-Za-z0-9]{12,}`,
+  "gi",
+);
+/** 凭据语境裸值变形（Unicode 引号 / 空白；$1 必须仍是引导词） */
+const CREDENTIAL_VALUE_VARIANT_RE = new RegExp(
+  `(${_CREDENTIAL_KEYWORDS})${_CREDENTIAL_TAIL}['"「『【]?${_ATOMIC_WS(10)}([A-Za-z0-9]{12,})`,
+  "gi",
+);
+
 const PREFIX_PATTERNS: PrefixPattern[] = [
   // OpenAI
   { kind: "openai", pattern: /sk-[A-Za-z0-9_-]+/, minLength: 20 },
@@ -116,7 +139,7 @@ const PREFIX_PATTERNS: PrefixPattern[] = [
   // 场景：模型复述用户提供的邮箱授权码，如「密码填授权码 DCq4QHXN46bMPCc9」。
   // 确定性：正则包含引导词（授权码/密码…），因此 preservePrefix 取到的前 4 字符
   // 落在引导词上，被替换掉的值本身一个字符都不会残留。
-  { kind: "credential_value", pattern: /(?:授权码|应用专用密码|客户端授权码|第三方登录密码|邮箱密码|SMTP\s*密码|IMAP\s*密码|APP\s*密码|authorization code|app[- ]?specific password|app password)\s*[:：]?\s*(?:是|为|填|填写|填入|用|使用|is|are|=)?\s*['"]?[A-Za-z0-9]{12,}/gi, minLength: 16 },
+  { kind: "credential_value", pattern: CREDENTIAL_VALUE_RE, minLength: 16 },
 ];
 
 /** 脱敏结果 */
@@ -212,17 +235,19 @@ export function redactSensitiveText(
     count: Math.max(base.count, seen.count),
     kinds: Array.from(new Set([...base.kinds, ...seen.kinds])),
   };
-  const preservePrefix = options?.preservePrefix ?? true;
-  if (!result.count || preservePrefix) return result;
-
-  // 单独处理「凭据语境裸值」变形（Unicode 引号 / 空白），例如
-  // 「授权码\u200b DCq4...」或「密码：「DCq4...」」。
+  // 凭据语境裸值变形（Unicode 引号 / 空白）须独立扫描：变形可能不被主正则命中，
+  // 若仅在主管线有命中时才跑，独立凭据值即使 preservePrefix=false 也会泄漏。
+  CREDENTIAL_VALUE_VARIANT_RE.lastIndex = 0;
   const variant = result.redacted.replace(
-    /(授权码|应用专用密码|客户端授权码|第三方登录密码|邮箱密码|SMTP\s*密码|IMAP\s*密码|APP\s*密码|authorization code|app[- ]?specific password|app password)\s*[:：]?\s*(?:是|为|填|填写|填入|用|使用|is|are|=)?\s*['"「『【]?\s*([A-Za-z0-9]{12,})/gi,
+    CREDENTIAL_VALUE_VARIANT_RE,
     "$1 [REDACTED:credential_value]",
   );
   if (variant === result.redacted) return result;
-  return { redacted: variant, count: result.count + 1, kinds: [...new Set<SecretKind>([...result.kinds, "credential_value"])] };
+  return {
+    redacted: variant,
+    count: result.count + 1,
+    kinds: [...new Set<SecretKind>([...result.kinds, "credential_value"])],
+  };
 }
 
 /**
