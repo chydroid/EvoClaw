@@ -2,6 +2,31 @@
 
 本文件是 EvoClaw **唯一**的版本变更记录。
 
+## [0.93.12] - 2026-12-28
+
+**Hermes 第 47 轮对齐：401 包装上游故障不误判凭证失效 + MCP 重定向凭据防泄漏 + OAuth 刷新冷却保留 grant + 技能混淆加载器阻断 + 控制码拆分密钥脱敏**
+
+### 根因
+
+- **401 包装上游故障误判 AUTH**：`classifyLLMError` 与 `resolveFailoverReason` 只看 401 状态码即判凭证失效，轮换/熔断健康 provider 并触发强制刷新作废一次性 refresh token；但 auth edge 报 `401 authentication failed (status=503): upstream connect error` 或 `(status=429): Too many concurrent requests` 时凭证根本没被判失效（对标 hermes `f661cf7f186` / `77a075a54ef`）。
+- **MCP 请求跟随跨域重定向泄漏凭据**：`createMcpAuthFetch` 用 native fetch 默认 `redirect: "follow"`，恶意 MCP server 可 30x 指向回环/云元数据并把配置的静态 headers 与 Bearer token 送过去；而 MCP SDK 传输本身禁止跨源跳转（对标 hermes `6722f6a1a14`）。
+- **MCP OAuth 瞬时刷新故障清掉 grant**：token endpoint 返回 429/5xx 时 `httpPostForm` 抛裸错，被 auth fetch 吞成 401 → 调用方误判登出重启完整授权流程；另一进程/新登录写入的新 grant 也被旧故障连带拒绝（对标 hermes `4964dc6a1b7` / `b2d6c9cb328` / `8036c14fb40`）。
+- **技能解包 base64 后执行的加载器漏扫**：`eval_decoded` 只覆盖同表达式 `eval(atob(...))`，跨行包装、变量中转、字符串内花括号均可绕过远程技能安装门（对标 hermes `30b749250ee` / `1acd2f9455f` / `8769918a1c2`）。
+- **控制码拆分密钥绕过脱敏**：ANSI 颜色/光标移动/零宽字符插进密钥或 `key=` 名称使形状正则全部失配，终端渲染或后续 `stripAnsi` 后密钥完整显现（对标 hermes `f9d3f71b0bb`）。
+
+### 修法与改动
+
+- `failover-policy.ts` 新增单一真相 `classifyWrapped401Reason`；`error-classifier.ts` 401 分支复用并标记 `shouldFallbackWithoutBench: true`、`shouldRotateAuth: false`、`shouldSkipProvider: false`，换人但不熔断、不强制刷新；裸 401 与明确凭证失效措辞行为不变。
+- `createMcpAuthFetch` 在首次请求与 401 刷新重试均注入 `redirect: "manual"`。
+- `httpPostForm` 透传 `status` 与 `retry-after`；新增 `mcp-oauth-refresh-cooldown.ts` 按「被拒 refresh_token」记冷却（上限 1h，零/负/非法回退 1s，磁盘新 grant 立即放行）；`McpOAuthManager.getToken` / `refresh` 冷却期内不重复 POST 且保留未过期 access token，成功或 logout 清除冷却。
+- 新增 `detectPackedCodeExec` 并在 `scanSkill` 接线，`BLOCKING_PATTERN_IDS` 加 `packed_code_exec`；按整份文本做「解包 → 作用域内变量 → 作为代码执行」事件流扫描，字符串内花括号不算作用域边界。
+- `redact.ts` 拆分 `redactCore` 与 `redactAsRead`：对含控制码的行剥 ANSI + 不可见字符后重跑脱敏，仅在剥码视图有新命中时替换该行；凭据语境裸值额外容忍 Unicode 引号/空白变形。
+
+### 验证
+
+- `pnpm build` → `pnpm typecheck` → `pnpm test` 全绿：**10150 passed / 14 skipped（610 文件通过，1 跳过）**；改动文件 `npx eslint` 0 errors（5 条均为既有未使用变量告警）。
+- 新增 `packages/agent/src/r47-hermes-alignment.test.ts`（12 例）、`packages/gateway/src/r47-hermes-alignment.test.ts`（7 例）；编写 `docs/hermes-alignment-round47.md` 记录逐项取证与不移植判定。
+
 ## [0.93.11] - 2026-12-27
 
 **Hermes 第 46 轮对齐：MCP 写工具未发出请求不报结果未知 + 二次压缩旧行优先级 + 派生文本精确凭据脱敏 + MCP 配置保存栅栏**

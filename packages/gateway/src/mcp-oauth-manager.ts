@@ -14,6 +14,7 @@ import * as path from "path";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import { CrossProcessLock } from "@evoclaw/infrastructure";
+import { McpOAuthRefreshCooldown, parseRefreshRetryAfterMs } from "./mcp-oauth-refresh-cooldown.js";
 import {
   OAuthTokenStorage,
   OAuthServerMetadata,
@@ -125,6 +126,8 @@ export class McpOAuthManager {
   }>();
 
   private readonly refreshLockTimeoutMs: number;
+  /** ★ R47：按 server 记录瞬时刷新失败的冷却（不清除已保存的 grant）。 */
+  private readonly refreshCooldown = new McpOAuthRefreshCooldown();
 
   constructor(options: OAuthManagerOptions) {
     this.dataDir = options.dataDir;
@@ -143,6 +146,13 @@ export class McpOAuthManager {
     const token = loadToken(tokenPath);
 
     if (!token) return null;
+
+    // ★ R47：token endpoint 此前 429/5xx 的冷却期内不重复 POST；
+    // 若磁盘上的 refresh token 已轮换（新登录/对端刷新）则不等待。
+    if (!this.refreshCooldown.canRefresh(opts.serverUrl, tokenPath)) {
+      // 冷却期内不重复 POST，也不触发重新认证；尚未过期的 access token 仍可用
+      return isTokenExpired(token) ? null : token.access_token;
+    }
 
     // 如果 token 即将过期，尝试刷新
     if (isTokenExpiring(token)) {
@@ -384,6 +394,9 @@ export class McpOAuthManager {
 
     if (!token || !token.refresh_token || !token.client_id) return null;
 
+    // ★ R47：与 getToken 同源的冷却门；新 grant 已写入时立即放行
+    if (!this.refreshCooldown.canRefresh(serverUrl, tokenPath)) return null;
+
     const metadata = await this._getMetadata(serverUrl);
 
     // 跨进程栅栏：read → POST → persist 整段持锁（P5）。
@@ -433,6 +446,7 @@ export class McpOAuthManager {
    */
   logout(serverUrl: string): void {
     const tokenPath = getTokenPath(this.dataDir, serverUrl);
+    this.refreshCooldown.clear(serverUrl);
     deleteToken(tokenPath);
     this.states.delete(serverUrl);
     this._cache.delete(serverUrl);
@@ -459,11 +473,26 @@ export class McpOAuthManager {
       md.token_endpoint,
       token.client_id!,
       token.refresh_token!,
-    );
+    ).catch((err: unknown) => {
+      // ★ R47（hermes 4964dc6a1b7 / b2d6c9cb328 / 8036c14fb40）：429/5xx 是
+      // token endpoint 的瞬时故障，绝不能清掉磁盘上的 grant 或触发重新认证。
+      // 按「被拒的 refresh_token」记录 Retry-After 冷却（上限 1h，零/负回退 1s）。
+      const status = (err as { status?: unknown })?.status;
+      const retryAfter = (err as { retryAfter?: unknown })?.retryAfter;
+      if (typeof status === "number" && (status === 429 || (status >= 500 && status <= 599))) {
+        this.refreshCooldown.defer(
+          serverUrl,
+          token.refresh_token!,
+          parseRefreshRetryAfterMs(typeof retryAfter === "string" ? retryAfter : undefined),
+        );
+      }
+      throw err;
+    });
 
     const storage = tokenResponseToStorage(response, token.client_id!, serverUrl);
     const tokenPath = getTokenPath(this.dataDir, serverUrl);
     saveToken(tokenPath, storage);
+    this.refreshCooldown.clear(serverUrl);
 
     return storage;
   }

@@ -111,6 +111,11 @@ export function createMcpAuthFetch(
   };
 
   return async (input, init) => {
+    // ★ R47（hermes 6722f6a1a14）：MCP SDK 传输只允许同源重定向，任何跨域
+    // 30x 的目标都是 server 选择的地址（回环 / 云元数据）。native fetch 默认
+    // 跟随重定向，会把配置的静态 headers 与 Bearer token 发到该目标 → SSRF + 泄密。
+    // redirect: "manual" 让 SDK 自己处理（同源）/拒绝（跨源），凭据绝不跨源。
+    const safeInit: RequestInit = { ...init, redirect: "manual" };
     // R23D（hermes 494e0076f15 同族）：token 文件存在但不可读（EACCES/EIO/EMFILE）
     // 不得读作「无 token」——否则 OAuth 走 fresh-client 路径、静默丢弃已存 grant。
     // OAuthTokenReadError 向上抛（连接失败、错误点名文件），其它 getToken 故障保持
@@ -119,7 +124,7 @@ export function createMcpAuthFetch(
       if (err instanceof OAuthTokenReadError) throw err;
       return null;
     });
-    const response = await baseFetch(input, await buildInit(init, token));
+    const response = await baseFetch(input, await buildInit(safeInit, token));
     if (response.status !== 401) return response;
 
     // 只能重放确定可重放 body 的请求；流式 body 重放会抛错并产生难懂的异常
@@ -138,7 +143,7 @@ export function createMcpAuthFetch(
 
     // 丢弃 401 响应体，避免连接泄漏
     try { await response.body?.cancel(); } catch { /* ignore */ }
-    return baseFetch(input, await buildInit(init, refreshed));
+    return baseFetch(input, await buildInit(safeInit, refreshed));
   };
 }
 

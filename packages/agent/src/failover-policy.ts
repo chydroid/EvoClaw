@@ -617,7 +617,8 @@ export function resolveFailoverReason(
   // isLocalFilesystemPermissionError 同口径，先排除本地 EACCES/EPERM/EROFS。
   if (statusCode === 401) {
     if (isLocalFilesystemPermissionError(errorText)) return "unclassified";
-    return "auth";
+    // 与 error-classifier 同口径：包装进 401 的上游连接失败/限流/5xx 不判 auth
+    return classifyWrapped401Reason(errorText) ?? "auth";
   }
   if (statusCode === 403) {
     // ── ★ v36 同类治本，对标 hermes `_status_403` ──
@@ -794,6 +795,47 @@ const MESSAGE_RULES: readonly MessageRule[] = [
   // 空响应
   [/empty.response|no.content|empty.body/, "empty_response"],
 ];
+
+/**
+ * 401 里包装的上游网关失败（凭证根本没被判失效）。
+ * 对标 hermes `f661cf7f186` / `77a075a54ef`：
+ *   - `401 authentication failed (status=503): upstream connect error ...`
+ *   - `401 authentication failed (status=429): Too many concurrent requests`
+ *   - 裸 401 带 `all connection attempts failed` / `upstream connect error` / `too many concurrent requests`
+ * 这些是 auth edge 转发自己的上游故障，不能判 auth 去轮换/熔断健康 provider，
+ * 也不能触发强制刷新（会白白作废一次性 refresh token）。
+ * 但明确的凭证失效措辞（revoked / invalid api key / expired 等）仍保持 auth。
+ */
+const WRAPPED_UPSTREAM_STATUS_RE =
+  /\b(?:authentication failed|failed to authenticate)\s*\(\s*(?:http\s+)?(?:status\s*[:=]\s*)?(429|5\d\d)\s*\)/i;
+const CREDENTIAL_VERDICT_WORDS = [
+  "revoked", "invalid api key", "invalid_api_key", "invalid token", "expired", "deactivated",
+];
+const CONNECT_REFUSAL_PATTERNS = [
+  "all connection attempts failed", "connection refused", "connectionrefused", "econnrefused",
+  "connection aborted", "connection reset by peer", "no route to host",
+  "network is unreachable", "network unreachable", "upstream connect error",
+];
+
+/** 判断 401 是否为「上游故障/限流被包装进 401」，以及应归入哪个 reason。 */
+export function classifyWrapped401Reason(text: string | undefined | null): FailoverReason | null {
+  if (!text) return null;
+  const lower = text.toLowerCase();
+  if (CREDENTIAL_VERDICT_WORDS.some((w) => lower.includes(w))) return null;
+  const wrapped = WRAPPED_UPSTREAM_STATUS_RE.exec(lower);
+  if (wrapped) {
+    const status = wrapped[1];
+    if (status === "429") return "rate_limit";
+    if (status === "503" || status === "529") return "overloaded";
+    if (status === "504" || status === "522" || status === "524") return "timeout";
+    return "server_error";
+  }
+  // 包装上游 5xx 里同时带连接措辞时，以包装的上游状态码为准（hermes _status_401 同序）
+  const connectRefusal = CONNECT_REFUSAL_PATTERNS.some((p) => lower.includes(p));
+  if (connectRefusal) return "timeout";
+  if (lower.includes("too many concurrent requests")) return "overloaded";
+  return null;
+}
 
 /**
  * 本地文件系统权限错误（EACCES/EPERM）误判 AUTH 防护：

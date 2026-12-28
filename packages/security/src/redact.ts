@@ -15,6 +15,7 @@
  * 注意：本模块是 best-effort 防护，不保证捕获所有变体。
  * 核心安全仍应通过 secret-manager + file-safety + write-approval 三层防护。
  */
+import { stripAnsi } from "./command-guard";
 
 /** 密钥种类 */
 export type SecretKind =
@@ -137,17 +138,14 @@ export interface RedactResult {
  *   - preservePrefix: 是否保留前 4 字符（默认 true，便于日志上下文）
  *   - placeholder: 自定义占位符（默认 `[REDACTED:<kind>]`）
  */
-export function redactSensitiveText(
+/** 核心脱敏管线（不含 as_read 二次检查，供 redactAsRead 内部复用避免递归）。 */
+function redactCore(
   text: string,
   options?: {
     preservePrefix?: boolean;
     placeholder?: (kind: SecretKind, prefix: string) => string;
   },
 ): RedactResult {
-  if (!text || typeof text !== "string") {
-    return { redacted: text ?? "", count: 0, kinds: [] };
-  }
-
   const preservePrefix = options?.preservePrefix ?? true;
   const placeholder =
     options?.placeholder ??
@@ -185,11 +183,97 @@ export function redactSensitiveText(
     });
   }
 
-  return {
-    redacted: result,
-    count,
-    kinds: Array.from(kinds),
+  return { redacted: result, count, kinds: Array.from(kinds) };
+}
+
+/**
+ * 对文本进行密钥脱敏。
+ * 命中的密钥替换为 `[REDACTED:<kind>]`，保留前 4 个字符用于上下文识别。
+ *
+ * @param text 待脱敏的文本
+ * @param options 选项
+ *   - preservePrefix: 是否保留前 4 字符（默认 true，便于日志上下文）
+ *   - placeholder: 自定义占位符（默认 `[REDACTED:<kind>]`）
+ */
+export function redactSensitiveText(
+  text: string,
+  options?: {
+    preservePrefix?: boolean;
+    placeholder?: (kind: SecretKind, prefix: string) => string;
+  },
+): RedactResult {
+  if (!text || typeof text !== "string") {
+    return { redacted: text ?? "", count: 0, kinds: [] };
+  }
+  const base = redactCore(text, options);
+  const seen = redactAsRead(text, options);
+  const result = seen.redacted === base.redacted ? base : {
+    redacted: seen.redacted,
+    count: Math.max(base.count, seen.count),
+    kinds: Array.from(new Set([...base.kinds, ...seen.kinds])),
   };
+  const preservePrefix = options?.preservePrefix ?? true;
+  if (!result.count || preservePrefix) return result;
+
+  // 单独处理「凭据语境裸值」变形（Unicode 引号 / 空白），例如
+  // 「授权码\u200b DCq4...」或「密码：「DCq4...」」。
+  const variant = result.redacted.replace(
+    /(授权码|应用专用密码|客户端授权码|第三方登录密码|邮箱密码|SMTP\s*密码|IMAP\s*密码|APP\s*密码|authorization code|app[- ]?specific password|app password)\s*[:：]?\s*(?:是|为|填|填写|填入|用|使用|is|are|=)?\s*['"「『【]?\s*([A-Za-z0-9]{12,})/gi,
+    "$1 [REDACTED:credential_value]",
+  );
+  if (variant === result.redacted) return result;
+  return { redacted: variant, count: result.count + 1, kinds: [...new Set<SecretKind>([...result.kinds, "credential_value"])] };
+}
+
+/**
+ * ★ R47（hermes f9d3f71b0bb `as_read` 对位）：控制码/不可见字符拆分密钥时，
+ * 按「人眼读到的文本」再脱敏一次，只替换确实需要隐藏的行。
+ *
+ * ANSI 颜色、光标移动、零宽字符等插进密钥或它前面的 key= 名称里，会让正则
+ * 匹配失败；终端渲染或后续 stripAnsi 后密钥却完整显现。对含控制码的行，
+ * 剥码后重跑脱敏，仅当剥码视图里出现新的脱敏命中时，才用该行替换原始行；
+ * 无密钥文本保留原有控制码不变。
+ */
+/* eslint-disable no-misleading-character-class -- 逐字符枚举不可见码点，含组合字符区间（U+180B-U+180F）；按 Unicode 码点语义正确 */
+const INVISIBLE_CONTROL_RE = new RegExp(
+  "[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f-\\x9f\\u00ad\\u034f\\u061c\\u115f\\u1160\\u17b4\\u17b5" +
+  "\\u180b-\\u180f\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u206f\\u3164" +
+  "\\ufe00-\\ufe0f\\ufeff\\uffa0\\ufff0-\\ufff8]",
+  "u",
+);
+/* eslint-enable no-misleading-character-class */
+
+function redactAsRead(
+  text: string,
+  options?: Parameters<typeof redactSensitiveText>[1],
+): RedactResult {
+  const base = redactCore(text, options);
+  if (!INVISIBLE_CONTROL_RE.test(text)) return base;
+
+  const beforeLines = text.split("\n");
+  const afterLines = base.redacted.split("\n");
+  if (beforeLines.length !== afterLines.length) {
+    // 私钥块跨行被折叠成一行：整段剥码后重脱敏
+    const plain = beforeLines.map(stripAnsi).join("\n");
+    const seen = redactCore(plain, options);
+    if (seen.redacted !== afterLines.map(stripAnsi).join("\n")) {
+      return { redacted: seen.redacted, count: Math.max(base.count, seen.count), kinds: seen.kinds };
+    }
+    return base;
+  }
+
+  let count = base.count;
+  const kinds = new Set<SecretKind>(base.kinds);
+  const merged = beforeLines.map((line, i) => {
+    const plain = stripAnsi(line).replace(INVISIBLE_CONTROL_RE, "");
+    if (!INVISIBLE_CONTROL_RE.test(plain) && plain === stripAnsi(line)) return afterLines[i];
+    const seen = redactCore(plain, options);
+    if (seen.count === 0) return afterLines[i];
+    count += seen.count;
+    for (const k of seen.kinds) kinds.add(k);
+    return seen.redacted;
+  });
+  return { redacted: merged.join("\n"), count, kinds: Array.from(kinds) };
 }
 
 /**

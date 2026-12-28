@@ -82,7 +82,89 @@ export const BLOCKING_PATTERN_IDS: ReadonlySet<string> = new Set<string>([
   "base64_decode_pipe",
   "echo_pipe_exec",
   "nul_byte",
+  // ★ R47（hermes 30b749250ee / 1acd2f9455f / 8769918a1c2）：
+  // 解包 base64 载荷并作为代码执行的混淆加载器，单次跨行/变量中转/字符串内花括号
+  // 都不能绕过；扫描器无法读取其真正执行的内容，社区安装必须阻断。
+  "packed_code_exec",
 ]);
+
+/**
+ * 检测「解包 base64/压缩数据后作为代码执行」的 JS/TS 加载器（跨行 + 作用域变量追踪）。
+ *
+ * 对标 hermes `tools/skills_guard.py` 的 `_hidden_code_findings` / `_runs_unpacked_variable`：
+ *   1. 同一表达式直接执行解包结果：`runInThisContext(inflateRawSync(Buffer.from(blob, 'base64')))`；
+ *   2. 解包结果赋给变量，在**同一花括号作用域**内把该变量自身作为代码执行；
+ *   3. 花括号事件跳过字符串字面量内的花括号，避免 `{"x": "}"}` 提前关闭作用域；
+ *   4. 在整份文本上匹配（跨行包装的加载器也命中），行号由偏移换算。
+ */
+const JS_SUFFIXES = new Set([".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ""]);
+const JS_RUN = "(?:\\brunIn(?:This|New)?Context|\\bnew\\s+(?:[\\w$]+\\.)?Script|\\bnew\\s+Function|(?<![.\\w$\"'`])eval|\\._compile)\\s*\\(\\s*";
+const JS_UNPACK = "(?:(?:[\\w$]+\\s*\\.\\s*)?(?:inflate|inflateRaw|gunzip|unzip|brotliDecompress)Sync\\s*\\(\\s*)?(?:Buffer\\s*\\.\\s*from\\s*\\([^()]*['\"]base64['\"]|(?:[\\w$]+\\.)?atob\\s*\\()";
+const JS_RUNS_UNPACKED = new RegExp(JS_RUN + JS_UNPACK, "g");
+const JS_SCOPE_EVENTS = new RegExp(
+  `(?:"(?:[^"\\\\\\n]|\\\\.)*"?|'(?:[^'\\\\\\n]|\\\\.)*'?|(?<brace>[{}])|(?<![$_\\w.$])(?<unpacked>[$_\\w]{3,})\\s*=\\s*${JS_UNPACK}|${JS_RUN}(?<run>[$_\\w]{3,})\\s*(?:[,)]|\\.toString\\b))`,
+  "g",
+);
+
+export function detectPackedCodeExec(text: string, relPath: string): ThreatFinding[] {
+  if (!JS_SUFFIXES.has(path.extname(relPath).toLowerCase())) return [];
+  const offsets: number[] = [];
+  for (const m of text.matchAll(JS_RUNS_UNPACKED)) {
+    if (m.index !== undefined) offsets.push(m.index);
+  }
+  // 作用域事件：花括号开/闭 + 解包赋值 + 运行变量；字符串里的花括号不算作用域边界
+  const blocks: string[][] = [[]];
+  const live = new Map<string, number>();
+  for (const m of text.matchAll(JS_SCOPE_EVENTS)) {
+    if (m.groups?.unpacked) {
+      const name = m.groups.unpacked;
+      blocks[blocks.length - 1].push(name);
+      live.set(name, (live.get(name) ?? 0) + 1);
+    } else if (m.groups?.run) {
+      if ((live.get(m.groups.run) ?? 0) > 0 && m.index !== undefined) offsets.push(m.index);
+    } else if (m.groups?.brace === "{") {
+      blocks.push([]);
+    } else if (m.groups?.brace === "}") {
+      const popped = blocks.pop();
+      if (popped) {
+        for (const name of popped) {
+          const next = (live.get(name) ?? 0) - 1;
+          if (next <= 0) live.delete(name);
+          else live.set(name, next);
+        }
+      }
+      if (blocks.length === 0) blocks.push([]);
+    }
+  }
+  if (offsets.length === 0) return [];
+
+  const lines = text.split("\n");
+  const starts: number[] = [];
+  let pos = 0;
+  for (const line of lines) {
+    starts.push(pos);
+    pos += line.length + 1;
+  }
+  const lineNums = new Set<number>();
+  for (const offset of offsets) {
+    // 找到 offset 所在行（1-based）
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    lineNums.add(lo + 1);
+  }
+  return [...lineNums].sort((a, b) => a - b).map((lineNo) => ({
+    patternId: "packed_code_exec",
+    kind: "obfuscation",
+    match: (lines[lineNo - 1] ?? "").trim().slice(0, 200),
+    description: "Unpacks base64/compressed data and runs it as code (scanner cannot read what it runs)",
+    filePath: relPath,
+  }));
+}
 
 /** 威胁列表里是否存在阻断类（供安装门等调用方复用同一判定）。 */
 export function hasBlockingThreats(threats: readonly ThreatFinding[]): boolean {
@@ -568,6 +650,8 @@ export function scanSkill(
     // 威胁扫描（scanForThreats 内部分块全覆盖，不截断）
     const fileThreats = scanForThreats(content, scope, path.relative(skillDir, f));
     threats.push(...fileThreats);
+    // 解包 base64/压缩数据后作为代码执行的加载器（跨行 + 作用域变量追踪）
+    threats.push(...detectPackedCodeExec(content, path.relative(skillDir, f)));
 
     // 不可见 Unicode
     const invisible = detectInvisibleChars(content);

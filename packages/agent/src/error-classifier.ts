@@ -9,6 +9,7 @@ import {
   classify413Reason,
   is413ByteCapText,
   isLocalFilesystemPermissionError,
+  classifyWrapped401Reason,
   CONTENT_POLICY_BLOCKED_PATTERNS,
   MODEL_NOT_FOUND_PATTERNS as MODEL_NOT_FOUND_PATTERNS_TEXT,
   PROVIDER_POLICY_BLOCKED_PATTERNS,
@@ -700,6 +701,36 @@ export function classifyLLMError(
         message: "Provider declined this request (HTTP 403) without naming a credential problem. Falling back without benching.",
         reason,
         isTransient: false,
+      };
+    }
+    // ★ R47（hermes f661cf7f186 / 77a075a54ef）：auth edge 把自己的上游
+    //   连接失败 / 429 / 5xx 包进 401（如 `authentication failed (status=503)`），
+    //   凭证根本没被判失效。此前只看 status 判 AUTH → 轮换/熔断健康 provider，
+    //   还触发强制刷新作废一次性 refresh token。与 failover-policy 同源判定。
+    const wrapped401 = classifyWrapped401Reason(combinedText);
+    if (wrapped401) {
+      const wrappedType = wrapped401 === "rate_limit"
+        ? LLMErrorType.RATE_LIMIT
+        : wrapped401 === "overloaded"
+          ? LLMErrorType.RATE_LIMIT
+          : wrapped401 === "timeout"
+            ? LLMErrorType.TIMEOUT
+            : LLMErrorType.PROVIDER_ERROR;
+      const isRetryable = wrapped401 === "rate_limit"
+        || wrapped401 === "overloaded"
+        || wrapped401 === "timeout"
+        || wrapped401 === "server_error";
+      return {
+        type: wrappedType,
+        retryable: isRetryable,
+        shouldCompact: false,
+        shouldRotateAuth: false,
+        shouldSkipProvider: false,
+        shouldFallbackWithoutBench: true,
+        backoffMs: 0,
+        message: `401 wrapped an upstream ${wrapped401} failure; credential was not judged. Falling back without benching.`,
+        reason: wrapped401,
+        isTransient: isRetryable,
       };
     }
     return {

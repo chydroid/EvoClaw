@@ -243,7 +243,8 @@ export async function httpGetJson(url: string, headers?: Record<string, string>)
   return res.json();
 }
 
-/** 简单的 HTTP POST（form-encoded body，返回 JSON） */
+/** 简单的 HTTP POST（form-encoded body，返回 JSON）。
+ * ★ R47：429/5xx 时把 Retry-After 透传给调用方（保留 OAuth grant，不触发重新认证）。 */
 export async function httpPostForm(
   url: string,
   params: Record<string, string>,
@@ -261,7 +262,10 @@ export async function httpPostForm(
   });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(`HTTP ${res.status}: ${text}`);
+    throw Object.assign(new Error(`HTTP ${res.status}: ${text}`), {
+      status: res.status,
+      retryAfter: res.headers.get("retry-after"),
+    });
   }
   return res.json();
 }

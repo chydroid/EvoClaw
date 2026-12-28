@@ -238,6 +238,7 @@ export {
   astScanContent,
   checkSkillStructure,
   scanSkill,
+  detectPackedCodeExec,
   evaluateTrustPolicy,
   BLOCKING_THREAT_KINDS,
   BLOCKING_PATTERN_IDS,
