@@ -173,7 +173,7 @@ import { normalizeFinishReason } from "./finish-reason";
 import { sanitizeApiMessages, parseToolCallArguments, type SanitizableMessage } from "./api-message-sanitizer";
 import { getCurrentLlmCallScope, runWithLlmCallScope } from "./llm-call-scope";
 import { dumpFailedApiRequest } from "./request-dump";
-import { normalizeUsage } from "./usage-pricing";
+import { hasChatUsageCounts, hoistChoiceUsage, normalizeUsage } from "./usage-pricing";
 import { applyReasoningToggle } from "./reasoning-toggle";
 import { getReasoningStaleTimeoutFloor } from "./reasoning-timeouts";
 import { StreamStallWatchdog, resolveStreamStallConfig, type StreamStallConfig } from "./stream-stall-watchdog";
@@ -258,6 +258,8 @@ export interface NativeFetchResponse {
   ok: boolean;
   status: number;
   statusText: string;
+  /** 响应头（含 Retry-After / x-ratelimit-reset 等重置信号，R49）。 */
+  headers: Record<string, string>;
   body: ReadableStream<Uint8Array> | null;
   text(): Promise<string>;
   json(): Promise<unknown>;
@@ -297,6 +299,18 @@ export interface NativeFetchOptions {
    * 用于 LLM SSE 流式调用路径，显著改善首 token 延迟（原先需等全响应）。
    */
   streamBody?: boolean;
+}
+
+/** 把 Node `IncomingHttpHeaders`（`string | string[] | undefined`）归一为小写键的字符串表（R49）。 */
+function normalizeResponseHeaders(
+  raw: Record<string, string | string[] | undefined>,
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(raw).map(([k, v]) => [
+      k.toLowerCase(),
+      Array.isArray(v) ? v.join(", ") : String(v ?? ""),
+    ]),
+  );
 }
 
 export async function nativeFetch(
@@ -435,6 +449,7 @@ export async function nativeFetch(
             ok,
             status,
             statusText: res.statusMessage || "",
+            headers: normalizeResponseHeaders(res.headers),
             body: incrementalBody,
             text: async () => {
               const buf = await bodyCompleted;
@@ -479,6 +494,7 @@ export async function nativeFetch(
             ok,
             status,
             statusText: res.statusMessage || "",
+            headers: normalizeResponseHeaders(res.headers),
             body: bodyStream,
             text: async () => buffer.toString("utf-8"),
             json: async () => {
@@ -512,6 +528,7 @@ export async function nativeFetch(
               ok,
               status,
               statusText: res.statusMessage || "",
+              headers: normalizeResponseHeaders(res.headers),
               body: new ReadableStream<Uint8Array>({
                 start(c) { c.enqueue(new Uint8Array(buffer)); c.close(); },
               }),
@@ -4600,16 +4617,19 @@ export async function parseStreamingResponse(
           // 真值链路在原生 OpenAI 流式路径上失效）。改为：usage/finish 在 guard
           // 之前读取，guard 只拦「delta 内容解析」段。
           const choice = chunk.choices?.[0];
-          if ((chunk.usage as Record<string, unknown>)?.total_tokens) {
-            totalTokens = (chunk.usage as Record<string, unknown>).total_tokens as number;
+          // ★ R49（hermes 286ec69838d）：部分 OpenAI 兼容网关把 usage 放在
+          //   choices[0].usage 里；顶层为空时提升，真值不被空 usage 覆盖。
+          const chunkUsage = hoistChoiceUsage(chunk.usage, chunk.choices);
+          if ((chunkUsage as Record<string, unknown>)?.total_tokens) {
+            totalTokens = (chunkUsage as Record<string, unknown>).total_tokens as number;
           }
-          if ((chunk.usage as Record<string, unknown>)?.prompt_tokens) {
-            promptTokens = (chunk.usage as Record<string, unknown>).prompt_tokens as number;
+          if ((chunkUsage as Record<string, unknown>)?.prompt_tokens) {
+            promptTokens = (chunkUsage as Record<string, unknown>).prompt_tokens as number;
           }
           // 保留带 cache 明细的最后一个 usage 对象（OpenAI 流式约定：
           // 开启 stream_options.include_usage 后末块携带完整 usage）。
-          if (chunk.usage && typeof chunk.usage === "object") {
-            streamUsageDetails = chunk.usage;
+          if (hasChatUsageCounts(chunkUsage)) {
+            streamUsageDetails = chunkUsage;
           }
           // fix-4: 捕获 finish_reason（用于流式恢复判断 length 截断）
           // R19A：wire 值就地归一（Gemini 前缀兼容网关的大写 MAX_TOKENS/STOP、
@@ -5210,6 +5230,10 @@ const response = await nativeFetch(apiURL, {
       // 未见面的恶意/异常 provider 可返回 GB 级 error body，无界 text() 会把
       // 内存打爆（DoS）。读流并在上限处截断，已读部分照常进分类/记账/日志。
       const errorText = await readBoundedBodyText(response, 64 * 1024).catch(() => "");
+      // ★ R49：解析错误体供 usage-limit 重置字段判读（hermes 78fc1601b66），
+      //   解析失败不影响原始 errorText 的分类链路。
+      let errorBody: unknown = undefined;
+      try { errorBody = JSON.parse(errorText); } catch { /* 非 JSON 错误体照常按文本分类 */ }
       // ★ v35：把本次请求的**估算上下文规模**传进分类器（对标 hermes
       //   `_classify_400` 的 large-session 启发式）。此前这里恒不传 →
       //   「泛泛 400 + 大 session」永远走不到 CONTEXT_OVERFLOW，只能按
@@ -5220,6 +5244,8 @@ const response = await nativeFetch(apiURL, {
       );
       const classified = classifyLLMError(response.status, errorText, undefined, {
         sessionTokens: requestTokensEstimate,
+        responseBody: errorBody,
+        responseHeaders: response.headers,
       });
       process.stderr.write(
         `[AgentModelExecutor] ❌ LLM API FAILED for "${provider.name}": HTTP ${response.status} [${classified.type}]\n` +
@@ -5367,6 +5393,8 @@ const response = await nativeFetch(apiURL, {
     // ★ 审计 2026-12-24（P1-5）：非流式响应原样透传 msg.tool_calls，缺 id 的调用
     // 会以 `undefined` 进入历史 → 下一轮 sanitizeApiMessages 丢弃其 tool 结果
     // （网关 400 或模型重发副作用工具）。此处补齐/去重。
+    // ★ R49（hermes 286ec69838d）：choice 级 usage 提升到顶层，空 usage 不遮盖真值。
+    const usage = hoistChoiceUsage(data.usage, data.choices);
     const normalizedToolCalls = normalizeToolCallIds(msg.tool_calls);
 
     return {
@@ -5375,12 +5403,12 @@ const response = await nativeFetch(apiURL, {
         content: msg.content ?? null,
         tool_calls: normalizedToolCalls,
       },
-      tokensUsed: Number((data.usage as Record<string, unknown>)?.total_tokens ?? 0) || 0,
-      promptTokens: Number((data.usage as Record<string, unknown>)?.prompt_tokens ?? 0) || 0,
+      tokensUsed: Number((usage as Record<string, unknown>)?.total_tokens ?? 0) || 0,
+      promptTokens: Number((usage as Record<string, unknown>)?.prompt_tokens ?? 0) || 0,
       responseMs,
       // 原始 usage 透传：normalizeUsage 由此提取 cache_read_input_tokens /
       // prompt_tokens_details.cached_tokens（provider 侧缓存命中真值）。
-      usageDetails: data.usage ?? undefined,
+      usageDetails: usage ?? undefined,
       // R19A：wire 值就地归一（同流式路径；非流式响应同样经兼容网关）
       truncatedByLength: normalizeFinishReason(data.choices?.[0]?.finish_reason) === "length",
       runawayDetected: false,

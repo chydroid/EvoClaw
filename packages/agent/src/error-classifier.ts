@@ -372,6 +372,9 @@ export interface ClassifyOptions {
   sessionTokens?: number;
   /** 触发 context_overflow 启发式的 token 阈值（默认 100000） */
   largeSessionThreshold?: number;
+  /** 上游错误响应体与响应头（供 usage-limit 重置窗口判读，R49） */
+  responseBody?: unknown;
+  responseHeaders?: Record<string, string> | Headers;
 }
 
 /**
@@ -460,7 +463,10 @@ export function classifyLLMError(
   const lower = combinedText.toLowerCase();
 
   // 解析 FailoverReason（借鉴 openclaw failover-policy）
-  const reason = resolveFailoverReason(statusCode, combinedText);
+  const reason = resolveFailoverReason(statusCode, combinedText, {
+    body: options?.responseBody,
+    headers: options?.responseHeaders,
+  });
   const isTransient = isTransientReason(reason);
 
   // ── fix-1: 优先级最高的 fail-fast 检查（在 status code 之前） ──
@@ -747,6 +753,21 @@ export function classifyLLMError(
   }
 
   if (statusCode === 402) {
+    // ★ R49（hermes 78fc1601b66 `_classify_402`）：usage-limit 措辞 + 重置窗口
+    //   信号是周期性配额（rate_limit：退避等待），不是计费墙（billing：轮换/跳过）。
+    if (reason === "rate_limit") {
+      return {
+        type: LLMErrorType.RATE_LIMIT,
+        retryable: true,
+        shouldCompact: false,
+        shouldRotateAuth: false,
+        shouldSkipProvider: false,
+        backoffMs: applyBackoffJitter(5000),
+        message: "Periodic usage quota reset window (HTTP 402). Waiting before retry.",
+        reason,
+        isTransient: true,
+      };
+    }
     return {
       type: LLMErrorType.BILLING,
       retryable: false,
@@ -945,8 +966,32 @@ export function classifyLLMError(
     }
   }
 
+  // ★ R49（hermes 78fc1601b66 `_tail_400` / `_classify_message` 复用 `_classify_402`）：
+  //   BILLING_PATTERNS 含 `/usage.limit/i`、`/subscription/i`，若先于此返回 BILLING，
+  //   则 400 兜底块里「usage-limit + 重置信号 = rate_limit」的分支对真实报文永远
+  //   不可达；无状态码路径（llm-caller 的两处 SDK 错误）同样出现 reason=rate_limit
+  //   却 type=billing / retryable=false 的自相矛盾（违反 F1 归族单一真相纪律）。
+  //   此处只在不带重置信号的计费墙时判 BILLING；带重置周期的限额
+  //  （resolveFailoverReason 判 rate_limit）走 RATE_LIMIT 退避。
+  //   注：429/402/413 各有前置分支先行返回，reason=rate_limit 到此只可能来自
+  //   4xx 兜底精化或无状态码措辞规则，与 hermes 的两处拆分同语义。
   for (const pattern of BILLING_PATTERNS) {
     if (pattern.test(lower)) {
+      if (reason === "rate_limit") {
+        return {
+          type: LLMErrorType.RATE_LIMIT,
+          retryable: true,
+          shouldCompact: false,
+          shouldRotateAuth: false,
+          shouldSkipProvider: false,
+          backoffMs: applyBackoffJitter(5000),
+          message: typeof statusCode === "number"
+            ? `Periodic usage quota reset window (HTTP ${statusCode}). Waiting before retry.`
+            : "Periodic usage quota reset window. Waiting before retry.",
+          reason,
+          isTransient: true,
+        };
+      }
       return {
         type: LLMErrorType.BILLING,
         retryable: false,
@@ -1095,6 +1140,26 @@ export function classifyLLMError(
         message: `Workspace refused the requested reasoning effort (HTTP ${statusCode}). Configuration issue — falling back without benching the provider.`,
         reason,
         isTransient: false,
+      };
+    }
+    // ★ R49（hermes 78fc1601b66 `_tail_400`）：400 usage-limit + 重置信号 =
+    //   周期性配额（退避重试），此前 reason=rate_limit 但本分支写死
+    //   retryable:false / shouldSkipProvider:true，行为与单一真相相反。
+    //   ★ R49 自查（hermes `_tail_400` 顺序：tail rules → usage-limit 拆分 → generic
+    //   overflow → format_error）：必须排在下面「泛泛错误体 + 大 session → overflow」
+    //   启发式之前——否则 400 + 短 usage-limit 文案 + 大 session 会先被吞成
+    //   context_overflow（压缩对话），而不是等重置窗口退避。
+    if (reason === "rate_limit") {
+      return {
+        type: LLMErrorType.RATE_LIMIT,
+        retryable: true,
+        shouldCompact: false,
+        shouldRotateAuth: false,
+        shouldSkipProvider: false,
+        backoffMs: applyBackoffJitter(5000),
+        message: "Periodic usage quota reset window (HTTP 400). Waiting before retry.",
+        reason,
+        isTransient: true,
       };
     }
     // hermes `_classify_400` 尾部启发式：错误体泛泛（短/空/仅 "error"）且

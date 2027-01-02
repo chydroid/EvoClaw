@@ -285,30 +285,60 @@ function containsValue(haystack: unknown, needle: unknown): boolean {
  *
  * - op="all"：所有 conditions 必须满足；空 conditions 视为通过（vacuous truth）
  * - op="any"：任一 conditions 满足即通过；空 conditions 视为不通过
- * - op="not"：对所有 conditions 取反（AND）；多个 conditions 时全取反；
+ * - op="not"：对全部 conditions 的 AND 取反（NOT-AND：全部满足才不通过）；
  *             空 conditions 视为不通过
  *
  * 叶子节点（无 conditions，仅有 field+operator）按 matchLeaf 评估。
  * filter 为 null/undefined 时返回 true（无过滤）。
+ *
+ * 深度上限：组合器嵌套超过 MAX_FILTER_DEPTH（32）层时，公开入口拒绝（返回 false）
+ * 而非抛栈溢出——拒绝是整体判定，不可被外层 not 取反。短路组合器会跳过未访问的
+ * 分支：超深子树只在被求值到时才触发拒绝。
  */
+const MAX_FILTER_DEPTH = 32;
+
+/** 内部信号：过滤器嵌套超过 MAX_FILTER_DEPTH；抛到公开入口统一拒绝，不可被外层 not 取反。 */
+class FilterDepthExceeded extends Error {}
+
 export function matchFilter(
   filter: WebhookFilter | undefined,
   context: WebhookFilterContext,
 ): boolean {
+  if (!filter) return true;
+  try {
+    return matchFilterAtDepth(filter, context, 0);
+  } catch (err) {
+    if (err instanceof FilterDepthExceeded) {
+      process.stderr.write(
+        `[WebhookManager] Ignoring filter spec nested deeper than ${MAX_FILTER_DEPTH} levels\n`,
+      );
+      return false;
+    }
+    throw err;
+  }
+}
+
+function matchFilterAtDepth(
+  filter: WebhookFilter | undefined,
+  context: WebhookFilterContext,
+  depth: number,
+): boolean {
+  if (depth > MAX_FILTER_DEPTH) throw new FilterDepthExceeded();
   if (!filter) return true;
   // 显式处理空 conditions：all 视为通过（vacuous truth），any/not 视为不通过
   if (filter.conditions && filter.conditions.length === 0) {
     return filter.op === "all";
   }
   if (filter.conditions && filter.conditions.length > 0) {
+    const next = (c: WebhookFilter): boolean => matchFilterAtDepth(c, context, depth + 1);
     if (filter.op === "all") {
-      return filter.conditions.every((c) => matchFilter(c, context));
+      return filter.conditions.every(next);
     }
     if (filter.op === "any") {
-      return filter.conditions.some((c) => matchFilter(c, context));
+      return filter.conditions.some(next);
     }
     if (filter.op === "not") {
-      return !filter.conditions.every((c) => matchFilter(c, context));
+      return !filter.conditions.every(next);
     }
     return false;
   }

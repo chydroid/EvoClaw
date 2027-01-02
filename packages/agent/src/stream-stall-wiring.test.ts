@@ -39,6 +39,7 @@ function stalledStream(signal: AbortSignal, firstChunk: string): NativeFetchResp
     ok: true,
     status: 200,
     statusText: "OK",
+    headers: {},
     body,
     text: async () => "",
     json: async () => ({}),

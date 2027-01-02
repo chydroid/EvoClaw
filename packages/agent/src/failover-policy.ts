@@ -519,6 +519,97 @@ export function isModelNotFoundText(text: string | undefined | null): boolean {
 }
 
 /**
+ * 额度/限额措辞（需与「重置/退避信号」联合判读才能区分计费墙与周期配额）。
+ * 对标 hermes-agent `agent/error_classifier.py:_USAGE_LIMIT_PATTERNS`（78fc1601b66）。
+ */
+const USAGE_LIMIT_PATTERNS: readonly string[] = [
+  "usage limit", "quota", "limit exceeded", "key limit exceeded",
+];
+
+/** 重置/退避信号：出现即说明限额是周期性配额（等待可恢复），而非永久计费墙。 */
+const USAGE_LIMIT_TRANSIENT_SIGNALS: readonly string[] = [
+  "try again", "retry", "resets at", "reset at", "resets until", "rests until",
+  "reset in", "resets in", "reset after", "available in", "wait",
+  "requests remaining", "periodic", "window", "per minute", "per second",
+];
+
+/** 结构化重置字段（错误体顶层或 error 对象内）与响应头。 */
+const RESET_FIELDS: readonly string[] = [
+  "resets_in_seconds", "resets_at", "reset_at", "retry_after",
+];
+const RESET_HEADERS: readonly string[] = [
+  "retry-after", "x-ratelimit-reset",
+];
+
+/** 限额响应是否带可恢复的重置窗口（文本 / 错误体字段 / 响应头）。
+ *  契约：文本须先含 usage-limit 措辞——否则 "please try again" 这类与限额无关的
+ *  文本也会被报 true（hermes `_has_usage_limit_transient_signal` 是裸信号检查、
+ *  调用方另判措辞；EvoClaw 把前置条件收进函数，导出即准确）。 */
+export function hasUsageLimitTransientSignal(
+  errorText?: string,
+  responseBody?: unknown,
+  responseHeaders?: Record<string, string> | Headers,
+): boolean {
+  const lower = (errorText ?? "").toLowerCase();
+  const mentionsUsageLimit = USAGE_LIMIT_PATTERNS.some((p) => lower.includes(p));
+  if (!mentionsUsageLimit) return false;
+  if (USAGE_LIMIT_TRANSIENT_SIGNALS.some((p) => lower.includes(p))) return true;
+  if (responseBody && typeof responseBody === "object") {
+    const holders = [
+      responseBody as Record<string, unknown>,
+      (responseBody as Record<string, unknown>).error,
+    ];
+    for (const holder of holders) {
+      if (!holder || typeof holder !== "object") continue;
+      for (const field of RESET_FIELDS) {
+        const value = (holder as Record<string, unknown>)[field];
+        if (value !== undefined && value !== null && value !== "") return true;
+      }
+    }
+  }
+  if (responseHeaders) {
+    const get = (name: string): string | null | undefined =>
+      responseHeaders instanceof Headers
+        ? responseHeaders.get(name)
+        : Object.entries(responseHeaders).find(([k]) => k.toLowerCase() === name)?.[1];
+    for (const header of RESET_HEADERS) {
+      const value = get(header);
+      if (value !== undefined && value !== null && value !== "") return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 请求形态校验措辞（hermes `_400_VALIDATION_PATTERNS` + `_400_VALIDATION_CODES`，
+ * 去掉 `invalid_request_error`：OpenAI 给真实溢出 400 也盖这个戳）。
+ * hermes `_classify_400` 把校验错误判 format_error 排在 usage-limit 拆分**之前**：
+ * 参数名写错不是配额问题，带 Retry-After 也不该退避重试。
+ */
+const REQUEST_VALIDATION_PATTERNS: readonly string[] = [
+  "unknown parameter", "unsupported parameter", "unrecognized request argument",
+  "unknown_parameter", "unsupported_parameter",
+];
+
+/** 400 文本是否命中请求形态校验措辞（大小写不敏感）。 */
+export function isRequestValidationText(text: string | undefined | null): boolean {
+  if (!text) return false;
+  const lower = text.toLowerCase();
+  return REQUEST_VALIDATION_PATTERNS.some((p) => lower.includes(p));
+}
+
+/** 400/402 上的 usage-limit 措辞 + 重置信号 = 周期性配额（rate_limit），否则计费墙。 */
+function isTransientUsageLimit(
+  errorText: string | undefined,
+  responseBody?: unknown,
+  responseHeaders?: Record<string, string> | Headers,
+): boolean {
+  const lower = (errorText ?? "").toLowerCase();
+  return USAGE_LIMIT_PATTERNS.some((p) => lower.includes(p))
+    && hasUsageLimitTransientSignal(lower, responseBody, responseHeaders);
+}
+
+/**
  * 从 HTTP 状态码和错误文本解析 FailoverReason。
  *
  * 状态码优先，其次匹配错误文本模式。
@@ -535,6 +626,7 @@ export function isModelNotFoundText(text: string | undefined | null): boolean {
 export function resolveFailoverReason(
   statusCode?: number,
   errorText?: string,
+  responseContext?: { body?: unknown; headers?: Record<string, string> | Headers },
 ): FailoverReason {
   // ── 1. Provider-specific patterns（最高优先级） ──
 
@@ -632,7 +724,13 @@ export function resolveFailoverReason(
     if (isUpstreamBlockedText(errorText)) return "upstream_blocked";
     return "auth";
   }
-  if (statusCode === 402) return "billing";
+  // ★ R49（hermes 78fc1601b66 `_classify_402`）：402 上的 usage-limit +
+  //   重置/退避信号是周期性配额（等待可恢复），不是永久计费墙。
+  if (statusCode === 402) {
+    return isTransientUsageLimit(errorText, responseContext?.body, responseContext?.headers)
+      ? "rate_limit"
+      : "billing";
+  }
   if (statusCode === 404) {
     // 404 可能是 model_not_found 或 provider_policy_blocked（已在上面处理）。
     // 措辞表与 error-classifier 同源（MODEL_NOT_FOUND_PATTERNS）；404 本身
@@ -690,11 +788,32 @@ export function resolveFailoverReason(
     //   不查 auth 措辞），不开放成全 4xx 泛化 auth 精化（v35 纪律：4xx 里泛化
     //   auth 措辞多为网关复述噪声）。与 classifier 侧 isAuth400Text 同表同源。
     if (statusCode === 400 && isAuth400Text(errorText)) return "auth";
+    // ★ R49（hermes 78fc1601b66 `_tail_400`）：400 上的 usage-limit 墙若带
+    //   重置/退避信号（message、结构化 body 字段或响应头），是周期性配额 →
+    //   rate_limit（退避重试），不是 format_error（跳过 provider）。
+    //   ★ R49 自查（F10，hermes `_classify_400` 顺序：校验错误 → usage-limit 拆分）：
+    //   参数名写错（unknown_parameter 等）是确定性请求形态问题，带 Retry-After
+    //   也不该退避——先判 format_error。
+    if (isRequestValidationText(errorText)) return "format_error";
+    if (isTransientUsageLimit(errorText, responseContext?.body, responseContext?.headers)) {
+      return "rate_limit";
+    }
     return firstMessageRule(errorText, CLIENT_ERROR_REFINEMENT_REASONS) ?? "format_error";
   }
 
   // ── 4. 无状态码：措辞优先，未命中则 unclassified（transient，保守重试） ──
   const messageReason = firstMessageRule(errorText);
+  // ★ R49（hermes 78fc1601b66 `_by_message` 无状态码时同样 `_classify_402` 拆分）：
+  //   SDK 把上游限额包成裸异常（无状态码）时，usage-limit 措辞 + 重置信号依旧是
+  //   周期性配额 → rate_limit（退避等窗口），不是永久计费墙（billing 会 bench
+  //   provider、报「检查余额」）。只在措辞表已判 billing 时精化：hermes 的拆分排在
+  //   tail 规则之前，但 EvoClaw 表里 auth 在 billing 之前——抢在 auth 措辞前面会让
+  //   classifier 侧（AUTH_PATTERNS 循环先命中）type=auth 与 reason=rate_limit 互相
+  //   矛盾（F1 归族纪律），故收敛到 billing→rate_limit 单向精化。
+  if (messageReason === "billing"
+    && isTransientUsageLimit(errorText, responseContext?.body, responseContext?.headers)) {
+    return "rate_limit";
+  }
   if (!messageReason) return errorText ? "unclassified" : "unknown";
   return messageReason;
 }

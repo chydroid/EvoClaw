@@ -104,13 +104,16 @@ export interface ScheduledTask {
   /** R25：repeatCount 已消耗的**调度**运行次数（跨重启持久；手动 extra fire 与阶梯重试不计数） */
   repeatCompleted?: number;
   /**
-   * ③（对标 hermes unreachable_retry）：瞬态网络失败的阶梯重试（仅 recurring、仅零副作用的
-   * 瞬态错误）。存下次重试时刻（ISO）+ 剩余步数；表达式指纹变化即失效。
+   * ③（对标 hermes unreachable_retry / R49 oneshot_retry）：瞬态网络失败的阶梯重试
+   * （仅零副作用瞬态错误）。存下次重试时刻（ISO）+ 剩余步数；周期任务的表达式指纹
+   * 变化即失效；一次性任务记录原 runAt 指纹，用户改时刻即失效。
    */
   unreachableRetry?: {
     nextRetryAt: string;
     attemptsLeft: number;
     exprFingerprint: string;
+    /** 一次性任务专用：发起重试时所依据的 runAt，runAt 变更即作废旧阶梯。 */
+    oneShotRunAt?: string;
   };
   /**
    * R20A（对标 hermes cron/monitor.py 的 job["monitor_state"]）：monitor hash 抑制门状态。
@@ -435,6 +438,12 @@ export class ScheduleManager {
     //    已删任务不得再执行（孤儿对象跑 handler + 台账/事件记账给不存在的任务）。
     if (!task.runAt || this.cronJobs.has(task.id) || this.oneShotTimers.has(task.id)) return;
     if (this.runningTasks.has(task.id)) return;
+    // ★ R49（对标 hermes oneshot_retry.park 重写 run_at）：瞬态失败后一次性任务的
+    //   runAt 仍保留、enabled 仍为 true，由 5/15/30min 阶梯独占排程。此时若 start()
+    //   重启或 updateTask 再走 armOneShot，delay=0 会立即重发一次（与阶梯定时器
+    //   双跑，提前于 5min 退避窗口）。挂有阶梯时直接返回，运行权交给 armRetryTimer；
+    //   阶梯终结时 runUnreachableRetry 会调 completeOneShot 停用并消耗 runAt。
+    if (task.unreachableRetry) return;
     // R23A：经解析器（带偏移戳直接 parse、naive 按任务时区）——与 createTask 同源，
     // 即便磁盘上是旧版存下的 naive 值也按 task.timezone 解释，不裸 Date.parse 二次漂移
     // ★ R28（Node setTimeout 32 位溢出族）：createTask 允许 runAt 距今最多 30 天，
@@ -479,7 +488,18 @@ export class ScheduleManager {
         }
         // firedRunAt 必须在触发时捕获（task 是活对象；in-flight 期间用户可能已改 runAt）
         const firedRunAt = task.runAt;
-        void this.runTask(task, "manual").then(() => this.completeOneShot(task, firedRunAt));
+        // ★ R49 自查（F5）：一次性定时触发用独立 "oneshot" 触发语义——与手动 run-now
+        //（"manual" extra_fire）区分：手动 run-now 不得挂阶梯也不得清阶梯（测试触发失败
+        // 不该在后台反复重放），只有本定时触发才允许进入 5/15/30min 阶梯资格。
+        void this.runTask(task, "oneshot").then(() => {
+          // R49：一次性任务的瞬态失败已挂 5/15/30min 阶梯重试——此时不得停用/清 runAt
+          //（hermes oneshot_retry.park）。若未挂阶梯则照常消耗本次机会。
+          if (task.unreachableRetry && this.tasks.get(task.id) === task) return;
+          this.completeOneShot(task, firedRunAt);
+        }).catch((err: unknown) => {
+          process.stderr.write(`[ScheduleManager] one-shot run failed for "${task.id}": ${err}\n`);
+          this.completeOneShot(task, firedRunAt);
+        });
       }, capped);
       timer.unref?.();
       this.oneShotTimers.set(task.id, timer);
@@ -516,9 +536,14 @@ export class ScheduleManager {
       return;
     }
 
-    // 正常终态：一次性跑完 → 停用 + 消耗 runAt
+    // 正常终态：一次性跑完 → 停用 + 消耗 runAt（有阶梯重试待跑时除外）
     //（旧代码不清 runAt：runAt 残留 + enabled 翻回 true 会经 armOneShot
     // 以 delay=0 **立即重放已完成任务**。再触发须显式给新时刻。）
+    if (!this.tasks.has(task.id)) return;
+    if (task.unreachableRetry) {
+      this.saveTasks();
+      return;
+    }
     task.enabled = false;
     task.runAt = undefined;
     task.nextRun = undefined;
@@ -651,6 +676,10 @@ export class ScheduleManager {
       if (task.unreachableRetry && exprFingerprint(task.cronExpression) !== task.unreachableRetry.exprFingerprint) {
         task.unreachableRetry = undefined;
       }
+      // R49：一次性任务重排 runAt 后旧阶梯作废（不再补跑旧时刻）
+      if (isOneShot && task.unreachableRetry && task.unreachableRetry.oneShotRunAt !== task.runAt) {
+        task.unreachableRetry = undefined;
+      }
 
       if (cronChanged && !isOneShot) {
         task.nextRun = this.calculateNextRun(task.cronExpression, effectiveSchedulerTimezone(task.timezone));
@@ -661,7 +690,7 @@ export class ScheduleManager {
         else this.startTask(task);
         // ★ R29（A5）：更新路径清表后，未失效的阶梯必须重新挂表，
         // 否则「改了描述」也会永久丢掉 5/15/30min 重试。
-        if (!isOneShot && task.unreachableRetry) this.armRetryTimer(task);
+        if (task.unreachableRetry) this.armRetryTimer(task);
       }
     } else if (wasEnabled && updates.enabled === false) {
       this.stopTask(taskId);
@@ -883,6 +912,12 @@ export class ScheduleManager {
     this.reconcileMissedOccurrences();
     this.drainCatchUps();
 
+    // ★ R49 自查（F6）：阶梯排程必须先于下方 armOneShot——armOneShot 遇阶梯会直接让位，
+    // 若它先跑、而阶梯在此处因 runAt 被改/指纹不符而作废，任务会成为
+    // 「enabled + 过去 runAt + 无任何定时器」的僵尸（直到下次重启才被救回）。
+    // 先清/挂阶梯，armOneShot 再据剩余状态决定让位或补跑。
+    this.scheduleUnreachableRetries();
+
     // 挂 cron（重算 nextRun 到下个未来发生时刻，阻止重复触发已错过的槽位）；
     // 一次性任务（runAt）走定时器，过去时刻立即触发（错过的「20 秒后」补跑一次）。
     for (const task of this.tasks.values()) {
@@ -901,9 +936,6 @@ export class ScheduleManager {
       this.drainCatchUps();
     }, 60_000);
     this.reconcileTimer.unref?.();
-
-    // ③：排程到期的阶梯重试（停机前留下的瞬态失败 5/15/30min 阶梯）。
-    this.scheduleUnreachableRetries();
 
     this.eventBus.publish(
       "scheduler.started",
@@ -1058,6 +1090,13 @@ export class ScheduleManager {
         process.stderr.write(`[ScheduleManager] Task "${task.name}" retry ladder invalidated (expression changed)\n`);
         continue;
       }
+      if (r.oneShotRunAt && r.oneShotRunAt !== task.runAt) {
+        // R49：一次性任务时刻被改 → 旧阶梯作废
+        task.unreachableRetry = undefined;
+        this.clearRetryTimer(task.id);
+        changed = true;
+        continue;
+      }
       if (Date.parse(r.nextRetryAt) > now) {
         // 未到期：挂一次性 timer（unref，不阻止退出）；走统一挂表口，
         // stop()/任务变更/删除均会清掉——裸 timer 会在停机后误触发（A5）。
@@ -1066,9 +1105,13 @@ export class ScheduleManager {
       }
       // 到期：立即补跑（先取剩余步数再清 ladder）
       const remaining = r.attemptsLeft;
+      // ★ R49 自查（F7）：续期时必须携带原 oneShotRunAt（runUnreachableRetry 里
+      // task.unreachableRetry 已被上面清空，续期读不到）——否则一次性任务续期的阶梯
+      // 丢失 runAt 指纹，「改 runAt 作废旧阶梯」失效、改名重挂会提前重发。
+      const oneShotRunAt = r.oneShotRunAt;
       task.unreachableRetry = undefined;
       changed = true;
-      void this.runUnreachableRetry(task.id, remaining);
+      void this.runUnreachableRetry(task.id, remaining, oneShotRunAt);
     }
     if (changed) this.saveTasksSync();
   }
@@ -1090,6 +1133,7 @@ export class ScheduleManager {
       const currentLadder = current?.unreachableRetry;
       if (!current || !current.enabled || !currentLadder) return;
       if (currentLadder.exprFingerprint !== fp || currentLadder.attemptsLeft !== remaining) return;
+      if (currentLadder.oneShotRunAt && currentLadder.oneShotRunAt !== current.runAt) return;
       void this.runUnreachableRetry(task.id, remaining).catch((err: unknown) => {
         process.stderr.write(`[ScheduleManager] unreachable retry failed for "${task.id}": ${err}\n`);
       });
@@ -1106,24 +1150,47 @@ export class ScheduleManager {
   }
 
   /** ③：执行一次阶梯重试（不计配额/不写 pendingSlot——同 extra_fire，hermes is_retry_run 不占 repeat 预算）。
-   *  `remaining` 为执行本次重试前的剩余步数；失败后若仍有后续步，按步序取偏移排下一步。 */
-  private async runUnreachableRetry(taskId: string, remaining: number): Promise<void> {
+   *  `remaining` 为执行本次重试前的剩余步数；失败后若仍有后续步，按步序取偏移排下一步。
+   *  `carriedOneShotRunAt`：从已清空的旧 ladder 带过来的 oneShotRunAt（F7 续期用）。 */
+  private async runUnreachableRetry(taskId: string, remaining: number, carriedOneShotRunAt?: string): Promise<void> {
     const task = this.tasks.get(taskId);
     if (!task || !task.enabled) return;
+    // ★ R49 自查（F8）：重试 in-flight 期间用户可能 updateTask 重排 runAt（清阶梯并挂新时刻），
+    // 跑完后不得无保护地停用任务——捕获本次重试对应的 runAt 交给 completeOneShot 的 firedRunAt 保护。
+    const firedRunAt = task.runAt;
     const result = await this.runTask(task, "ladder");
     const newRemaining = result.success ? 0 : remaining - 1;
+    // 本阶梯所服务的一次性时刻（ladder 指纹）。scheduleUnreachableRetries 在调用前
+    // 已清空 task.unreachableRetry，故需用 carriedOneShotRunAt 携带（F7）。
+    const ladderRunAt = task.unreachableRetry?.oneShotRunAt ?? carriedOneShotRunAt;
+    // ★ R49 自查（F12）：用户在重试 in-flight 期间改了 runAt → 旧阶梯指纹作废
+    //   （hermes：用户改时刻即重新开始，旧阶梯不得续期）。旧实现此时照常续期，
+    //   把已作废的指纹写回并挂一个注定被 armRetryTimer 守门丢弃的定时器，
+    //   而新时刻又因 runningTasks 守卫没被 armOneShot 重挂 → 任务成僵尸
+    //   （enabled + 有 runAt + 无任何定时器，直到下次重启才被救回）。
+    //   判据：本次重试开始时锁定的 runAt 与跑完后的 runAt 不一致 → 阶梯作废。
+    const runAtChanged = firedRunAt !== undefined && task.runAt !== undefined && task.runAt !== firedRunAt;
+    // 指纹与当前 runAt 不符（阶梯服务的是另一个时刻）→ 同作废
+    const ladderStale = runAtChanged
+      || (!!task.runAt && !task.cronExpression && ladderRunAt !== undefined && ladderRunAt !== task.runAt);
     // ★ R42（hermes unreachable_retry.py:167-187）：任一次运行离开瞬态失败门（成功或非瞬态失败）即清阶梯；
     // 只有仍为瞬态失败且剩余步数>0、且自然下一槽位在重试时刻之后才排下一步（不越过自然槽位）。
-    if (!result.success && isTransientRunError(result.error) && newRemaining >= 1) {
+    if (!ladderStale && !result.success && isTransientRunError(result.error) && newRemaining >= 1) {
       const total = UNREACHABLE_RETRY_OFFSETS_MS.length;
       const idx = total - newRemaining;
       const offset = UNREACHABLE_RETRY_OFFSETS_MS[idx] ?? UNREACHABLE_RETRY_OFFSETS_MS[total - 1];
       const retryAtMs = this.nextLadderAfterNatural(task, Date.now() + offset);
       if (retryAtMs !== null) {
+        // 一次性任务的阶梯指纹恒等于当前 runAt（缺失时以 task.runAt 兜底——
+        // 无指纹的阶梯会让「改 runAt 作废旧阶梯」的保护失效）。
+        const nextOneShotRunAt = task.runAt && !task.cronExpression
+          ? (ladderRunAt ?? task.runAt)
+          : undefined;
         task.unreachableRetry = {
           nextRetryAt: new Date(retryAtMs).toISOString(),
           attemptsLeft: newRemaining,
           exprFingerprint: exprFingerprint(task.cronExpression),
+          ...(nextOneShotRunAt ? { oneShotRunAt: nextOneShotRunAt } : {}),
         };
         this.armRetryTimer(task);
       } else {
@@ -1133,6 +1200,12 @@ export class ScheduleManager {
     } else {
       task.unreachableRetry = undefined;
       this.clearRetryTimer(task.id);
+    }
+    // R49：一次性任务阶梯终结（成功 / 非瞬态失败 / 步数耗尽 / 阶梯作废）→ 停用并消耗 runAt
+    //（带 firedRunAt：重试期间用户重排的新时刻不被吞掉——此时会走 completeOneShot 的
+    //  重排分支，保留 enabled 并按新时刻重新挂一次性定时器）
+    if (!task.cronExpression && task.runAt && !task.unreachableRetry) {
+      this.completeOneShot(task, firedRunAt);
     }
     this.saveTasksSync();
   }
@@ -1151,11 +1224,22 @@ export class ScheduleManager {
 
   /**
    * ③：登记瞬态失败的阶梯重试（由 recordResult 的失败路径调用）。
-   * 仅 recurring（有 nextRun 锚）+ 仅零副作用的瞬态网络错误（isTransientRunError 判据，
-   * hermes "session_api_calls==0" 的单用户退化）才进入阶梯；否则直接清除。
+   * 周期任务需有 nextRun 锚；一次性任务（R49 / hermes `oneshot_retry.py`）仅当
+   * catch_up 允许迟到运行时复用同一 5/15/30min 阶梯，并在重试期间保留 runAt
+   * （不立即停用），否则首跑耗尽即终态。仅零副作用的瞬态网络错误进入阶梯。
    */
   private armUnreachableRetry(task: ScheduledTask, errorMessage: string | undefined): void {
-    if (!isTransientRunError(errorMessage)) {
+    const isOneShot = !task.cronExpression && !!task.runAt;
+    if (!isTransientRunError(errorMessage)
+        || (isOneShot && !resolveCatchUp(task.catchUp, task.graceMinutes, this.defaultCatchUp))) {
+      task.unreachableRetry = undefined;
+      this.clearRetryTimer(task.id);
+      this.saveTasksSync();
+      return;
+    }
+    if (!isOneShot && !task.nextRun) {
+      // ★ R49 自查（F9）：无 nextRun 锚的周期任务不得保留旧阶梯（早退前清理，
+      // 否则旧 retryTimer 到期仍会按旧 ladder 触发）。
       task.unreachableRetry = undefined;
       this.clearRetryTimer(task.id);
       this.saveTasksSync();
@@ -1173,6 +1257,7 @@ export class ScheduleManager {
       nextRetryAt: new Date(firstRetryMs).toISOString(),
       attemptsLeft: UNREACHABLE_RETRY_OFFSETS_MS.length, // 5/15/30min 共三步
       exprFingerprint: exprFingerprint(task.cronExpression),
+      ...(isOneShot ? { oneShotRunAt: task.runAt } : {}),
     };
     // ★ R29（A4）：arm 即挂活定时器——旧实现只写磁盘，运行中失败后必须等重启
     // 才会检查阶梯（5/15/30min 的首次重试永不发生）。
@@ -1245,7 +1330,7 @@ export class ScheduleManager {
 
   private async runTask(
     task: ScheduledTask,
-    trigger: "scheduled" | "manual" | "ladder" = "scheduled",
+    trigger: "scheduled" | "manual" | "ladder" | "oneshot" = "scheduled",
   ): Promise<TaskRunResult> {
     // 防止同一任务并发执行（cron tick 可能在前一次运行未完成时再次触发）
     if (this.runningTasks.has(task.id)) {
@@ -1353,7 +1438,14 @@ export class ScheduleManager {
     //   与调用方注释「前缀保证 isTransientRunError 不 arm 阶梯」完全相反。
     //   isTransientRunError 是无锚子串匹配，这里按首行锚定的标记显式否决。
     const terminalFailure = /^\[CRON_FAILURE\]/m.test(result.error ?? "");
-    if (trigger === "scheduled" && !result.success && !cancel && !terminalFailure && isTransientRunError(result.error)) {
+    // R49：一次性任务由 armOneShot 以 "oneshot" 触发（与手动 run-now 的 "manual" 区分），
+    // 仅当 catchUp 允许迟到运行时才允许进入阶梯——手动 run-now 失败不得在后台反复重放。
+    const isOneShotLadderEligible = trigger === "oneshot"
+      && !task.cronExpression
+      && resolveCatchUp(task.catchUp, task.graceMinutes, this.defaultCatchUp);
+    const mayArm = (trigger === "scheduled" || isOneShotLadderEligible)
+      && !result.success && !cancel && !terminalFailure && isTransientRunError(result.error);
+    if (mayArm) {
       this.armUnreachableRetry(task, result.error);
     } else if (trigger === "scheduled" && task.unreachableRetry) {
       // ★ R42（D6）：自然槽位跑过了瞬态门（成功或非瞬态失败）→ 旧阶梯作废，防止阶梯定时器稍后重复执行。

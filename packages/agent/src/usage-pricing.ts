@@ -418,6 +418,37 @@ function pricingEntryFromMetadata(
 }
 
 // ── normalize_usage ───────────────────────────────────────────────────
+/**
+ * usage 快照是否含有真实 count（对标 hermes `has_chat_usage_counts`）。
+ * 只认 prompt/input 与 completion/output 计数（hermes `_CHAT_USAGE_SHAPE[:2]`）：
+ * `total_tokens` 单字段不算快照——顶层 `{total_tokens:0}` 占位不能遮盖 choice 内真值。
+ * 空 `{}` 不算快照；每个出现的计数必须是非负整数（hermes `type(n) is int`）。
+ */
+export function hasChatUsageCounts(usage: unknown): boolean {
+  if (!usage || typeof usage !== "object") return false;
+  const u = usage as Record<string, unknown>;
+  const counts = [
+    u.prompt_tokens, u.completion_tokens,
+    u.input_tokens, u.output_tokens,
+  ].filter((n) => n !== undefined && n !== null);
+  return counts.length > 0
+    && counts.every((n) => typeof n === "number" && Number.isInteger(n) && n >= 0);
+}
+
+/**
+ * 将可能只出现在 `choices[0].usage` 的 usage 提升到顶层（对标 hermes `hoist_choice_usage`，
+ * R49 / Moonshot Kimi 兼容网关）：顶层无真实计数而 choice 内有真实计数时返回 choice 的
+ * usage，否则原样返回顶层 usage（空 usage 永不遮盖真值）。
+ */
+export function hoistChoiceUsage(
+  topUsage: unknown,
+  choices?: ReadonlyArray<unknown> | null,
+): unknown {
+  const first = choices?.[0] as { usage?: unknown } | undefined;
+  const inner = first?.usage;
+  return hasChatUsageCounts(topUsage) || !hasChatUsageCounts(inner) ? topUsage : inner;
+}
+
 export interface RawUsageLike {
   // Anthropic shape
   input_tokens?: number;
