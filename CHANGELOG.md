@@ -2,6 +2,33 @@
 
 本文件是 EvoClaw **唯一**的版本变更记录。
 
+## [0.93.14] - 2027-01-02
+
+**Hermes 第 49 轮对齐：400/402/无状态码 usage-limit 按重置信号拆分为周期性配额 + choices 级 usage 提升 + Webhook 过滤递归深度上限 + 一次性任务 5/15/30min 阶梯重跑**
+
+### 根因
+
+- **usage-limit 计费墙吞掉周期性配额**：`resolveFailoverReason` 与 `classifyLLMError` 里，只要报文命中 `usage.limit`/`subscription`/`credit` 措辞，`BILLING_PATTERNS` 循环就先返回 `BILLING`（`retryable:false`），新增的 400 `rate_limit` 分支对真实报文**永远不可达**，出现 `reason=rate_limit` 却 `type=billing` 的自相矛盾（违反 F1 归族单一真相纪律）；无状态码路径（SDK 裸异常，`classifyLLMError` 3 个活调用点中的 2 个）同样被吞，与 hermes `_by_message` 复用 `_classify_402` 的行为不一致（对标 `78fc1601b66`）。
+- **请求参数校验错未优先于配额拆分**：hermes `_400_VALIDATION_PATTERNS` 在 `_tail_400` 中排在配额拆分之前，EvoClaw 的 4xx 兜底块缺该判定，`unknown_parameter` 类报文在含重置信号时会误判 `rate_limit`。
+- **choice 级 usage 丢失**：部分 OpenAI 兼容网关（含 Kimi 系）只把 usage 放在 `choices[0].usage`，顶层为空对象；EvoClaw 流式与非流式路径只读顶层，上下文用量与计费统计归零，且流式 `streamUsageDetails` 被空快照覆盖真值（对标 `286ec69838d`）。
+- **Webhook 过滤规格无界递归**：`matchFilter` 沿 `all`/`any`/`not` 无界递归，损坏或恶意的路由过滤规格会抛未捕获 `RangeError` 而非按无效规格拒绝（对标 `fb102923d99`）。
+- **一次性任务耗尽唯一机会**：provider 在一次性任务时刻不可用即终态停用，没有下一次触发可等；EvoClaw 的 5/15/30min 阶梯重试只覆盖有 `nextRun` 锚的周期任务（对标 `def13255247` `cron/oneshot_retry.py` / `21414942ea2`）。
+
+### 修法与改动
+
+- `failover-policy.ts` 新增 `USAGE_LIMIT_PATTERNS` / `USAGE_LIMIT_TRANSIENT_SIGNALS` / `RESET_FIELDS` / `RESET_HEADERS` 与 `hasUsageLimitTransientSignal()`（先要求 usage-limit 措辞，再按文本信号 + 错误体 `resets_in_seconds`/`resets_at`/`reset_at`/`retry_after` + 响应头 `retry-after`/`x-ratelimit-reset` 判信号）；402 与 4xx 兜底按「措辞 + 信号」判 `rate_limit`；无状态码路径在措辞表判 `billing` 后同样精化 `billing → rate_limit`（单向，不抢占 auth/overflow/policy 前置判定）；新增 `REQUEST_VALIDATION_PATTERNS` 与 `isRequestValidationText()`，400 分支按 hermes `_tail_400` 顺序把校验错置于配额拆分之前。
+- `error-classifier.ts` 的 `BILLING_PATTERNS` 循环与 4xx 兜底先看单一真相 `reason === "rate_limit"`：是则走 `RATE_LIMIT`（`retryable:true`、退避 5s、不轮换不跳过 provider），兜底分支顺序对齐 `_tail_400`（rate_limit → context_overflow 启发式）。`ClassifyOptions` 新增 `responseBody`/`responseHeaders`。
+- `llm-caller.ts` 新增 `normalizeResponseHeaders()` 统一小写归一化（3 处重复消除），HTTP 非 ok 路径解析 JSON 错误体并传入分类；流式与非流式接 `hoistChoiceUsage()`。
+- `usage-pricing.ts` 新增 `hasChatUsageCounts()`（只认 prompt/completion/input/output 的非负整数，排除 `total_tokens` 单独占位、字符串、浮点、空对象）与 `hoistChoiceUsage()`。
+- `webhook-manager.ts` 引入 `MAX_FILTER_DEPTH = 32` 与 `FilterDepthExceeded`，递归改走 `matchFilterAtDepth`，超深时捕获后 stderr 告警并返回 `false`，拒绝不可被外层 `not` 取反；`op="not"` 注释修正为 NOT-AND。
+- `schedule-manager.ts` 一次性任务在 `catch_up` 允许迟到时复用 5/15/30min 阶梯：`unreachableRetry` 增 `oneShotRunAt` 指纹，重试期间保留 `runAt`/`enabled`，阶梯终结才停用并消耗；`armOneShot` 以独立 `"oneshot"` trigger 触发（与手动 run-now 的 `"manual"` 区分，手动 run-now 不挂也不清阶梯）；`start()` 先排阶梯再挂一次性定时器；`runUnreachableRetry` 捕获 `firedRunAt` 传给 `completeOneShot`，重试 in-flight 期间用户重排的新时刻不被吞掉且不被旧阶梯续期覆盖（僵尸任务治本）；`armUnreachableRetry` 早退前清理旧阶梯与定时器。
+
+### 验证
+
+- 回归测试 17 例：`r49-hermes-alignment.test.ts`（agent 9 + gateway 1）、`r49-oneshot-retry.test.ts`（scheduler 7）。
+- `pnpm build` → `pnpm typecheck` → `pnpm test` 全量通过：**615 套件通过 | 1 跳过；10176 用例通过 | 14 跳过**（基线 10159）。
+- `npx eslint` 改动文件与基线一致（1 条既有 irregular whitespace 错误 + 14 条既有未使用变量告警，均在未改动行）。
+
 ## [0.93.13] - 2026-12-28
 
 **Hermes 第 48 轮对齐：转义字节隐藏的危险命令不再绕过命令护栏 + 凭据正则灾难性回溯治本 + 后台进程输出回投脱敏 + Anthropic 内联图片按魔数标注**
